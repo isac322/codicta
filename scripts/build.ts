@@ -1,17 +1,14 @@
 #!/usr/bin/env bun
-import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isolatedDeclarationSync } from "oxc-transform";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
+const SRC_DIR = path.join(ROOT, "src");
 const DIST = path.join(ROOT, "dist");
 const TYPES_DIR = path.join(DIST, "types");
 const ENTRYPOINT = path.join(ROOT, "src/api.ts");
-
-function run(cmd: string, args: readonly string[]): void {
-  execFileSync(cmd, [...args], { cwd: ROOT, stdio: "inherit" });
-}
 
 async function buildBundle(target: "node" | "bun", naming: string): Promise<void> {
   const result = await Bun.build({
@@ -26,6 +23,30 @@ async function buildBundle(target: "node" | "bun", naming: string): Promise<void
   if (!result.success) {
     const details = result.logs.map((log) => log.message).join("\n");
     throw new Error(`Bun.build(${target}) failed:\n${details}`);
+  }
+}
+
+function walkTs(dir: string, out: string[] = []): string[] {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) walkTs(full, out);
+    else if (entry.isFile() && entry.name.endsWith(".ts") && !entry.name.endsWith(".d.ts")) out.push(full);
+  }
+  return out;
+}
+
+function emitIsolatedDeclarations(srcDir: string, outDir: string): void {
+  for (const file of walkTs(srcDir)) {
+    const source = readFileSync(file, "utf8");
+    const result = isolatedDeclarationSync(file, source, { sourcemap: false });
+    if (result.errors.length > 0) {
+      const details = result.errors.map((err) => err.codeframe || err.message).join("\n");
+      throw new Error(`isolatedDeclarationSync failed for ${file}:\n${details}`);
+    }
+    const rel = path.relative(srcDir, file);
+    const dest = path.join(outDir, rel.replace(/\.ts$/, ".d.ts"));
+    mkdirSync(path.dirname(dest), { recursive: true });
+    writeFileSync(dest, result.code, "utf8");
   }
 }
 
@@ -56,12 +77,14 @@ function resolveDtsSpecifier(fileDir: string, spec: string): string {
 function rewriteDtsRelativeSpecifiers(dir: string): void {
   const relImportRe = /((?:from|import)\s+["'])(\.\.?\/[^"']+)(["'])/g;
   const sideEffectImportRe = /(import\s+["'])(\.\.?\/[^"']+)(["'])/g;
+  const typeQueryImportRe = /(\bimport\(\s*["'])(\.\.?\/[^"']+)(["']\s*\))/g;
   for (const file of walkDts(dir)) {
     const fileDir = path.dirname(file);
     const original = readFileSync(file, "utf8");
     const updated = original
       .replace(relImportRe, (_m, pre: string, spec: string, post: string) => `${pre}${resolveDtsSpecifier(fileDir, spec)}${post}`)
-      .replace(sideEffectImportRe, (_m, pre: string, spec: string, post: string) => `${pre}${resolveDtsSpecifier(fileDir, spec)}${post}`);
+      .replace(sideEffectImportRe, (_m, pre: string, spec: string, post: string) => `${pre}${resolveDtsSpecifier(fileDir, spec)}${post}`)
+      .replace(typeQueryImportRe, (_m, pre: string, spec: string, post: string) => `${pre}${resolveDtsSpecifier(fileDir, spec)}${post}`);
     if (updated !== original) writeFileSync(file, updated, "utf8");
   }
 }
@@ -78,9 +101,8 @@ await buildBundle("bun", "api.bun.js");
 // 3. Runtime exporter script referenced relative to dist/api*.js via ./exporter/export.sc.
 cpSync(path.join(ROOT, "src/providers/analyzer/exporter/export.sc"), path.join(DIST, "exporter/export.sc"));
 
-// 4. Node-compatible declaration files (.d.ts) with explicit ESM .js extensions.
-const tscBin = path.join(ROOT, "node_modules/.bin/tsc");
-run(tscBin, ["-p", "tsconfig.build.json"]);
+// 4. Node-compatible declaration files (.d.ts) via oxc-transform with explicit ESM .js extensions.
+emitIsolatedDeclarations(SRC_DIR, TYPES_DIR);
 rewriteDtsRelativeSpecifiers(TYPES_DIR);
 
 for (const required of [

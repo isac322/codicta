@@ -191,7 +191,7 @@ describe("SDK packaging, providers, builtins, and preflight checks", () => {
     }
   });
 
-  test("built ESM bundles work in both Node.js and Bun, and types pass NodeNext tsc consumer check", () => {
+  test("built ESM bundles work in both Node.js and Bun, and types pass NodeNext consumer check", () => {
     const consumer = mkdtempSync(join(tmpdir(), "codicta-consumer-"));
     try {
       mkdirSync(join(consumer, "node_modules"), { recursive: true });
@@ -288,10 +288,9 @@ describe("SDK packaging, providers, builtins, and preflight checks", () => {
         "utf8",
       );
 
-      const tscBin = join(REPO_ROOT, "node_modules/.bin/tsc");
-      const tscRun = Bun.spawnSync([tscBin, "-p", join(consumer, "tsconfig.json")], { cwd: consumer });
-      if (tscRun.exitCode !== 0) {
-        throw new Error(`NodeNext consumer tsc failed:\n${tscRun.stdout.toString()}\n${tscRun.stderr.toString()}`);
+      const typecheckRun = Bun.spawnSync(["bun", "check", "-p", join(consumer, "tsconfig.json")], { cwd: consumer });
+      if (typecheckRun.exitCode !== 0) {
+        throw new Error(`NodeNext consumer typecheck failed:\n${typecheckRun.stdout.toString()}\n${typecheckRun.stderr.toString()}`);
       }
     } finally {
       rmSync(consumer, { recursive: true, force: true });

@@ -40,7 +40,7 @@ import {
 } from "./value-type";
 
 /** Names usable as node ids, port names, and graph input names (no `.`/`#`). */
-export const NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_-]*$/;
+export const NAME_PATTERN: RegExp = /^[A-Za-z_][A-Za-z0-9_-]*$/;
 
 export const IMPLEMENTED_NODE_TYPES = [
   "input",

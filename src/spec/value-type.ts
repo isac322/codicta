@@ -73,13 +73,13 @@ const INCOMPLETE_TYPE = objectOf([["reason", STRING]], [["detail", STRING]]);
 const STRING_ARRAY = arrayOf(STRING);
 
 /** `Item.meta` (RFC §3.2). */
-export const ITEM_META_TYPE = objectOf(
+export const ITEM_META_TYPE: ValueType = objectOf(
   [["parents", STRING_ARRAY], ["roots", STRING_ARRAY]],
   [["source", SOURCE_TYPE], ["incomplete", INCOMPLETE_TYPE]],
 );
 
 /** Envelope visible to `meta` operands: meta plus `id` (RFC §4.1). */
-export const ENVELOPE_TYPE = objectOf(
+export const ENVELOPE_TYPE: ValueType = objectOf(
   [["id", STRING], ["parents", STRING_ARRAY], ["roots", STRING_ARRAY]],
   [["source", SOURCE_TYPE], ["incomplete", INCOMPLETE_TYPE]],
 );
@@ -96,16 +96,16 @@ const RECORD_REQUIRED: ReadonlyArray<readonly [string, ValueType]> = [
 ];
 
 /** RFC §6.5 `AnalyzerRecord`; open so that `TraverseRecord` is assignable. */
-export const ANALYZER_RECORD_TYPE = objectOf(RECORD_REQUIRED, [["source", RECORD_SOURCE]], true);
+export const ANALYZER_RECORD_TYPE: ValueType = objectOf(RECORD_REQUIRED, [["source", RECORD_SOURCE]], true);
 
 /** RFC §6.6 `AnalyzerRecord + { depth, path }`. */
-export const TRAVERSE_RECORD_TYPE = objectOf(
+export const TRAVERSE_RECORD_TYPE: ValueType = objectOf(
   [...RECORD_REQUIRED, ["depth", NUMBER], ["path", STRING_ARRAY]],
   [["source", RECORD_SOURCE]],
 );
 
 /** `traverse.coverage` item value: `{ rootItemId } & TraverseRootCoverage`. */
-export const TRAVERSE_COVERAGE_TYPE = objectOf([
+export const TRAVERSE_COVERAGE_TYPE: ValueType = objectOf([
   ["rootItemId", STRING],
   ["rootNodeId", STRING],
   ["emittedNodes", NUMBER],
@@ -120,7 +120,7 @@ export const TRAVERSE_COVERAGE_TYPE = objectOf([
 ]);
 
 /** RFC §9.2 `errors` item value. */
-export const ERROR_ITEM_TYPE = objectOf(
+export const ERROR_ITEM_TYPE: ValueType = objectOf(
   [["error", objectOf([["kind", STRING], ["message", STRING]])]],
   [["input", snapshotOf(UNKNOWN)]],
 );

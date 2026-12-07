@@ -27,7 +27,7 @@
     "build": "bun scripts/build.ts",
     "prepack": "bun run build",
     "typecheck": "bun check",
-    "typecheck:node": "tsc -p tsconfig.build.json --noEmit",
+    "typecheck:node": "bun check -p tsconfig.build.json",
     "test": "bun test",
     "review:domain": "bun examples/run-domain.ts",
     "review:viewer": "bun scripts/review-viewer/server.ts"
@@ -38,6 +38,6 @@
   "devDependencies": {
     "@types/bun": "^1.4.5",
     "@types/node": "^26.6.11",
-    "typescript": "^7.0.2"
+    "oxc-transform": "^0.161.0"
   }
 }
