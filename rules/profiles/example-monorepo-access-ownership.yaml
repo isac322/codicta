@@ -1,0 +1,40 @@
+# Project profile for rules/access-ownership-and-delegated-token-guard.yaml.
+id: example-monorepo-access-ownership-profile
+profileVersion: 1
+appliesTo:
+  repo: example/monorepo
+unmatchedMeaning: "Unmatched API files remain in scope; bounded contexts that own commercial state and explicit test paths are excluded."
+sources:
+  - id: tree
+    kind: repository-tree
+    path: "."
+    claims:
+      - "API access checks must use entitlement ownership and delegated OAuth token reads must verify user ownership."
+  - id: access-ownership
+    kind: authored-doc
+    path: "AGENTS.md"
+    claims:
+      - "API code must not branch on legacy commercial fields when entitlement owns commercial state."
+  - id: completeness-patterns
+    kind: authored-doc
+    path: "docs/review-patterns.md"
+    claims:
+      - "Delegated-token readers must check both organization and user ownership."
+matchers:
+  - { id: ex-test-ts, kind: excluded, certainty: structural, evidence: [tree], suffix: ".test.ts" }
+  - { id: ex-spec-ts, kind: excluded, certainty: structural, evidence: [tree], suffix: ".spec.ts" }
+  - { id: ex-tests-dir, kind: excluded, certainty: structural, evidence: [tree], contains: "/__tests__/" }
+  - { id: ex-fixtures-dir, kind: excluded, certainty: structural, evidence: [tree], contains: "/fixtures/" }
+  - { id: ex-dts, kind: excluded, certainty: structural, evidence: [tree], suffix: ".d.ts" }
+  - { id: ex-billing-context, kind: excluded, certainty: structural, evidence: [tree], contains: "packages/billing/" }
+  - { id: ex-entitlement-context, kind: excluded, certainty: structural, evidence: [tree], contains: "packages/entitlement/" }
+  - { id: api-app, kind: legacyApiScope, certainty: structural, evidence: [tree], contains: "apps/api/" }
+  - { id: account-plan, kind: legacyOrgCommercialPattern, certainty: structural, evidence: [access-ownership], pattern: "account.plan" }
+  - { id: subscription-status, kind: legacyOrgCommercialPattern, certainty: structural, evidence: [access-ownership], pattern: "account.subscriptionStatus" }
+  - { id: org-tier, kind: legacyOrgCommercialPattern, certainty: structural, evidence: [access-ownership], pattern: "org.tier" }
+  - { id: entitlement-call, kind: entitlementGuardPattern, certainty: structural, evidence: [access-ownership], pattern: "entitlement" }
+  - { id: has-entitlement, kind: entitlementGuardPattern, certainty: structural, evidence: [access-ownership], pattern: "hasEntitlement" }
+  - { id: feature-flag, kind: entitlementGuardPattern, certainty: structural, evidence: [access-ownership], pattern: "FeatureFlag.ProFeature" }
+  - { id: oauth-token-find-first, kind: delegatedTokenQueryPattern, certainty: structural, evidence: [completeness-patterns], pattern: ".oauthToken.findFirst(" }
+  - { id: oauth-token-find-unique, kind: delegatedTokenQueryPattern, certainty: structural, evidence: [completeness-patterns], pattern: ".oauthToken.findUnique(" }
+  - { id: user-id-property, kind: userIdOwnershipPattern, certainty: structural, evidence: [completeness-patterns], pattern: "userId" }

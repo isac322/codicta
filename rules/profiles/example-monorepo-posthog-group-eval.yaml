@@ -1,0 +1,42 @@
+# Project profile for posthog-org-group-evaluation.
+id: example-monorepo-posthog-group-eval-profile
+profileVersion: 1
+appliesTo:
+  repo: example/monorepo
+unmatchedMeaning: "Unmatched files remain in scope; only explicitly excluded paths are omitted."
+sources:
+  - id: repository-tree
+    kind: repository-tree
+    path: "."
+    claims:
+      - "PostHog organization flag evaluation must carry organization group context."
+  - id: agents-guidance
+    kind: authored-doc
+    path: AGENTS.md
+    claims:
+      - "Organization-targeted PostHog flags use groupProperties or the shared organization group options helper."
+      - "Campaign attribution is registered as a PostHog super property only with the approved attribution keys."
+  - id: web-guidance
+    kind: authored-doc
+    path: docs/analytics.md
+    claims:
+      - "Organization flag evaluation must include organization group context."
+matchers:
+  - { id: ex-test-ts, kind: excluded, certainty: structural, evidence: [repository-tree], suffix: ".test.ts" }
+  - { id: ex-spec-ts, kind: excluded, certainty: structural, evidence: [repository-tree], suffix: ".spec.ts" }
+  - { id: ex-tests-dir, kind: excluded, certainty: structural, evidence: [repository-tree], contains: "/__tests__/" }
+  - { id: ex-fixtures-dir, kind: excluded, certainty: structural, evidence: [repository-tree], contains: "/fixtures/" }
+  - { id: ex-dts, kind: excluded, certainty: structural, evidence: [repository-tree], suffix: ".d.ts" }
+  - { id: ex-analytics-context, kind: excluded, certainty: structural, evidence: [repository-tree], suffix: "analytics-context.ts" }
+  - { id: posthog-flag-call, kind: posthogFlagCallPattern, certainty: structural, evidence: [agents-guidance, web-guidance], pattern: "isFeatureEnabled(", callName: "isFeatureEnabled" }
+  - { id: posthog-flag-call-get, kind: posthogFlagCallPattern, certainty: structural, evidence: [agents-guidance, web-guidance], pattern: "getFeatureFlag(", callName: "getFeatureFlag" }
+  - { id: posthog-flag-payload, kind: posthogFlagCallPattern, certainty: structural, evidence: [agents-guidance, web-guidance], pattern: "getFeatureFlagPayload(", callName: "getFeatureFlagPayload" }
+  - { id: posthog-groups, kind: posthogGroupsPattern, certainty: structural, evidence: [agents-guidance, web-guidance], pattern: "groups:" }
+  - { id: posthog-group-properties, kind: posthogGroupPropertiesPattern, certainty: structural, evidence: [agents-guidance, web-guidance], pattern: "groupProperties" }
+  - { id: posthog-group-key, kind: posthogGroupKeyPattern, certainty: structural, evidence: [agents-guidance, web-guidance], pattern: "$group_key" }
+  - { id: posthog-org-helper, kind: posthogOrgGroupHelperPattern, certainty: structural, evidence: [agents-guidance, web-guidance], pattern: "getGroupOptions" }
+  - { id: posthog-super-register, kind: posthogSuperPropertyPattern, certainty: structural, evidence: [agents-guidance], pattern: "posthog.register(" }
+  - { id: posthog-super-register-once, kind: posthogSuperPropertyPattern, certainty: structural, evidence: [agents-guidance], pattern: "posthog.register_once(" }
+  - { id: posthog-campaign, kind: posthogCampaignAttributionPattern, certainty: structural, evidence: [agents-guidance], pattern: "utm_" }
+  - { id: posthog-campaign-name, kind: posthogCampaignAttributionPattern, certainty: structural, evidence: [agents-guidance], pattern: "campaign" }
+  - { id: posthog-ref, kind: posthogCampaignAttributionPattern, certainty: structural, evidence: [agents-guidance], pattern: "ref" }

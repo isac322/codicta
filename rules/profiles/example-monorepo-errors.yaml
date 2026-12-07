@@ -1,0 +1,182 @@
+# Example monorepo per-project profile for rules/prisma-error-handling.yaml.
+#
+# Supplied to the rule as graph inputs by the caller (examples/run-domain.ts):
+#   profile  = this entire object (provenance, embedded in every Jev state)
+#   matchers = this file's `matchers` array (drives every project-specific
+#              classification; the rule DAG holds no path or package literal)
+#
+# Matcher kinds (the rule filters by `kind`; unknown kinds are ignored):
+#   path              {class, prefix?, contains?, suffix?, exact?}: repo-relative
+#                     file classification. Declared condition keys are ANDed; an
+#                     element with no condition key would match everything (never
+#                     do that). Class precedence (first wins):
+#                       excluded -> background -> request -> unknown
+#                     `request`    = synchronous user request path (tRPC/oRPC
+#                                    procedure, HTTP API route handler, server
+#                                    action) — the B2 "synchronous user write".
+#                     `background` = webhook handlers, queue workers, cron.
+#                     no hit       = unknown: B2 asks Jev with the path facts.
+#   prismaCall        {methodFullNameContains? | receiverPrefix?}: an owned CALL
+#                     is a Prisma client call when its methodFullName contains /
+#                     receiver starts with the value.
+#   prismaWrite       {method}: Prisma client method name that writes.
+#   prismaRead        {method}: Prisma client method name that reads.
+#   opaqueCall        {methodFullNamePrefix}: unresolved project-internal call
+#                     (workspace package / unknown receiver type) that may reach
+#                     Prisma; a blanket swallow over one is incomplete evidence.
+#   prismaErrorClass  {classContains}: `instanceof` class expression of the
+#                     Prisma known-request error (B1 narrowing; B6 exemption).
+#   causeChainDef     {name, fileContains}: where the sanctioned cause-chain
+#                     walker is defined (B5 applies only when it exists on base).
+#   errorClass        {classExact? | classContains?}: an `instanceof` target
+#                     class that IS an Error subclass able to carry a cause
+#                     chain. B6 only ever applies to discriminations on these.
+#   nonErrorClass     {classExact? | classContains?}: an `instanceof` target
+#                     class that is NOT an Error and has no cause chain (fetch
+#                     Response/Request/Headers, AbortSignal, URL, ...). A B6
+#                     site whose instanceof targets are all here is exempt —
+#                     B6 excludes type discriminations on non-Error types. A class on neither
+#                     list is asked to Jev (`classIsError`), P < 0.7 -> uncertain.
+#
+# `certainty`: "documented" = backed by an authored doc (sources); "structural"
+# = inferred from the repository tree / CPG naming.
+
+id: example-monorepo-errors-profile
+profileVersion: 1
+appliesTo:
+  repo: example/monorepo
+unmatchedMeaning: "Files matching no path matcher are classified unknown: every B1/B3-B6 check still applies; B2 (synchronous user write) is asked to Jev with the file path and enclosing method, and an unclear answer routes to review.uncertain, never to a finding or clean."
+
+sources:
+  - id: root-agents
+    kind: authored-doc
+    path: AGENTS.md
+    claims:
+      - "Frontend and API live in apps/web and apps/api."
+      - "Background jobs live under services/worker."
+  - id: database-agents
+    kind: authored-doc
+    path: packages/db/AGENTS.md
+    claims:
+      - "P2025, P2002 are expected concurrent-state errors. Narrow the catch to the code; never blanket-catch, and never swallow P2025 on a synchronous user write."
+      - "User-facing mutations live under apps/api/src/actions/."
+  - id: errors-agents
+    kind: authored-doc
+    path: packages/errors/AGENTS.md
+    claims:
+      - "causeChain() is the only way to traverse a cause chain."
+  - id: api-agents
+    kind: authored-doc
+    path: apps/api/AGENTS.md
+    claims:
+      - "apps/api exposes HTTP and RPC routes."
+  - id: tree
+    kind: repository-tree
+    path: "."
+    claims:
+      - "Webhook receivers live under apps/api/src/webhooks/."
+      - "Prisma client calls resolve to methodFullName '@acme/db/types:PrismaClient:<member>(<model>):<method>'."
+judgment:
+  model: "@cf/cloudflare/clef-flash"
+  combineMode: "max"
+  thresholds:
+    finding: 0.7
+    clean: 0.7
+  checks:
+    syncUserWrite: { enabled: true, weight: 1.0 }
+    p2025Swallowed: { enabled: true, weight: 1.0 }
+    statusDiscriminator: { enabled: true, weight: 1.0 }
+    causeForwarded: { enabled: true, weight: 1.0 }
+    classifies: { enabled: true, weight: 1.0 }
+    unwrapped: { enabled: true, weight: 1.0 }
+    classIsError: { enabled: true, weight: 1.0 }
+
+
+matchers:
+  # ---- excluded: tests, fixtures, generated, tooling ----------------------
+  - { id: ex-test-suffix, kind: path, class: excluded, certainty: structural, evidence: [tree], suffix: ".test.ts" }
+  - { id: ex-test-suffix-x, kind: path, class: excluded, certainty: structural, evidence: [tree], suffix: ".test.tsx" }
+  - { id: ex-spec-suffix, kind: path, class: excluded, certainty: structural, evidence: [tree], suffix: ".spec.ts" }
+  - { id: ex-spec-suffix-x, kind: path, class: excluded, certainty: structural, evidence: [tree], suffix: ".spec.tsx" }
+  - { id: ex-tests-dir, kind: path, class: excluded, certainty: structural, evidence: [tree], contains: "/__tests__/" }
+  - { id: ex-test-dir, kind: path, class: excluded, certainty: structural, evidence: [tree], contains: "/test/" }
+  - { id: ex-tests-plural, kind: path, class: excluded, certainty: structural, evidence: [tree], contains: "/tests/" }
+  - { id: ex-e2e, kind: path, class: excluded, certainty: structural, evidence: [tree], contains: "e2e/" }
+  - { id: ex-fixtures, kind: path, class: excluded, certainty: structural, evidence: [tree], contains: "/fixtures/" }
+  - { id: ex-mocks, kind: path, class: excluded, certainty: structural, evidence: [tree], contains: "/__mocks__/" }
+  - { id: ex-storybook, kind: path, class: excluded, certainty: structural, evidence: [tree], contains: "/.storybook/" }
+  - { id: ex-generated, kind: path, class: excluded, certainty: structural, evidence: [tree], contains: "/generated/" }
+  - { id: ex-dts, kind: path, class: excluded, certainty: structural, evidence: [tree], suffix: ".d.ts" }
+  - { id: ex-node-modules, kind: path, class: excluded, certainty: structural, evidence: [tree], contains: "node_modules/" }
+  - { id: ex-scripts, kind: path, class: excluded, certainty: structural, evidence: [tree], prefix: "scripts/" }
+
+  # ---- background: webhooks, workers ---------------------------------------
+  - { id: bg-api-webhooks, kind: path, class: background, certainty: structural, evidence: [tree], prefix: "apps/api/src/webhooks/" }
+  - { id: bg-worker, kind: path, class: background, certainty: documented, evidence: [root-agents], prefix: "services/worker/" }
+
+  # ---- request: synchronous user request paths -----------------------------
+  - { id: rq-api-routes, kind: path, class: request, certainty: documented, evidence: [api-agents, tree], prefix: "apps/api/src/routes/" }
+  - { id: rq-api-actions, kind: path, class: request, certainty: documented, evidence: [database-agents, tree], prefix: "apps/api/src/actions/" }
+  - { id: rq-app-router, kind: path, class: request, certainty: documented, evidence: [root-agents, tree], prefix: "apps/web/app/" }
+
+  # ---- Prisma client calls -------------------------------------------------
+  - { id: pc-client, kind: prismaCall, certainty: structural, evidence: [tree], methodFullNameContains: ":PrismaClient:" }
+  - { id: pc-tx, kind: prismaCall, certainty: structural, evidence: [tree], methodFullNameContains: "TransactionClient" }
+  - { id: pc-recv-this, kind: prismaCall, certainty: structural, evidence: [tree], receiverPrefix: "this.prisma." }
+  - { id: pc-recv-prisma, kind: prismaCall, certainty: structural, evidence: [tree], receiverPrefix: "prisma." }
+  - { id: pc-recv-tx, kind: prismaCall, certainty: structural, evidence: [tree], receiverPrefix: "tx." }
+  - { id: pw-create, kind: prismaWrite, certainty: documented, evidence: [database-agents], method: create }
+  - { id: pw-create-many, kind: prismaWrite, certainty: documented, evidence: [database-agents], method: createMany }
+  - { id: pw-create-many-ret, kind: prismaWrite, certainty: documented, evidence: [database-agents], method: createManyAndReturn }
+  - { id: pw-update, kind: prismaWrite, certainty: documented, evidence: [database-agents], method: update }
+  - { id: pw-update-many, kind: prismaWrite, certainty: documented, evidence: [database-agents], method: updateMany }
+  - { id: pw-upsert, kind: prismaWrite, certainty: documented, evidence: [database-agents], method: upsert }
+  - { id: pw-delete, kind: prismaWrite, certainty: documented, evidence: [database-agents], method: delete }
+  - { id: pw-delete-many, kind: prismaWrite, certainty: documented, evidence: [database-agents], method: deleteMany }
+  - { id: pw-execute-raw, kind: prismaWrite, certainty: documented, evidence: [database-agents], method: "$executeRaw" }
+  - { id: pw-execute-raw-unsafe, kind: prismaWrite, certainty: documented, evidence: [database-agents], method: "$executeRawUnsafe" }
+  - { id: pw-transaction, kind: prismaWrite, certainty: documented, evidence: [database-agents], method: "$transaction" }
+  - { id: pr-find-unique, kind: prismaRead, certainty: documented, evidence: [database-agents], method: findUnique }
+  - { id: pr-find-unique-throw, kind: prismaRead, certainty: documented, evidence: [database-agents], method: findUniqueOrThrow }
+  - { id: pr-find-first, kind: prismaRead, certainty: documented, evidence: [database-agents], method: findFirst }
+  - { id: pr-find-first-throw, kind: prismaRead, certainty: documented, evidence: [database-agents], method: findFirstOrThrow }
+  - { id: pr-find-many, kind: prismaRead, certainty: documented, evidence: [database-agents], method: findMany }
+  - { id: pr-count, kind: prismaRead, certainty: documented, evidence: [database-agents], method: count }
+  - { id: pr-aggregate, kind: prismaRead, certainty: documented, evidence: [database-agents], method: aggregate }
+  - { id: pr-group-by, kind: prismaRead, certainty: documented, evidence: [database-agents], method: groupBy }
+  - { id: pr-query-raw, kind: prismaRead, certainty: documented, evidence: [database-agents], method: "$queryRaw" }
+  - { id: pr-query-raw-unsafe, kind: prismaRead, certainty: documented, evidence: [database-agents], method: "$queryRawUnsafe" }
+
+  # ---- opaque project-internal calls (may reach Prisma) --------------------
+  - { id: oc-unknown, kind: opaqueCall, certainty: structural, evidence: [tree], methodFullNamePrefix: "<unknownFullName>" }
+  - { id: oc-workspace, kind: opaqueCall, certainty: structural, evidence: [tree], methodFullNamePrefix: "@acme/" }
+  - { id: oc-opts, kind: opaqueCall, certainty: structural, evidence: [tree], methodFullNamePrefix: "opts:" }
+  - { id: oc-deps, kind: opaqueCall, certainty: structural, evidence: [tree], methodFullNamePrefix: "deps:" }
+  - { id: oc-ctx, kind: opaqueCall, certainty: structural, evidence: [tree], methodFullNamePrefix: "ctx:" }
+
+  # ---- Prisma known-request error class ------------------------------------
+  - { id: pe-known-request, kind: prismaErrorClass, certainty: documented, evidence: [database-agents], classContains: "PrismaClientKnownRequestError" }
+
+  # ---- sanctioned cause-chain walker ---------------------------------------
+  - { id: cc-errors, kind: causeChainDef, certainty: documented, evidence: [errors-agents], name: causeChain, fileContains: "packages/errors/" }
+
+  # ---- instanceof class lists (B6 type-discrimination scope) -------------
+  # Error subclasses: able to carry a cause chain -> B6 applies to code that
+  # discriminates on them.
+  - { id: ec-error-suffix, kind: errorClass, certainty: structural, evidence: [tree], classContains: "Error" }
+  - { id: ec-exception-suffix, kind: errorClass, certainty: structural, evidence: [tree], classContains: "Exception" }
+  - { id: ec-prisma-known, kind: errorClass, certainty: documented, evidence: [database-agents], classContains: "PrismaClientKnownRequestError" }
+  - { id: ec-prisma-unknown, kind: errorClass, certainty: documented, evidence: [database-agents], classContains: "PrismaClientUnknownRequestError" }
+  - { id: ec-prisma-validation, kind: errorClass, certainty: documented, evidence: [database-agents], classContains: "PrismaClientValidationError" }
+  - { id: ec-prisma-init, kind: errorClass, certainty: documented, evidence: [database-agents], classContains: "PrismaClientInitializationError" }
+  - { id: ec-prisma-rust, kind: errorClass, certainty: documented, evidence: [database-agents], classContains: "PrismaClientRustPanicError" }
+  # Non-Error types: no cause chain -> B6 does not apply to `instanceof` them.
+  - { id: nc-response, kind: nonErrorClass, certainty: structural, evidence: [tree], classExact: "Response" }
+  - { id: nc-request, kind: nonErrorClass, certainty: structural, evidence: [tree], classExact: "Request" }
+  - { id: nc-headers, kind: nonErrorClass, certainty: structural, evidence: [tree], classExact: "Headers" }
+  - { id: nc-abort-signal, kind: nonErrorClass, certainty: structural, evidence: [tree], classExact: "AbortSignal" }
+  - { id: nc-url, kind: nonErrorClass, certainty: structural, evidence: [tree], classExact: "URL" }
+  - { id: nc-url-search, kind: nonErrorClass, certainty: structural, evidence: [tree], classExact: "URLSearchParams" }
+  - { id: nc-form-data, kind: nonErrorClass, certainty: structural, evidence: [tree], classExact: "FormData" }
+  - { id: nc-blob, kind: nonErrorClass, certainty: structural, evidence: [tree], classExact: "Blob" }
+  - { id: nc-file, kind: nonErrorClass, certainty: structural, evidence: [tree], classExact: "File" }

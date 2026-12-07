@@ -1,0 +1,286 @@
+# Diff-scoped monorepo logging, ORM runtime, and environment-access guard.
+schemaVersion: "1"
+name: monorepo-logging-and-env-guard
+
+inputs:
+  repo: { mode: single, type: string }
+  base: { mode: single, type: string }
+  head: { mode: single, type: string }
+  profile:
+    mode: single
+    type:
+      object:
+        required:
+          id: string
+          profileVersion: number
+          unmatchedMeaning: string
+          appliesTo:
+            object:
+              required: { repo: string }
+              optional: { pinnedHead: string, pinnedBase: string }
+          sources:
+            array:
+              object:
+                required: { id: string, kind: string, path: string, claims: { array: string } }
+                optional: { revision: string }
+          matchers:
+            array:
+              object:
+                required: { id: string, kind: string, certainty: string, evidence: { array: string } }
+                optional: { prefix: string, contains: string, suffix: string, exact: string, callName: string, pattern: string }
+        optional:
+          judgment:
+            object:
+              optional:
+                model: string
+                combineMode: string
+                thresholds:
+                  object:
+                    optional: { finding: number, clean: number }
+  matchers:
+    mode: single
+    type:
+      array:
+        object:
+          required: { id: string, kind: string, certainty: string, evidence: { array: string } }
+          optional: { prefix: string, contains: string, suffix: string, exact: string, callName: string, pattern: string }
+nodes:
+  - { id: repo, type: input, config: { input: repo } }
+  - { id: base, type: input, config: { input: base } }
+  - { id: head, type: input, config: { input: head } }
+  - { id: profile, type: input, config: { input: profile } }
+  - { id: matchers, type: input, config: { input: matchers } }
+  - { id: headTree, type: git.materialize, config: {} }
+  - { id: diff, type: git.diff, config: {} }
+  - { id: headGraph, type: analyzer.build, config: { provider: joern } }
+  - id: headMethods
+    type: query
+    onError: route
+    config:
+      op: select
+      label: METHOD
+      intersectsDiff: true
+      diffSide: head
+      where:
+        op: All
+        operands:
+          - { op: Exists, operands: [ { node: [ source, file ] } ] }
+          - { op: Exists, operands: [ { node: [ fields, isExternal ] } ] }
+          - { op: Equals, operands: [ { node: [ fields, isExternal ] }, { literal: false } ] }
+          - { op: Exists, operands: [ { node: [ fields, name ] } ] }
+          - { op: NotEquals, operands: [ { node: [ fields, name ] }, { literal: ":program" } ] }
+  - id: headRows
+    type: compose
+    config:
+      inputs: { profile: single }
+      fields:
+        file: { field: [ source, file ] }
+        nodeId: { field: [ nodeId ] }
+        method: { field: [ fields ] }
+        lineStart: { field: [ source, lineStart ] }
+        lineEnd: { field: [ source, lineEnd ] }
+        sourceCode: { op: Coalesce, operands: [ { field: [ fields, sourceCode ] }, { field: [ fields, ownedSourceCode ] }, { field: [ fields, code ] }, { literal: "" } ] }
+        ownedSourceCode: { field: [ fields, ownedSourceCode ] }
+        calls: { op: Coalesce, operands: [ { field: [ fields, ownedCalls ] }, { field: [ fields, calls ] }, { literal: [] } ] }
+        decisions: { op: Coalesce, operands: [ { field: [ fields, ownedDecisions ] }, { literal: [] } ] }
+        trys: { op: Coalesce, operands: [ { field: [ fields, ownedTrys ] }, { literal: [] } ] }
+        pf: { input: profile }
+  - { id: headGroups, type: group, config: { key: { field: [ file ] } } }
+  - id: headFacts0
+    type: compose
+    config:
+      inputs: { matchers: single }
+      fields:
+        file: { field: [ key ] }
+        fileSource:
+          op: Join
+          operands:
+            - map:
+                over: { field: [ members ] }
+                to: { elem: [ value, sourceCode ] }
+            - { literal: "\n" }
+        pf:
+          object:
+            appScopes:
+              map:
+                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: appScope } ] }, { op: Exists, operands: [ { elem: [ prefix ] } ] } ] } } }
+                to: { elem: [ prefix ] }
+            loggingPackageScopes:
+              map:
+                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: loggingPackageScope } ] }, { op: Exists, operands: [ { elem: [ prefix ] } ] } ] } } }
+                to: { elem: [ prefix ] }
+            bundledWorkerScopes:
+              map:
+                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: bundledWorkerScope } ] }, { op: Exists, operands: [ { elem: [ prefix ] } ] } ] } } }
+                to: { elem: [ prefix ] }
+            webAppScopes:
+              map:
+                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: webAppScope } ] }, { op: Exists, operands: [ { elem: [ prefix ] } ] } ] } } }
+                to: { elem: [ prefix ] }
+            testAppScopes:
+              map:
+                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: testAppScope } ] }, { op: Exists, operands: [ { elem: [ prefix ] } ] } ] } } }
+                to: { elem: [ prefix ] }
+            webEnvExcludes:
+              map:
+                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: webEnvExclude } ] }, { op: Exists, operands: [ { elem: [ exact ] } ] } ] } } }
+                to: { elem: [ exact ] }
+            testEnvExcludes:
+              map:
+                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: testEnvExclude } ] }, { op: Exists, operands: [ { elem: [ exact ] } ] } ] } } }
+                to: { elem: [ exact ] }
+            legacyLoggerPatterns:
+              map:
+                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: legacyLoggerImportPattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] } } }
+                to: { elem: [ pattern ] }
+            unsafeOrmPatterns:
+              map:
+                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: unsafeOrmBundleImportPattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] } } }
+                to: { elem: [ pattern ] }
+            ormValuesPatterns:
+              map:
+                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: ormValuesImportPattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] } } }
+                to: { elem: [ pattern ] }
+            ormImportPrefixes:
+              map:
+                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: ormValueImportPrefix } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] } } }
+                to: { elem: [ pattern ] }
+            directProcessEnvPatterns:
+              map:
+                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: directProcessEnvPattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] } } }
+                to: { elem: [ pattern ] }
+        excludedIds:
+          map:
+            over:
+              filter:
+                over: { input: matchers }
+                where:
+                  op: All
+                  operands:
+                    - { op: Equals, operands: [ { elem: [ kind ] }, { literal: excluded } ] }
+                    - { op: Any, operands: [ { op: Exists, operands: [ { elem: [ prefix ] } ] }, { op: Exists, operands: [ { elem: [ contains ] } ] }, { op: Exists, operands: [ { elem: [ suffix ] } ] }, { op: Exists, operands: [ { elem: [ exact ] } ] } ] }
+                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ prefix ] } ] }, { op: StartsWith, operands: [ { field: [ key ] }, { elem: [ prefix ] } ] }, { literal: true } ] }
+                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ contains ] } ] }, { op: Contains, operands: [ { field: [ key ] }, { elem: [ contains ] } ] }, { literal: true } ] }
+                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ suffix ] } ] }, { op: EndsWith, operands: [ { field: [ key ] }, { elem: [ suffix ] } ] }, { literal: true } ] }
+                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ exact ] } ] }, { op: Equals, operands: [ { field: [ key ] }, { elem: [ exact ] } ] }, { literal: true } ] }
+            to: { elem: [ id ] }
+  - id: headFacts
+    type: compose
+    config:
+      fields:
+        file: { field: [ file ] }
+        fileSource: { field: [ fileSource ] }
+        pf: { field: [ pf ] }
+        excludedIds: { field: [ excludedIds ] }
+        legacyLoggerImport:
+          op: All
+          operands:
+            - { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ pf, appScopes ] } ] }
+            - { op: Not, operands: [ { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ pf, loggingPackageScopes ] } ] } ] }
+            - { op: ContainsAny, operands: [ { field: [ fileSource ] }, { field: [ pf, legacyLoggerPatterns ] } ] }
+        unsafeOrmRuntimeImportInBundle:
+          op: All
+          operands:
+            - { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ pf, bundledWorkerScopes ] } ] }
+            - { op: ContainsAny, operands: [ { field: [ fileSource ] }, { field: [ pf, ormImportPrefixes ] } ] }
+            - { op: ContainsAny, operands: [ { field: [ fileSource ] }, { field: [ pf, unsafeOrmPatterns ] } ] }
+            - { op: Not, operands: [ { op: ContainsAny, operands: [ { field: [ fileSource ] }, { field: [ pf, ormValuesPatterns ] } ] } ] }
+        directProcessEnvAccess:
+          op: Any
+          operands:
+            - op: All
+              operands:
+                - { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ pf, webAppScopes ] } ] }
+                - { op: Not, operands: [ { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ pf, webEnvExcludes ] } ] } ] }
+                - { op: ContainsAny, operands: [ { field: [ fileSource ] }, { field: [ pf, directProcessEnvPatterns ] } ] }
+            - op: All
+              operands:
+                - { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ pf, testAppScopes ] } ] }
+                - { op: Not, operands: [ { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ pf, testEnvExcludes ] } ] } ] }
+                - { op: ContainsAny, operands: [ { field: [ fileSource ] }, { field: [ pf, directProcessEnvPatterns ] } ] }
+  - id: headCandidates
+    type: filter
+    config:
+      where:
+        op: All
+        operands:
+          - { op: Not, operands: [ { op: Exists, operands: [ { field: [ excludedIds, 0 ] } ] } ] }
+          - { op: Any, operands: [ { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ pf, appScopes ] } ] }, { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ pf, bundledWorkerScopes ] } ] }, { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ pf, webAppScopes ] } ] }, { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ pf, testAppScopes ] } ] } ] }
+  - id: evaluated
+    type: compose
+    config:
+      fields:
+        file: { field: [ file ] }
+        fileSource: { field: [ fileSource ] }
+        pf: { field: [ pf ] }
+        excludedIds: { field: [ excludedIds ] }
+        legacyLoggerImport: { field: [ legacyLoggerImport ] }
+        unsafeOrmRuntimeImportInBundle: { field: [ unsafeOrmRuntimeImportInBundle ] }
+        directProcessEnvAccess: { field: [ directProcessEnvAccess ] }
+  - id: reports
+    type: compose
+    config:
+      fields:
+        facts:
+          object:
+            file: { field: [ file ] }
+            fileSource: { field: [ fileSource ] }
+            legacyLoggerImport: { field: [ legacyLoggerImport ] }
+            unsafeOrmRuntimeImportInBundle: { field: [ unsafeOrmRuntimeImportInBundle ] }
+            directProcessEnvAccess: { field: [ directProcessEnvAccess ] }
+        report:
+          object:
+            ruleId: { literal: monorepo-logging-and-env-guard }
+            publicReasonCode: { literal: monorepo-logging-and-env-guard }
+            file: { field: [ file ] }
+            lineStart: { literal: 0 }
+            lineEnd: { literal: 0 }
+            subject: { field: [ file ] }
+            legacyLoggerImport: { field: [ legacyLoggerImport ] }
+            unsafeOrmRuntimeImportInBundle: { field: [ unsafeOrmRuntimeImportInBundle ] }
+            directProcessEnvAccess: { field: [ directProcessEnvAccess ] }
+            bucket:
+              op: If
+              operands:
+                - { op: Exists, operands: [ { field: [ excludedIds, 0 ] } ] }
+                - { literal: excluded }
+                - { op: If, operands: [ { op: Any, operands: [ { field: [ legacyLoggerImport ] }, { field: [ unsafeOrmRuntimeImportInBundle ] }, { field: [ directProcessEnvAccess ] } ] }, { literal: finding }, { literal: clean } ] }
+            evidence:
+              array:
+                - object:
+                    label: { literal: source }
+                    text: { field: [ fileSource ] }
+        headLink: { object: { file: { field: [ file ] }, line: { literal: 0 } } }
+  - { id: findings, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: finding } ] } } }
+  - { id: uncertain, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: uncertain } ] } } }
+  - { id: excluded, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: excluded } ] } } }
+  - { id: clean, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: clean } ] } } }
+  - { id: review, type: output, config: { name: review, inputs: { records: items, findings: items, uncertain: items, excluded: items, clean: items, deletionCoverage: items } } }
+edges:
+  - { from: repo.value, to: headTree.repo }
+  - { from: repo.value, to: diff.repo }
+  - { from: base.value, to: diff.base }
+  - { from: head.value, to: diff.head }
+  - { from: head.value, to: headTree.revision }
+  - { from: headTree.dir, to: headGraph.dir }
+  - { from: headGraph.graph, to: headMethods.graph }
+  - { from: diff.diff, to: headMethods.diff }
+  - { from: headMethods.nodes, to: headRows.items }
+  - { from: headRows.states, to: headGroups.items }
+  - { from: headGroups.groups, to: headFacts0.items }
+  - { from: matchers.value, to: headFacts0.matchers }
+  - { from: headFacts0.states, to: headFacts.items }
+  - { from: headFacts.states, to: headCandidates.items }
+  - { from: headCandidates.matched, to: evaluated.items }
+  - { from: evaluated.states, to: reports.items }
+  - { from: reports.states, to: findings.items }
+  - { from: reports.states, to: uncertain.items }
+  - { from: reports.states, to: excluded.items }
+  - { from: reports.states, to: clean.items }
+  - { from: reports.states, to: review.records }
+  - { from: findings.matched, to: review.findings }
+  - { from: uncertain.matched, to: review.uncertain }
+  - { from: excluded.matched, to: review.excluded }
+  - { from: clean.matched, to: review.clean }
+  - { from: diff.files, to: review.deletionCoverage }
+  - { from: profile.value, to: headRows.profile }

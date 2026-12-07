@@ -1,0 +1,43 @@
+# Project profile for rules/workspace-package-and-bunfig-invariants.yaml.
+id: example-monorepo-workspace-config-profile
+profileVersion: 1
+appliesTo:
+  repo: example/monorepo
+unmatchedMeaning: "Unmatched files remain in scope; only explicitly excluded paths are omitted."
+sources:
+  - id: package-naming
+    kind: authored-doc
+    path: "AGENTS.md"
+    claims:
+      - "Workspace packages use the repository's package naming convention."
+  - id: workspace-hard-constraints
+    kind: authored-doc
+    path: "packages/AGENTS.md"
+    claims:
+      - "Workspace packages do not use file or link dependency protocols."
+  - id: bounded-context-exports
+    kind: authored-doc
+    path: "packages/bounded-contexts/AGENTS.md"
+    claims:
+      - "Bounded-context package exports preserve the exports-map boundary."
+      - "Bounded-context packages use the repository scope name."
+  - id: repository-tree
+    kind: repository-tree
+    path: "."
+    claims:
+      - "Package and Bun configuration files are the reviewed workspace artifacts."
+matchers:
+  - { id: ex-test-json, kind: excluded, certainty: structural, evidence: [repository-tree], suffix: ".test.json" }
+  - { id: ex-fixtures-dir, kind: excluded, certainty: structural, evidence: [repository-tree], contains: "/fixtures/" }
+  - { id: workspace-packages, kind: workspacePackageScope, certainty: structural, evidence: [repository-tree], prefix: "packages/" }
+  - { id: bounded-contexts, kind: boundedContextScope, certainty: structural, evidence: [repository-tree], prefix: "packages/bounded-contexts/" }
+  - { id: bunfig-production-space, kind: forbiddenBunfigPattern, certainty: structural, evidence: [workspace-hard-constraints], pattern: "production = true" }
+  - { id: bunfig-production-tight, kind: forbiddenBunfigPattern, certainty: structural, evidence: [workspace-hard-constraints], pattern: "production=true" }
+  - { id: file-dependency, kind: forbiddenDepProtocol, certainty: structural, evidence: [workspace-hard-constraints], pattern: "\"file:" }
+  - { id: link-dependency, kind: forbiddenDepProtocol, certainty: structural, evidence: [workspace-hard-constraints], pattern: "\"link:" }
+  - { id: domain-export, kind: forbiddenBoundedContextExport, certainty: structural, evidence: [bounded-context-exports], pattern: "\"./domain/" }
+  - { id: infrastructure-export, kind: forbiddenBoundedContextExport, certainty: structural, evidence: [bounded-context-exports], pattern: "\"./infrastructure/" }
+  - { id: domain-wildcard-export, kind: forbiddenBoundedContextExport, certainty: structural, evidence: [bounded-context-exports], pattern: "./src/domain/*" }
+  - { id: infrastructure-wildcard-export, kind: forbiddenBoundedContextExport, certainty: structural, evidence: [bounded-context-exports], pattern: "./src/infrastructure/*" }
+  - { id: legacy-scope-spaced, kind: forbiddenBoundedContextNamePrefix, certainty: structural, evidence: [package-naming, bounded-context-exports], pattern: "\"name\": \"@acme-legacy/" }
+  - { id: legacy-scope-tight, kind: forbiddenBoundedContextNamePrefix, certainty: structural, evidence: [package-naming, bounded-context-exports], pattern: "\"name\":\"@acme-legacy/" }

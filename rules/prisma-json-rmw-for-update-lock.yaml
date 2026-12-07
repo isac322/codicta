@@ -1,0 +1,346 @@
+# Generic JSON read-modify-write locking rule.
+# Paths, call names, and source patterns are supplied by the profile.
+schemaVersion: "1"
+name: prisma-json-rmw-for-update-lock
+
+inputs:
+  repo: { mode: single, type: string }
+  base: { mode: single, type: string }
+  head: { mode: single, type: string }
+  profile:
+    mode: single
+    type:
+      object:
+        required:
+          id: string
+          profileVersion: number
+          unmatchedMeaning: string
+          appliesTo:
+            object:
+              required: { repo: string }
+              optional: { pinnedHead: string, pinnedBase: string }
+          sources:
+            array:
+              object:
+                required: { id: string, kind: string, path: string, claims: { array: string } }
+                optional: { revision: string }
+          matchers:
+            array:
+              object:
+                required: { id: string, kind: string, certainty: string, evidence: { array: string } }
+                optional: { prefix: string, contains: string, suffix: string, callName: string, pattern: string }
+        optional:
+          judgment:
+            object:
+              optional:
+                model: string
+                combineMode: string
+                thresholds:
+                  object:
+                    optional: { finding: number, clean: number }
+  matchers:
+    mode: single
+    type:
+      array:
+        object:
+          required: { id: string, kind: string, certainty: string, evidence: { array: string } }
+          optional: { prefix: string, contains: string, suffix: string, callName: string, pattern: string }
+
+nodes:
+  - { id: repo, type: input, config: { input: repo } }
+  - { id: base, type: input, config: { input: base } }
+  - { id: head, type: input, config: { input: head } }
+  - { id: profile, type: input, config: { input: profile } }
+  - { id: matchers, type: input, config: { input: matchers } }
+  - { id: headTree, type: git.materialize, config: {} }
+  - { id: diff, type: git.diff, config: {} }
+  - { id: headGraph, type: analyzer.build, config: { provider: joern } }
+
+  - id: headMethods
+    type: query
+    onError: route
+    config:
+      intersectsDiff: true
+      diffSide: head
+      op: select
+      label: METHOD
+      where:
+        op: All
+        operands:
+          - { op: Exists, operands: [ { node: [ source, file ] } ] }
+          - { op: Exists, operands: [ { node: [ fields, isExternal ] } ] }
+          - { op: Equals, operands: [ { node: [ fields, isExternal ] }, { literal: false } ] }
+  - id: headRows
+    type: compose
+    onError: route
+    config:
+      fields:
+        file: { field: [ source, file ] }
+        method: { field: [ fields ] }
+        sourceCode: { op: Coalesce, operands: [ { field: [ fields, sourceCode ] }, { field: [ fields, ownedSourceCode ] }, { field: [ fields, code ] }, { literal: "" } ] }
+        calls: { op: Coalesce, operands: [ { field: [ fields, ownedCalls ] }, { literal: [] } ] }
+        callNames:
+          map:
+            over: { op: Coalesce, operands: [ { field: [ fields, ownedCalls ] }, { literal: [] } ] }
+            to: { elem: [ callName ] }
+  - id: headGroups
+    type: group
+    onError: route
+    config: { key: { field: [ file ] } }
+  - id: headFacts0
+    type: compose
+    onError: route
+    config:
+      inputs: { matchers: single }
+      fields:
+        file: { field: [ key ] }
+        fileSource:
+          op: Join
+          operands:
+            - map:
+                over: { field: [ members ] }
+                to: { op: Coalesce, operands: [ { elem: [ value, sourceCode ] }, { literal: "" } ] }
+            - { literal: "\n" }
+        callNames:
+          op: Flatten
+          operands:
+            - map:
+                over: { field: [ members ] }
+                to: { elem: [ value, callNames ] }
+        calls:
+          op: Flatten
+          operands:
+            - map:
+                over: { field: [ members ] }
+                to: { elem: [ value, calls ] }
+        pf:
+          object:
+            updateCalls:
+              map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where:
+                      op: All
+                      operands:
+                        - { op: Equals, operands: [ { elem: [ kind ] }, { literal: updateMethodCall } ] }
+                        - { op: Exists, operands: [ { elem: [ callName ] } ] }
+                to: { elem: [ callName ] }
+            jsonSpreadPatterns:
+              map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where:
+                      op: All
+                      operands:
+                        - { op: Equals, operands: [ { elem: [ kind ] }, { literal: jsonSpreadMergePattern } ] }
+                        - { op: Exists, operands: [ { elem: [ pattern ] } ] }
+                to: { elem: [ pattern ] }
+            rowLockPatterns:
+              map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where:
+                      op: All
+                      operands:
+                        - { op: Equals, operands: [ { elem: [ kind ] }, { literal: rowLockPattern } ] }
+                        - { op: Exists, operands: [ { elem: [ pattern ] } ] }
+                to: { elem: [ pattern ] }
+        excludedIds:
+          map:
+            over:
+              filter:
+                over: { input: matchers }
+                where:
+                  op: All
+                  operands:
+                    - { op: Equals, operands: [ { elem: [ kind ] }, { literal: excluded } ] }
+                    - { op: Any, operands: [ { op: Exists, operands: [ { elem: [ prefix ] } ] }, { op: Exists, operands: [ { elem: [ contains ] } ] }, { op: Exists, operands: [ { elem: [ suffix ] } ] } ] }
+                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ prefix ] } ] }, { op: StartsWith, operands: [ { field: [ key ] }, { elem: [ prefix ] } ] }, { literal: true } ] }
+                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ contains ] } ] }, { op: Contains, operands: [ { field: [ key ] }, { elem: [ contains ] } ] }, { literal: true } ] }
+                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ suffix ] } ] }, { op: EndsWith, operands: [ { field: [ key ] }, { elem: [ suffix ] } ] }, { literal: true } ] }
+            to: { elem: [ id ] }
+        hasUpdateCall:
+          op: Overlaps
+          operands:
+            - op: Flatten
+              operands:
+                - map:
+                    over: { field: [ members ] }
+                    to: { elem: [ value, callNames ] }
+            - map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where:
+                      op: All
+                      operands:
+                        - { op: Equals, operands: [ { elem: [ kind ] }, { literal: updateMethodCall } ] }
+                        - { op: Exists, operands: [ { elem: [ callName ] } ] }
+                to: { elem: [ callName ] }
+        excluded:
+          op: In
+          operands:
+            - { literal: true }
+            - map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where:
+                      op: All
+                      operands:
+                        - { op: Equals, operands: [ { elem: [ kind ] }, { literal: excluded } ] }
+                        - { op: Any, operands: [ { op: Exists, operands: [ { elem: [ prefix ] } ] }, { op: Exists, operands: [ { elem: [ contains ] } ] }, { op: Exists, operands: [ { elem: [ suffix ] } ] } ] }
+                        - { op: If, operands: [ { op: Exists, operands: [ { elem: [ prefix ] } ] }, { op: StartsWith, operands: [ { field: [ key ] }, { elem: [ prefix ] } ] }, { literal: true } ] }
+                        - { op: If, operands: [ { op: Exists, operands: [ { elem: [ contains ] } ] }, { op: Contains, operands: [ { field: [ key ] }, { elem: [ contains ] } ] }, { literal: true } ] }
+                        - { op: If, operands: [ { op: Exists, operands: [ { elem: [ suffix ] } ] }, { op: EndsWith, operands: [ { field: [ key ] }, { elem: [ suffix ] } ] }, { literal: true } ] }
+                to: { literal: true }
+  - id: headFacts
+    type: compose
+    onError: route
+    config:
+      fields:
+        file: { field: [ file ] }
+        fileSource: { field: [ fileSource ] }
+        callNames: { field: [ callNames ] }
+        pf: { field: [ pf ] }
+        excludedIds: { field: [ excludedIds ] }
+        hasUpdateCall: { field: [ hasUpdateCall ] }
+        excluded: { field: [ excluded ] }
+        calls: { field: [ calls ] }
+        updateCallCode:
+          op: Join
+          operands:
+            - map:
+                over:
+                  filter:
+                    over: { field: [ calls ] }
+                    where:
+                      op: In
+                      operands: [ { elem: [ callName ] }, { field: [ pf, updateCalls ] } ]
+                to:
+                  op: RegexReplace
+                  operands:
+                    - { op: Coalesce, operands: [ { elem: [ code ] }, { elem: [ arguments, 0, code ] }, { literal: "" } ] }
+                    - { literal: "//[^\\n]*|/\\*[\\s\\S]*?\\*/" }
+                    - { literal: "" }
+            - { literal: "\n" }
+  - id: headCandidates
+    type: filter
+    onError: route
+    config:
+      where: { op: Equals, operands: [ { field: [ hasUpdateCall ] }, { literal: true } ] }
+  - id: evaluated
+    type: compose
+    onError: route
+    config:
+      fields:
+        file: { field: [ file ] }
+        source: { field: [ fileSource ] }
+        excludedState: { field: [ excluded ] }
+        updateState: { field: [ hasUpdateCall ] }
+        updateCallCode: { field: [ updateCallCode ] }
+        updateCode:
+          op: If
+          operands:
+            - { op: NotEquals, operands: [ { field: [ updateCallCode ] }, { literal: "" } ] }
+            - { field: [ updateCallCode ] }
+            - op: RegexReplace
+              operands:
+                - { field: [ fileSource ] }
+                - { literal: "//[^\\n]*|/\\*[\\s\\S]*?\\*/" }
+                - { literal: "" }
+        unlockedJsonReadModifyWrite:
+          op: All
+          operands:
+            - { field: [ hasUpdateCall ] }
+            - op: ContainsAny
+              operands:
+                - op: If
+                  operands:
+                    - { op: NotEquals, operands: [ { field: [ updateCallCode ] }, { literal: "" } ] }
+                    - { field: [ updateCallCode ] }
+                    - op: RegexReplace
+                      operands:
+                        - { field: [ fileSource ] }
+                        - { literal: "//[^\\n]*|/\\*[\\s\\S]*?\\*/" }
+                        - { literal: "" }
+                - { field: [ pf, jsonSpreadPatterns ] }
+            - { op: Not, operands: [ { op: ContainsAny, operands: [ { field: [ fileSource ] }, { field: [ pf, rowLockPatterns ] } ] } ] }
+  - id: reports
+    type: compose
+    onError: route
+    config:
+      fields:
+        facts: { object: { file: { field: [ file ] } } }
+        report:
+          object:
+            ruleId: { literal: prisma-json-rmw-for-update-lock }
+            publicReasonCode: { literal: prisma-json-rmw-for-update-lock }
+            file: { field: [ file ] }
+            lineStart: { literal: 0 }
+            lineEnd: { literal: 0 }
+            subject: { field: [ file ] }
+            bucket:
+              op: If
+              operands:
+                - { field: [ excludedState ] }
+                - { literal: excluded }
+                - op: If
+                  operands:
+                    - { field: [ unlockedJsonReadModifyWrite ] }
+                    - { literal: finding }
+                    - { literal: clean }
+            unlockedJsonReadModifyWrite: { field: [ unlockedJsonReadModifyWrite ] }
+            evidence:
+              array:
+                - object:
+                    label: { literal: source }
+                    text: { field: [ source ] }
+        updateState: { field: [ updateState ] }
+        unlockedJsonReadModifyWrite: { field: [ unlockedJsonReadModifyWrite ] }
+  - { id: findings, type: filter, onError: route, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: finding } ] } } }
+  - { id: uncertain, type: filter, onError: route, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: uncertain } ] } } }
+  - { id: excluded, type: filter, onError: route, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: excluded } ] } } }
+  - { id: clean, type: filter, onError: route, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: clean } ] } } }
+  - id: review
+    type: output
+    config:
+      name: review
+      inputs:
+        records: items
+        findings: items
+        uncertain: items
+        excluded: items
+        clean: items
+        deletionCoverage: items
+
+edges:
+  - { from: repo.value, to: headTree.repo }
+  - { from: repo.value, to: diff.repo }
+  - { from: base.value, to: diff.base }
+  - { from: head.value, to: diff.head }
+  - { from: head.value, to: headTree.revision }
+  - { from: headTree.dir, to: headGraph.dir }
+  - { from: headGraph.graph, to: headMethods.graph }
+  - { from: diff.diff, to: headMethods.diff }
+  - { from: headMethods.nodes, to: headRows.items }
+  - { from: headRows.states, to: headGroups.items }
+  - { from: headGroups.groups, to: headFacts0.items }
+  - { from: matchers.value, to: headFacts0.matchers }
+  - { from: headFacts0.states, to: headFacts.items }
+  - { from: headFacts.states, to: headCandidates.items }
+  - { from: headCandidates.matched, to: evaluated.items }
+  - { from: evaluated.states, to: reports.items }
+  - { from: reports.states, to: findings.items }
+  - { from: reports.states, to: uncertain.items }
+  - { from: reports.states, to: excluded.items }
+  - { from: reports.states, to: clean.items }
+  - { from: reports.states, to: review.records }
+  - { from: findings.matched, to: review.findings }
+  - { from: uncertain.matched, to: review.uncertain }
+  - { from: excluded.matched, to: review.excluded }
+  - { from: clean.matched, to: review.clean }
+  - { from: diff.files, to: review.deletionCoverage }

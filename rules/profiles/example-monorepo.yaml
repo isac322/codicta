@@ -1,0 +1,133 @@
+# Example monorepo per-project layer profile for rules/domain-logic-leakage.yaml.
+#
+# Supplied to the rule as graph inputs by the caller (see examples/run-domain.ts):
+#   profile  = this entire object (provenance visible inside every Jev state)
+#   matchers = this file's `matchers` array (drives layer classification)
+#
+# This file is the single source of truth for path-to-layer assignment and its
+# provenance. The DAG contains NO path patterns; it evaluates matcher elements
+# with generic StartsWith/Contains/EndsWith/Equals operands.
+#
+# Matcher semantics (consumed verbatim by the rule's classify node):
+#   - Every element needs `id`, `layer`, `certainty`, `evidence`.
+#   - Path condition keys — prefix / contains / suffix / exact — are ANDed
+#     within one element; an omitted key skips that test. An element with no
+#     condition key would match everything (never do that).
+#   - An element is a hit iff every declared condition holds for the record's
+#     repo-relative POSIX file path.
+#   - At least one element per `layer` must carry `evidence`; an empty matchers
+#     array classifies every file as "unknown".
+#   - `certainty` is honest attribution:
+#       "documented" = backed by an authored architecture document
+#                      (RFC / ADR in sources)
+#       "structural" = inferred from the concrete repository tree/package
+#                      contents from the repository layout (no authored doc)
+#   - `evidence` lists source ids from `sources` (provenance, not engine logic).
+#
+# Layer taxonomy and the rule's evaluation precedence (first wins):
+#   excluded -> domain -> application -> infrastructure -> presentation ->
+#   unknown
+# `excluded` and `domain` keep a method out of judgment entirely (surfaced via
+# the review.excluded / review.domainScope outputs). `application` (use cases)
+# is not judged either: the rule lists it under review.excluded with an
+# excludedReason, since use-case orchestration and domain logic belong there.
+# `unknown` is judged but can only reach review.uncertain (criteria undefined)
+# and is additionally surfaced via review.unclassified — never silently dropped.
+# Judgment provider and sub-question combination policy. The rule asks four
+# orthogonal checks on the same evidence state, then combines their
+# probabilities according to this profile.
+judgment:
+  model: "@cf/cloudflare/clef"
+  combineMode: "max"
+  thresholds:
+    finding: 0.7
+    clean: 0.7
+  checks:
+    composesUseCases: { enabled: true, weight: 1.0 }
+    filtersBusinessEntities: { enabled: true, weight: 1.0 }
+    decidesBusinessTiming: { enabled: true, weight: 1.0 }
+    definesDomainRule: { enabled: true, weight: 1.0 }
+
+
+id: example-monorepo-layer-profile
+profileVersion: 1
+appliesTo:
+  repo: example/monorepo
+  # Note: classification is path-based.
+
+sources:
+  - id: arch-doc
+    kind: authored-doc
+    path: docs/architecture.md
+    claims:
+      - "Modules follow src/application, src/domain, and src/infrastructure layers."
+      - "Unmigrated use-cases are located in apps/api/src/use-cases/."
+      - "packages/adapters/* are kept as infrastructure adapters."
+  - id: workspace-config
+    kind: authored-config
+    path: package.json
+    claims:
+      - "Workspace packages: apps/*, services/*, packages/*."
+  - id: tree
+    kind: repository-tree
+    path: "."
+    claims:
+      - "Observed top-level and src/ layouts of apps/*, services/*, packages/* in the example layout."
+
+# Judged layers are the non-domain, non-excluded ones; layer="unknown" covers
+# every path no element claims.
+matchers:
+  # ---- excluded: tests, generated, vendored, tooling, docs/assets ----------
+  - { id: ex-dotdirs,       layer: excluded, certainty: structural, evidence: [tree], prefix: "." }
+  - { id: ex-dotdirs-nested, layer: excluded, certainty: structural, evidence: [tree], contains: "/." }
+  - { id: ex-node-modules,  layer: excluded, certainty: structural, evidence: [tree], contains: "/node_modules/" }
+  - { id: ex-dist,          layer: excluded, certainty: structural, evidence: [tree], contains: "/dist/" }
+  - { id: ex-dist-root,     layer: excluded, certainty: structural, evidence: [tree], prefix: "dist/" }
+  - { id: ex-coverage,      layer: excluded, certainty: structural, evidence: [tree], contains: "/coverage/" }
+  - { id: ex-tests-dir,     layer: excluded, certainty: structural, evidence: [tree], contains: "/__tests__/" }
+  - { id: ex-test-dir,      layer: excluded, certainty: structural, evidence: [tree], contains: "/test/" }
+  - { id: ex-test-dir-root, layer: excluded, certainty: structural, evidence: [tree], prefix: "test/" }
+  - { id: ex-tests-plural,  layer: excluded, certainty: structural, evidence: [tree], contains: "/tests/" }
+  - { id: ex-tests-plural-root, layer: excluded, certainty: structural, evidence: [tree], prefix: "tests/" }
+  - { id: ex-e2e,           layer: excluded, certainty: structural, evidence: [tree], contains: "/e2e/" }
+  - { id: ex-e2e-root,      layer: excluded, certainty: structural, evidence: [tree], prefix: "e2e/" }
+  - { id: ex-fixtures,      layer: excluded, certainty: structural, evidence: [tree], contains: "/fixtures/" }
+  - { id: ex-mocks,         layer: excluded, certainty: structural, evidence: [tree], contains: "/__mocks__/" }
+  - { id: ex-test-suffix,   layer: excluded, certainty: structural, evidence: [tree], suffix: ".test.ts" }
+  - { id: ex-test-suffix-x, layer: excluded, certainty: structural, evidence: [tree], suffix: ".test.tsx" }
+  - { id: ex-spec-suffix,   layer: excluded, certainty: structural, evidence: [tree], suffix: ".spec.ts" }
+  - { id: ex-spec-suffix-x, layer: excluded, certainty: structural, evidence: [tree], suffix: ".spec.tsx" }
+  - { id: ex-dts,           layer: excluded, certainty: structural, evidence: [tree], suffix: ".d.ts" }
+  - { id: ex-generated,     layer: excluded, certainty: structural, evidence: [tree], contains: "/generated/" }
+  - { id: ex-deploy,        layer: excluded, certainty: structural, evidence: [tree], prefix: "deploy/" }
+  - { id: ex-scripts,       layer: excluded, certainty: structural, evidence: [tree], prefix: "scripts/" }
+  - { id: ex-docs,          layer: excluded, certainty: structural, evidence: [tree], prefix: "docs/" }
+
+  # ---- domain ---------------------------------------------------------------
+  - { id: dom-mod, layer: domain, certainty: documented, evidence: [arch-doc, tree], prefix: "packages/modules/", contains: "/src/domain/" }
+  - { id: dom-pkg, layer: domain, certainty: structural, evidence: [tree], prefix: "packages/domain/" }
+  - { id: dom-api, layer: domain, certainty: structural, evidence: [tree], prefix: "apps/api/src/domain/" }
+
+  # ---- application ----------------------------------------------------------
+  - { id: app-mod,      layer: application, certainty: documented, evidence: [arch-doc, tree], prefix: "packages/modules/", contains: "/src/application/" }
+  - { id: app-usecases, layer: application, certainty: documented, evidence: [arch-doc, tree], prefix: "apps/api/src/use-cases/" }
+
+  # ---- infrastructure --------------------------------------------------------
+  - { id: inf-mod,              layer: infrastructure, certainty: documented, evidence: [arch-doc, tree], prefix: "packages/modules/", contains: "/src/infrastructure/" }
+  - { id: inf-adapters,         layer: infrastructure, certainty: documented, evidence: [arch-doc, tree], prefix: "packages/adapters" }
+  - { id: inf-api,              layer: infrastructure, certainty: structural, evidence: [tree], prefix: "apps/api/src/infra/" }
+  - { id: inf-api-lib,          layer: infrastructure, certainty: structural, evidence: [tree], prefix: "apps/api/src/lib/" }
+  - { id: inf-database,         layer: infrastructure, certainty: structural, evidence: [tree], prefix: "packages/db/" }
+  - { id: inf-queue,            layer: infrastructure, certainty: structural, evidence: [tree], prefix: "packages/queue/" }
+  - { id: inf-storage,          layer: infrastructure, certainty: structural, evidence: [tree], prefix: "packages/storage/" }
+  - { id: inf-telemetry,        layer: infrastructure, certainty: structural, evidence: [tree], prefix: "packages/telemetry/" }
+  - { id: inf-billing,          layer: infrastructure, certainty: structural, evidence: [tree], prefix: "packages/billing/" }
+
+  # ---- presentation -----------------------------------------------------------
+  - { id: pres-api-routes, layer: presentation, certainty: structural, evidence: [tree], prefix: "apps/api/src/routes/" }
+  - { id: pres-app,        layer: presentation, certainty: structural, evidence: [tree], prefix: "apps/web/" }
+
+# Explicit honesty statement surfaced into every state: files matching no
+# element are "unknown" and still judged; files matching only "excluded" or
+# "domain" are surfaced in their own outputs, not silently dropped.
+unmatchedMeaning: "Files matching no matcher are classified layer=unknown, remain judged (review-required only, never a finding), and are additionally listed under review.unclassified. Files whose only hits are layer=excluded appear under review.excluded; layer=domain under review.domainScope. A file hitting matchers for multiple non-domain layers takes the first of application, infrastructure, presentation in that order (application subjects are not judged and appear under review.excluded); matcherResults on the record keeps every hit visible."

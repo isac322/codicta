@@ -1,0 +1,55 @@
+# Project profile for monorepo-logging-and-env-guard.
+id: example-monorepo-logging-and-env-profile
+profileVersion: 1
+appliesTo:
+  repo: example/monorepo
+unmatchedMeaning: "Unmatched files remain in scope; only explicitly excluded paths are omitted."
+sources:
+  - id: repository-tree
+    kind: repository-tree
+    path: "."
+    claims:
+      - "Applications use the current structured logging package rather than the legacy logger."
+      - "Bundled workers import ORM value constants from the explicit values entry point."
+  - id: services-guidance
+    kind: authored-doc
+    path: services/AGENTS.md
+    claims:
+      - "Application services use the current logging implementation."
+  - id: repository-traps
+    kind: authored-doc
+    path: docs/guidelines.md
+    claims:
+      - "Legacy logger imports and unsafe ORM runtime imports are avoided."
+  - id: web-guidance
+    kind: authored-doc
+    path: apps/web/AGENTS.md
+    claims:
+      - "Web app code reads environment configuration through the shared environment module."
+  - id: e2e-guidance
+    kind: authored-doc
+    path: apps/e2e/AGENTS.md
+    claims:
+      - "End-to-end code reads environment configuration through the shared environment module."
+matchers:
+  - { id: ex-test-ts, kind: excluded, certainty: structural, evidence: [repository-tree], suffix: ".test.ts" }
+  - { id: ex-spec-ts, kind: excluded, certainty: structural, evidence: [repository-tree], suffix: ".spec.ts" }
+  - { id: ex-tests-dir, kind: excluded, certainty: structural, evidence: [repository-tree], contains: "/__tests__/" }
+  - { id: ex-fixtures-dir, kind: excluded, certainty: structural, evidence: [repository-tree], contains: "/fixtures/" }
+  - { id: ex-dts, kind: excluded, certainty: structural, evidence: [repository-tree], suffix: ".d.ts" }
+  - { id: worker-app, kind: appScope, certainty: structural, evidence: [repository-tree], prefix: "services/worker/" }
+  - { id: jobs-app, kind: appScope, certainty: structural, evidence: [repository-tree], prefix: "services/jobs/" }
+  - { id: api-router, kind: appScope, certainty: structural, evidence: [repository-tree], prefix: "apps/api/src/routes/" }
+  - { id: logging-package, kind: loggingPackageScope, certainty: structural, evidence: [repository-tree], prefix: "packages/logging/" }
+  - { id: bundled-worker, kind: bundledWorkerScope, certainty: structural, evidence: [repository-tree], prefix: "services/worker/" }
+  - { id: web-source, kind: webAppScope, certainty: structural, evidence: [repository-tree], prefix: "apps/web/src/" }
+  - { id: e2e-source, kind: testAppScope, certainty: structural, evidence: [repository-tree], prefix: "apps/e2e/src/" }
+  - { id: web-env, kind: webEnvExclude, certainty: structural, evidence: [repository-tree], exact: "apps/web/src/config/env.ts" }
+  - { id: e2e-env, kind: testEnvExclude, certainty: structural, evidence: [repository-tree], exact: "apps/e2e/src/env.ts" }
+  - { id: legacy-log-double, kind: legacyLoggerImportPattern, certainty: structural, evidence: [services-guidance, repository-traps], pattern: "@acme/legacy-logger" }
+  - { id: legacy-log-single, kind: legacyLoggerImportPattern, certainty: structural, evidence: [services-guidance, repository-traps], pattern: "'@acme/legacy-logger'" }
+  - { id: orm-import-prefix, kind: ormValueImportPrefix, certainty: structural, evidence: [repository-traps], pattern: "import { Db" }
+  - { id: orm-runtime, kind: unsafeOrmBundleImportPattern, certainty: structural, evidence: [repository-traps], pattern: "@acme/db/runtime" }
+  - { id: orm-types, kind: unsafeOrmBundleImportPattern, certainty: structural, evidence: [repository-traps], pattern: "@acme/db/types" }
+  - { id: orm-values, kind: ormValuesImportPattern, certainty: structural, evidence: [repository-tree], pattern: "@acme/db/values" }
+  - { id: direct-process-env, kind: directProcessEnvPattern, certainty: structural, evidence: [web-guidance, e2e-guidance], pattern: "process.env." }

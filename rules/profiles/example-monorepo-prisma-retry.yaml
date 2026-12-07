@@ -1,0 +1,61 @@
+# Example monorepo project profile for rules/prisma-read-only-connection-retry.yaml.
+# Paths and operation names are profile data; the rule remains generic.
+id: example-monorepo-prisma-retry-profile
+profileVersion: 1
+appliesTo:
+  repo: example/monorepo
+unmatchedMeaning: "Unmatched files remain in scope; only explicitly excluded paths are omitted."
+sources:
+  - id: tree
+    kind: repository-tree
+    path: "."
+    claims:
+      - "Prisma reads in retry-required application scopes must use the connection retry wrapper."
+  - id: retry-guidance
+    kind: authored-doc
+    path: AGENTS.md
+    claims:
+      - "Prisma connection retry wrappers must contain reads only and must not contain writes."
+judgment:
+  model: "@cf/cloudflare/clef-flash"
+  combineMode: "max"
+  thresholds:
+    finding: 0.7
+    clean: 0.7
+
+matchers:
+  # Tests, fixtures and declarations are outside the review scope.
+  - { id: ex-test-ts, kind: excluded, certainty: structural, evidence: [tree], suffix: ".test.ts" }
+  - { id: ex-spec-ts, kind: excluded, certainty: structural, evidence: [tree], suffix: ".spec.ts" }
+  - { id: ex-tests-dir, kind: excluded, certainty: structural, evidence: [tree], contains: "/__tests__/" }
+  - { id: ex-e2e-dir, kind: excluded, certainty: structural, evidence: [tree], contains: "/e2e/" }
+  - { id: ex-fixtures-dir, kind: excluded, certainty: structural, evidence: [tree], contains: "/fixtures/" }
+  - { id: ex-dts, kind: excluded, certainty: structural, evidence: [tree], suffix: ".d.ts" }
+
+  - { id: retry-wrapper, kind: retryWrapperCall, certainty: structural, evidence: [tree], callName: "withDbRetry" }
+
+  - { id: write-create, kind: writeMethodCall, certainty: structural, evidence: [tree], callName: "create" }
+  - { id: write-create-many, kind: writeMethodCall, certainty: structural, evidence: [tree], callName: "createMany" }
+  - { id: write-update, kind: writeMethodCall, certainty: structural, evidence: [tree], callName: "update" }
+  - { id: write-update-many, kind: writeMethodCall, certainty: structural, evidence: [tree], callName: "updateMany" }
+  - { id: write-upsert, kind: writeMethodCall, certainty: structural, evidence: [tree], callName: "upsert" }
+  - { id: write-delete, kind: writeMethodCall, certainty: structural, evidence: [tree], callName: "delete" }
+  - { id: write-delete-many, kind: writeMethodCall, certainty: structural, evidence: [tree], callName: "deleteMany" }
+  - { id: write-execute-raw, kind: writeMethodCall, certainty: structural, evidence: [tree], callName: "$executeRaw" }
+  - { id: write-execute-raw-unsafe, kind: writeMethodCall, certainty: structural, evidence: [tree], callName: "$executeRawUnsafe" }
+  - { id: write-transaction, kind: writeMethodCall, certainty: structural, evidence: [tree], callName: "$transaction" }
+
+  - { id: read-find-unique, kind: readMethodCall, certainty: structural, evidence: [tree], callName: "findUnique" }
+  - { id: read-find-unique-or-throw, kind: readMethodCall, certainty: structural, evidence: [tree], callName: "findUniqueOrThrow" }
+  - { id: read-find-first, kind: readMethodCall, certainty: structural, evidence: [tree], callName: "findFirst" }
+  - { id: read-find-first-or-throw, kind: readMethodCall, certainty: structural, evidence: [tree], callName: "findFirstOrThrow" }
+  - { id: read-find-many, kind: readMethodCall, certainty: structural, evidence: [tree], callName: "findMany" }
+  - { id: read-count, kind: readMethodCall, certainty: structural, evidence: [tree], callName: "count" }
+  - { id: read-aggregate, kind: readMethodCall, certainty: structural, evidence: [tree], callName: "aggregate" }
+  - { id: tx-dollar-transaction, kind: transactionScopePattern, certainty: structural, evidence: [tree], pattern: "$transaction" }
+  - { id: tx-dot-transaction, kind: transactionScopePattern, certainty: structural, evidence: [tree], pattern: "transaction." }
+  - { id: tx-param-typed, kind: transactionScopePattern, certainty: structural, evidence: [tree], pattern: "(tx:" }
+  - { id: tx-param-untyped, kind: transactionScopePattern, certainty: structural, evidence: [tree], pattern: "(tx," }
+  - { id: tx-dot, kind: transactionScopePattern, certainty: structural, evidence: [tree], pattern: "await tx." }
+
+  - { id: scope-sync-workers, kind: retryRequiredFileScope, certainty: structural, evidence: [tree], contains: "services/worker/src/sync/" }

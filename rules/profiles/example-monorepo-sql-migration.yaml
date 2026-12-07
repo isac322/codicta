@@ -1,0 +1,24 @@
+# Project profile for prisma-sql-migration-safety.
+id: example-monorepo-sql-migration-profile
+profileVersion: 1
+appliesTo:
+  repo: example/monorepo
+unmatchedMeaning: "Unmatched migration files remain in scope; only explicitly reviewed historical migrations are exempt from the destructive SQL check."
+sources:
+  - id: migration-rules
+    kind: authored-doc
+    path: packages/db/AGENTS.md
+    claims:
+      - "Prisma migrations must use safe, reviewable SQL operations."
+  - id: repository-traps
+    kind: authored-doc
+    path: docs/review-patterns.md
+    claims:
+      - "Concurrent index creation and destructive migration operations require explicit review evidence."
+matchers:
+  - { id: concurrent-index-upper, kind: concurrentIfNotExistsPattern, certainty: structural, evidence: [migration-rules, repository-traps], pattern: "CREATE INDEX CONCURRENTLY IF NOT EXISTS" }
+  - { id: concurrent-index-lower, kind: concurrentIfNotExistsPattern, certainty: structural, evidence: [migration-rules, repository-traps], pattern: "create index concurrently if not exists" }
+  - { id: concurrent-unique-index-upper, kind: concurrentIfNotExistsPattern, certainty: structural, evidence: [migration-rules, repository-traps], pattern: "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS" }
+  - { id: concurrent-unique-index-lower, kind: concurrentIfNotExistsPattern, certainty: structural, evidence: [migration-rules, repository-traps], pattern: "create unique index concurrently if not exists" }
+  - { id: destructive-truncate-upper, kind: destructiveSqlPattern, certainty: structural, evidence: [migration-rules, repository-traps], pattern: "TRUNCATE TABLE " }
+  - { id: destructive-truncate-lower, kind: destructiveSqlPattern, certainty: structural, evidence: [migration-rules, repository-traps], pattern: "truncate table " }

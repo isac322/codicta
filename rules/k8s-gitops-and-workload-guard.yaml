@@ -1,0 +1,471 @@
+# Generic Kubernetes GitOps manifest, workload sizing, and bootstrap script guard.
+schemaVersion: "1"
+name: k8s-gitops-and-workload-guard
+
+inputs:
+  repo: { mode: single, type: string }
+  base: { mode: single, type: string }
+  head: { mode: single, type: string }
+  profile:
+    mode: single
+    type:
+      object:
+        required:
+          id: string
+          profileVersion: number
+          unmatchedMeaning: string
+          appliesTo:
+            object:
+              required: { repo: string }
+              optional: { pinnedHead: string, pinnedBase: string }
+          sources:
+            array:
+              object:
+                required: { id: string, kind: string, path: string, claims: { array: string } }
+                optional: { revision: string }
+          matchers:
+            array:
+              object:
+                required: { id: string, kind: string, certainty: string, evidence: { array: string } }
+                optional: { prefix: string, contains: string, suffix: string, exact: string, pattern: string }
+  matchers:
+    mode: single
+    type:
+      array:
+        object:
+          required: { id: string, kind: string, certainty: string, evidence: { array: string } }
+          optional: { prefix: string, contains: string, suffix: string, exact: string, pattern: string }
+
+nodes:
+  - { id: repo, type: input, config: { input: repo } }
+  - { id: base, type: input, config: { input: base } }
+  - { id: head, type: input, config: { input: head } }
+  - { id: profile, type: input, config: { input: profile } }
+  - { id: matchers, type: input, config: { input: matchers } }
+  - { id: baseTree, type: git.materialize, config: {} }
+  - { id: headTree, type: git.materialize, config: {} }
+  - { id: diff, type: git.diff, config: {} }
+  - id: headGraph
+    type: analyzer.build
+    config:
+      provider: joern
+      options:
+        includeFiles:
+          - "apps/**/values.yaml"
+          - "apps/**/manifests/*.yaml"
+          - "apps/**/scripts/**"
+          - "apps/**/config.json"
+          - "apps/**/*.py"
+          - "manifests/**/*.yaml"
+          - "**/AGENTS.md"
+          - "**/CLAUDE.md"
+  - { id: baseGraph, type: analyzer.build, config: { provider: joern } }
+  - { id: headRecords, type: query, config: { op: select, label: FILE } }
+  - { id: baseRecords, type: query, config: { op: select, label: FILE } }
+  # Diff obligations drive both joins. A zero-width HEAD hunk is still a
+  # changed file, and a deleted file deliberately has no HEAD FILE record.
+  - id: headEvidence
+    type: join
+    config: { leftKey: { field: [ path ] }, rightKey: { field: [ source, file ] } }
+  - id: baseEvidence
+    type: join
+    config:
+      leftKey: { field: [ left, oldPath ] }
+      rightKey: { field: [ source, file ] }
+  - id: files
+    type: compose
+    config:
+      fields:
+        diffFile: { field: [ left, left ] }
+        head: { field: [ left, right, fields ] }
+        headSpan: { field: [ left, right, source ] }
+        base: { field: [ right, fields ] }
+  - id: headFacts0
+    type: compose
+    config:
+      inputs: { matchers: single, profile: single }
+      fields:
+        file: { field: [ diffFile, path ] }
+        headSpan: { field: [ headSpan ] }
+        oldPath: { op: Coalesce, operands: [ { field: [ diffFile, oldPath ] }, { field: [ diffFile, path ] } ] }
+        status: { field: [ diffFile, status ] }
+        binary: { op: Coalesce, operands: [ { field: [ diffFile, binary ] }, { literal: false } ] }
+        hunks: { field: [ diffFile, hunks ] }
+        headInScope: { field: [ diffFile, headInScope ] }
+        baseInScope: { field: [ diffFile, baseInScope ] }
+        removed:
+          op: Any
+          operands:
+            - { op: Equals, operands: [ { field: [ diffFile, status ] }, { literal: deleted } ] }
+            - { op: All, operands: [ { field: [ diffFile, baseInScope ] }, { op: Not, operands: [ { field: [ diffFile, headInScope ] } ] } ] }
+            - op: In
+              operands:
+                - { literal: true }
+                - map:
+                    over: { field: [ diffFile, hunks ] }
+                    to: { op: Greater, operands: [ { elem: [ oldLines ] }, { elem: [ newLines ] } ] }
+        hasMissingDocPaths: { op: Coalesce, operands: [ { field: [ head, hasMissingDocPaths ] }, { literal: false } ] }
+        firstMissingDocPath: { op: Coalesce, operands: [ { field: [ head, firstMissingDocPath ] }, { literal: "" } ] }
+        firstMissingDocLine: { op: Coalesce, operands: [ { field: [ head, firstMissingDocLine ] }, { literal: 0 } ] }
+        profileClaims: { input: [ profile, sources ] }
+        headCode: { op: Coalesce, operands: [ { field: [ head, code ] }, { field: [ head, sourceCode ] }, { literal: null } ] }
+        baseCode: { op: Coalesce, operands: [ { field: [ base, code ] }, { field: [ base, sourceCode ] }, { literal: null } ] }
+        pf:
+          object:
+            bootstrapScriptScopes:
+              map:
+                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: bootstrapScriptScope } ] }, { op: Exists, operands: [ { elem: [ prefix ] } ] } ] } } }
+                to: { elem: [ prefix ] }
+            manifestScopes:
+              map:
+                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: manifestScope } ] }, { op: Exists, operands: [ { elem: [ prefix ] } ] } ] } } }
+                to: { elem: [ prefix ] }
+            requiredShaPinPatterns:
+              map:
+                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: requiredShaPinPattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] } } }
+                to: { elem: [ pattern ] }
+            forbiddenSilentAuthExitPatterns:
+              map:
+                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: forbiddenSilentAuthExitPattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] } } }
+                to: { elem: [ pattern ] }
+            forbiddenManifestScriptPatterns:
+              map:
+                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: forbiddenManifestScriptPattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] } } }
+                to: { elem: [ pattern ] }
+            requiredPinTargetPatterns:
+              map:
+                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: requiredPinTargetPattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] } } }
+                to: { elem: [ pattern ] }
+            requiredFailClosedMsgPatterns:
+              map:
+                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: requiredFailClosedMsgPattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] } } }
+                to: { elem: [ pattern ] }
+            semanticReviewPatterns:
+              map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where:
+                      op: All
+                      operands:
+                        - { op: Equals, operands: [ { elem: [ kind ] }, { literal: semanticReviewPattern } ] }
+                        - { op: Exists, operands: [ { elem: [ pattern ] } ] }
+                        - { op: If, operands: [ { op: Exists, operands: [ { elem: [ prefix ] } ] }, { op: StartsWith, operands: [ { field: [ diffFile, path ] }, { elem: [ prefix ] } ] }, { literal: true } ] }
+                        - { op: If, operands: [ { op: Exists, operands: [ { elem: [ contains ] } ] }, { op: Contains, operands: [ { field: [ diffFile, path ] }, { elem: [ contains ] } ] }, { literal: true } ] }
+                        - { op: If, operands: [ { op: Exists, operands: [ { elem: [ suffix ] } ] }, { op: EndsWith, operands: [ { field: [ diffFile, path ] }, { elem: [ suffix ] } ] }, { literal: true } ] }
+                        - { op: If, operands: [ { op: Exists, operands: [ { elem: [ exact ] } ] }, { op: Equals, operands: [ { field: [ diffFile, path ] }, { elem: [ exact ] } ] }, { literal: true } ] }
+                to: { elem: [ pattern ] }
+        excludedIds:
+          map:
+            over:
+              filter:
+                over: { input: matchers }
+                where:
+                  op: All
+                  operands:
+                    - { op: Equals, operands: [ { elem: [ kind ] }, { literal: excluded } ] }
+                    - { op: Any, operands: [ { op: Exists, operands: [ { elem: [ prefix ] } ] }, { op: Exists, operands: [ { elem: [ contains ] } ] }, { op: Exists, operands: [ { elem: [ suffix ] } ] }, { op: Exists, operands: [ { elem: [ exact ] } ] } ] }
+                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ prefix ] } ] }, { op: StartsWith, operands: [ { field: [ diffFile, path ] }, { elem: [ prefix ] } ] }, { literal: true } ] }
+                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ contains ] } ] }, { op: Contains, operands: [ { field: [ diffFile, path ] }, { elem: [ contains ] } ] }, { literal: true } ] }
+                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ suffix ] } ] }, { op: EndsWith, operands: [ { field: [ diffFile, path ] }, { elem: [ suffix ] } ] }, { literal: true } ] }
+                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ exact ] } ] }, { op: Equals, operands: [ { field: [ diffFile, path ] }, { elem: [ exact ] } ] }, { literal: true } ] }
+            to: { elem: [ id ] }
+  - id: headFacts
+    type: compose
+    config:
+      fields:
+        file: { field: [ file ] }
+        headSpan: { field: [ headSpan ] }
+        oldPath: { field: [ oldPath ] }
+        status: { field: [ status ] }
+        hunks: { field: [ hunks ] }
+        removed: { field: [ removed ] }
+        pureInScopeRename:
+          op: All
+          operands:
+            - { op: Equals, operands: [ { field: [ status ] }, { literal: renamed } ] }
+            - { field: [ headInScope ] }
+            - { field: [ baseInScope ] }
+            - { op: Not, operands: [ { op: Exists, operands: [ { field: [ hunks, 0 ] } ] } ] }
+        code: { op: Coalesce, operands: [ { field: [ headCode ] }, { literal: "" } ] }
+        headCode: { field: [ headCode ] }
+        baseCode: { field: [ baseCode ] }
+        evidenceMissing:
+          op: Any
+          operands:
+            - { field: [ binary ] }
+            - { op: All, operands: [ { field: [ baseInScope ] }, { op: IsNull, operands: [ { field: [ baseCode ] } ] } ] }
+            - { op: All, operands: [ { field: [ headInScope ] }, { op: IsNull, operands: [ { field: [ headCode ] } ] } ] }
+        excludedIds: { field: [ excludedIds ] }
+        hasMissingDocPaths: { field: [ hasMissingDocPaths ] }
+        firstMissingDocPath: { field: [ firstMissingDocPath ] }
+        firstMissingDocLine: { field: [ firstMissingDocLine ] }
+        profileClaims: { field: [ profileClaims ] }
+        isBootstrapScript: { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ pf, bootstrapScriptScopes ] } ] }
+        isManifestYaml:
+          op: Any
+          operands:
+            - { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ pf, manifestScopes ] } ] }
+            - { op: ContainsAny, operands: [ { field: [ oldPath ] }, { field: [ pf, manifestScopes ] } ] }
+        hasSemanticCandidate:
+          op: Any
+          operands:
+            - { op: ContainsAny, operands: [ { op: Coalesce, operands: [ { field: [ headCode ] }, { literal: "" } ] }, { field: [ pf, semanticReviewPatterns ] } ] }
+            - { op: ContainsAny, operands: [ { op: Coalesce, operands: [ { field: [ baseCode ] }, { literal: "" } ] }, { field: [ pf, semanticReviewPatterns ] } ] }
+        pinRef:
+          op: If
+          operands:
+            - op: All
+              operands:
+                - { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ pf, bootstrapScriptScopes ] } ] }
+                - { op: ContainsAny, operands: [ { op: Coalesce, operands: [ { field: [ headCode ] }, { literal: "" } ] }, { field: [ pf, requiredPinTargetPatterns ] } ] }
+                - { op: Not, operands: [ { op: ContainsAny, operands: [ { op: Coalesce, operands: [ { field: [ headCode ] }, { literal: "" } ] }, { field: [ pf, requiredShaPinPatterns ] } ] } ] }
+                # Do not attribute a file-level match to one of several ref declarations.
+                - op: Equals
+                  operands:
+                    - { field: [ headCode ] }
+                    - op: RegexReplace
+                      operands:
+                        - { field: [ headCode ] }
+                        - { literal: '(?:^|\n)[ \t]*(?:-[ \t]*)?(?:image|ref|[A-Z_]+_(?:IMAGE|REF))[ \t]*[:=][^\n]*\n(?:[^\n]*\n)*?[ \t]*(?:-[ \t]*)?(?:image|ref|[A-Z_]+_(?:IMAGE|REF))[ \t]*[:=]' }
+                        - { literal: "" }
+            - op: RegexReplace
+              operands:
+                - { field: [ headCode ] }
+                # A literal ref on a designated declaration line. Unrecognized
+                # syntax produces an empty value, never the original source.
+                - { literal: '^(?:[\s\S]*?\n)?[ \t]*(?:-[ \t]*)?(?:image|ref|[A-Z_]+_(?:IMAGE|REF))[ \t]*[:=][ \t]*["'']?([A-Za-z0-9_][A-Za-z0-9._/:@-]*)(?=["'' \t\r\n#]|$)[\s\S]*$|^[\s\S]*$' }
+                - { literal: '$1' }
+            - { literal: "" }
+        unpinnedRefOrSilentSkip:
+          op: All
+          operands:
+            - { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ pf, bootstrapScriptScopes ] } ] }
+            - op: Any
+              operands:
+                - op: All
+                  operands:
+                    - { op: ContainsAny, operands: [ { op: Coalesce, operands: [ { field: [ headCode ] }, { literal: "" } ] }, { field: [ pf, requiredPinTargetPatterns ] } ] }
+                    - { op: Not, operands: [ { op: ContainsAny, operands: [ { op: Coalesce, operands: [ { field: [ headCode ] }, { literal: "" } ] }, { field: [ pf, requiredShaPinPatterns ] } ] } ] }
+                - op: All
+                  operands:
+                    - { op: ContainsAny, operands: [ { op: Coalesce, operands: [ { field: [ headCode ] }, { literal: "" } ] }, { field: [ pf, forbiddenSilentAuthExitPatterns ] } ] }
+                    - { op: Not, operands: [ { op: ContainsAny, operands: [ { op: Coalesce, operands: [ { field: [ headCode ] }, { literal: "" } ] }, { field: [ pf, requiredFailClosedMsgPatterns ] } ] } ] }
+        unsafeManifestScript:
+          op: All
+          operands:
+            - { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ pf, manifestScopes ] } ] }
+            - { op: ContainsAny, operands: [ { op: Coalesce, operands: [ { field: [ headCode ] }, { literal: "" } ] }, { field: [ pf, forbiddenManifestScriptPatterns ] } ] }
+  - id: headCandidates
+    type: filter
+    config:
+      where:
+        op: All
+        operands:
+          - { op: Not, operands: [ { op: Exists, operands: [ { field: [ excludedIds, 0 ] } ] } ] }
+          - { op: Any, operands: [ { field: [ removed ] }, { field: [ isBootstrapScript ] }, { field: [ isManifestYaml ] }, { field: [ hasMissingDocPaths ] }, { field: [ hasSemanticCandidate ] } ] }
+  - { id: evidenceReady, type: filter, config: { where: { op: Not, operands: [ { field: [ evidenceMissing ] } ] } } }
+  - id: needJev
+    type: filter
+    onError: route
+    config:
+      where:
+        op: All
+        operands:
+          - { op: Any, operands: [ { field: [ removed ] }, { field: [ hasSemanticCandidate ] } ] }
+          - { op: Not, operands: [ { field: [ pureInScopeRename ] } ] }
+          - { op: Not, operands: [ { field: [ unpinnedRefOrSilentSkip ] } ] }
+          - { op: Not, operands: [ { field: [ unsafeManifestScript ] } ] }
+          - { op: Not, operands: [ { field: [ hasMissingDocPaths ] } ] }
+  - id: jevStates
+    type: compose
+    onError: route
+    config:
+      fields:
+        file: { field: [ file ] }
+        oldPath: { field: [ oldPath ] }
+        status: { field: [ status ] }
+        code: { op: DiffExcerpt, operands: [ { field: [ headCode ] }, { field: [ hunks ] }, { literal: head }, { literal: 24 } ] }
+        baseCode:
+          op: If
+          operands:
+            - { op: All, operands: [ { op: Equals, operands: [ { field: [ status ] }, { literal: renamed } ] }, { op: Not, operands: [ { op: Exists, operands: [ { field: [ hunks, 0 ] } ] } ] }, { op: Not, operands: [ { field: [ removed ] } ] } ] }
+            - { literal: null }
+            - { op: DiffExcerpt, operands: [ { field: [ baseCode ] }, { field: [ hunks ] }, { literal: base }, { literal: 24 } ] }
+        claims: { field: [ profileClaims ] }
+  - id: judge
+    type: jev
+    onError: route
+    retry: { maxAttempts: 2 }
+    config:
+      model: "jev-1.14.0"
+      maxStateBytes: 68000
+      questions:
+        policyCompliance:
+          type: "choice"
+          instructions: "Review the change against the repository policies in claims. code is the HEAD excerpt ('+ N| ' added/changed, '  N| ' unchanged); baseCode is the base excerpt ('- N| ' removed/replaced, '  N| ' unchanged). Both excerpts are centered on all hunks; an omitted line range is context outside the hunks and is not evidence of absence. Null means that revision has no file. Evaluate removals, including missing required guards, checks, or limits on the surviving code path and the effect of removing an entire file. Match behavior to the policy using both sides where relevant. Do not report a violation confined to unchanged behavior. Choose unclear if the excerpt does not establish enough context to decide."
+          criteria:
+            violation: "The change introduces or worsens a violation of a policy in claims."
+            compliant: "There is sufficient context and the change satisfies every applicable claim, or no claim applies."
+            unclear: "Required context to decide applicability or compliance is missing or ambiguous."
+  - { id: judgedPairs, type: join, onError: route, config: { leftKey: { meta: [ id ] }, rightKey: { meta: [ parents, 0 ] } } }
+  - { id: judgedAnswers, type: compose, onError: route, config: { fields: { file: { field: [ left, file ] }, answers: { field: [ right, answers ] } } } }
+  - { id: judgedJoin, type: join, onError: route, config: { leftKey: { field: [ file ] }, rightKey: { field: [ file ] } } }
+  - { id: verdictJudged, type: compose, onError: route, config: { fields: { d: { field: [ left ] }, answers: { field: [ right, answers ] }, jevStatus: { literal: judged } } } }
+  - { id: verdictFailed, type: compose, onError: route, config: { fields: { d: { object: { file: { field: [ file ] }, code: { field: [ code ] }, unpinnedRefOrSilentSkip: { field: [ unpinnedRefOrSilentSkip ] }, unsafeManifestScript: { field: [ unsafeManifestScript ] }, hasMissingDocPaths: { field: [ hasMissingDocPaths ] }, firstMissingDocPath: { field: [ firstMissingDocPath ] }, firstMissingDocLine: { field: [ firstMissingDocLine ] } } }, answers: { object: {} }, jevStatus: { literal: failed } } } }
+  - { id: verdictNoJev, type: compose, onError: route, config: { fields: { d: { object: { file: { field: [ file ] }, code: { field: [ code ] }, pinRef: { field: [ pinRef ] }, unpinnedRefOrSilentSkip: { field: [ unpinnedRefOrSilentSkip ] }, unsafeManifestScript: { field: [ unsafeManifestScript ] }, hasMissingDocPaths: { field: [ hasMissingDocPaths ] }, firstMissingDocPath: { field: [ firstMissingDocPath ] }, firstMissingDocLine: { field: [ firstMissingDocLine ] } } }, answers: { object: {} }, jevStatus: { literal: notAsked } } } }
+  - { id: verdictIn, type: union, onError: route, config: { inputs: [ judged, failed, notAsked ] } }
+  - id: evaluated
+    type: compose
+    config:
+      fields:
+        file: { field: [ d, file ] }
+        headSpan: { field: [ d, headSpan ] }
+        code: { field: [ d, code ] }
+        unpinnedRefOrSilentSkip: { field: [ d, unpinnedRefOrSilentSkip ] }
+        pinRef: { op: Coalesce, operands: [ { field: [ d, pinRef ] }, { literal: "" } ] }
+        unsafeManifestScript: { field: [ d, unsafeManifestScript ] }
+        hasMissingDocPaths: { field: [ d, hasMissingDocPaths ] }
+        firstMissingDocPath: { field: [ d, firstMissingDocPath ] }
+        firstMissingDocLine: { field: [ d, firstMissingDocLine ] }
+        jevChoice: { op: If, operands: [ { op: Equals, operands: [ { field: [ jevStatus ] }, { literal: judged } ] }, { op: Coalesce, operands: [ { field: [ answers, policyCompliance, choice ] }, { literal: "unclear" } ] }, { field: [ jevStatus ] } ] }
+        bucket:
+          op: If
+          operands:
+            - { op: Any, operands: [ { field: [ d, unpinnedRefOrSilentSkip ] }, { field: [ d, unsafeManifestScript ] }, { field: [ d, hasMissingDocPaths ] } ] }
+            - { literal: finding }
+            - op: If
+              operands:
+                - { op: Equals, operands: [ { field: [ jevStatus ] }, { literal: judged } ] }
+                - op: If
+                  operands:
+                    - { op: Equals, operands: [ { field: [ answers, policyCompliance, choice ] }, { literal: "violation" } ] }
+                    - { literal: finding }
+                    - op: If
+                      operands:
+                        - { op: Equals, operands: [ { field: [ answers, policyCompliance, choice ] }, { literal: "compliant" } ] }
+                        - { literal: clean }
+                        - { literal: uncertain }
+                - op: If
+                  operands:
+                    - { op: Equals, operands: [ { field: [ jevStatus ] }, { literal: failed } ] }
+                    - { literal: unjudged }
+                    - { literal: clean }
+  - id: reports
+    type: compose
+    config:
+      fields:
+        facts:
+          object:
+            file: { field: [ file ] }
+            unpinnedRefOrSilentSkip: { field: [ unpinnedRefOrSilentSkip ] }
+            unsafeManifestScript: { field: [ unsafeManifestScript ] }
+            hasMissingDocPaths: { field: [ hasMissingDocPaths ] }
+            firstMissingDocPath: { field: [ firstMissingDocPath ] }
+            firstMissingDocLine: { field: [ firstMissingDocLine ] }
+            jevChoice: { field: [ jevChoice ] }
+        report:
+          object:
+            ruleId: { literal: k8s-gitops-and-workload-guard }
+            publicReasonCode:
+              op: If
+              operands:
+                - { field: [ unpinnedRefOrSilentSkip ] }
+                - { literal: k8s-unpinned-ref-or-fail-open }
+                - op: If
+                  operands:
+                    - { field: [ unsafeManifestScript ] }
+                    - { literal: k8s-unsafe-manifest-script }
+                    - op: If
+                      operands:
+                        - { field: [ hasMissingDocPaths ] }
+                        - { literal: k8s-missing-doc-path }
+                        - { literal: k8s-gitops-and-workload-guard }
+            publicParams:
+              object:
+                missingPath: { field: [ firstMissingDocPath ] }
+                ref: { field: [ pinRef ] }
+            file: { field: [ file ] }
+            lineStart: { op: If, operands: [ { op: Equals, operands: [ { field: [ bucket ] }, { literal: uncertain } ] }, { op: Coalesce, operands: [ { field: [ headSpan, lineStart ] }, { literal: 0 } ] }, { field: [ firstMissingDocLine ] } ] }
+            lineEnd: { op: If, operands: [ { op: Equals, operands: [ { field: [ bucket ] }, { literal: uncertain } ] }, { op: Coalesce, operands: [ { field: [ headSpan, lineEnd ] }, { literal: 0 } ] }, { field: [ firstMissingDocLine ] } ] }
+            subject: { field: [ file ] }
+            unpinnedRefOrSilentSkip: { field: [ unpinnedRefOrSilentSkip ] }
+            unsafeManifestScript: { field: [ unsafeManifestScript ] }
+            hasMissingDocPaths: { field: [ hasMissingDocPaths ] }
+            firstMissingDocPath: { field: [ firstMissingDocPath ] }
+            bucket: { field: [ bucket ] }
+            evidence:
+              array:
+                - object:
+                    label: { literal: source }
+                    text: { field: [ code ] }
+        headLink: { object: { file: { field: [ file ] }, line: { field: [ firstMissingDocLine ] } } }
+  - { id: findings, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: finding } ] } } }
+  - { id: uncertain, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: uncertain } ] } } }
+  - { id: excluded, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: excluded } ] } } }
+  - { id: clean, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: clean } ] } } }
+  - { id: unjudged, type: union, config: { inputs: [ missing, failed ] } }
+  - id: unjudgedTarget
+    type: compose
+    config:
+      fields:
+        ruleId: { literal: k8s-gitops-and-workload-guard }
+        file: { field: [ file ] }
+        lineStart: { op: Coalesce, operands: [ { field: [ headSpan, lineStart ] }, { literal: 0 } ] }
+        lineEnd: { op: Coalesce, operands: [ { field: [ headSpan, lineEnd ] }, { literal: 0 } ] }
+  - { id: review, type: output, config: { name: review, inputs: { records: items, findings: items, uncertain: items, excluded: items, clean: items, unjudged: items } } }
+
+edges:
+  - { from: repo.value, to: baseTree.repo }
+  - { from: base.value, to: baseTree.revision }
+  - { from: baseTree.dir, to: baseGraph.dir }
+  - { from: headGraph.includeFiles, to: baseGraph.includeFiles }
+  - { from: baseGraph.graph, to: baseRecords.graph }
+  - { from: repo.value, to: headTree.repo }
+  - { from: repo.value, to: diff.repo }
+  - { from: base.value, to: diff.base }
+  - { from: head.value, to: diff.head }
+  - { from: head.value, to: headTree.revision }
+  - { from: headTree.dir, to: headGraph.dir }
+  - { from: headGraph.graph, to: headRecords.graph }
+  - { from: diff.diff, to: headGraph.scopeDiff }
+  - { from: headGraph.scopedFiles, to: headEvidence.left }
+  - { from: headRecords.nodes, to: headEvidence.right }
+  - { from: headEvidence.leftJoined, to: baseEvidence.left }
+  - { from: baseRecords.nodes, to: baseEvidence.right }
+  - { from: baseEvidence.leftJoined, to: files.items }
+  - { from: files.states, to: headFacts0.items }
+  - { from: matchers.value, to: headFacts0.matchers }
+  - { from: profile.value, to: headFacts0.profile }
+  - { from: headFacts0.states, to: headFacts.items }
+  - { from: headFacts.states, to: headCandidates.items }
+  - { from: headCandidates.matched, to: evidenceReady.items }
+  - { from: evidenceReady.matched, to: needJev.items }
+  - { from: needJev.matched, to: jevStates.items }
+  - { from: jevStates.states, to: judge.states }
+  - { from: jevStates.states, to: judgedPairs.left }
+  - { from: judge.judgments, to: judgedPairs.right }
+  - { from: judgedPairs.joined, to: judgedAnswers.items }
+  - { from: needJev.matched, to: judgedJoin.left }
+  - { from: judgedAnswers.states, to: judgedJoin.right }
+  - { from: judgedJoin.joined, to: verdictJudged.items }
+  - { from: judgedJoin.leftUnmatched, to: verdictFailed.items }
+  - { from: needJev.unmatched, to: verdictNoJev.items }
+  - { from: verdictJudged.states, to: verdictIn.judged }
+  - { from: verdictFailed.states, to: verdictIn.failed }
+  - { from: verdictNoJev.states, to: verdictIn.notAsked }
+  - { from: verdictIn.items, to: evaluated.items }
+  - { from: evaluated.states, to: reports.items }
+  - { from: reports.states, to: findings.items }
+  - { from: reports.states, to: uncertain.items }
+  - { from: reports.states, to: excluded.items }
+  - { from: reports.states, to: clean.items }
+  - { from: reports.states, to: review.records }
+  - { from: findings.matched, to: review.findings }
+  - { from: uncertain.matched, to: review.uncertain }
+  - { from: excluded.matched, to: review.excluded }
+  - { from: clean.matched, to: review.clean }
+  - { from: evidenceReady.unmatched, to: unjudged.missing }
+  - { from: judgedJoin.leftUnmatched, to: unjudged.failed }
+  - { from: unjudged.items, to: unjudgedTarget.items }
+  - { from: unjudgedTarget.states, to: review.unjudged }

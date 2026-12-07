@@ -1,0 +1,20 @@
+# Example Terraform profile for github-actions-and-helm-workflow-guard.
+id: example-terraform-github-workflows-profile
+profileVersion: 1
+appliesTo:
+  repo: example/terraform
+unmatchedMeaning: "Unmatched workflow files remain in scope."
+sources:
+  - id: terraform-agents-md
+    kind: authored-doc
+    path: "AGENTS.md"
+    claims:
+      - "GitHub Actions workflows in example/terraform must not interpolate untrusted PR/issue event fields into shell commands."
+matchers:
+  - { id: workflow-scope, kind: workflowScope, certainty: structural, evidence: [terraform-agents-md], prefix: ".github/workflows/" }
+  - { id: action-scope, kind: workflowScope, certainty: structural, evidence: [terraform-agents-md], prefix: ".github/actions/" }
+  - { id: event-issue-title, kind: untrustedEventPattern, certainty: structural, evidence: [terraform-agents-md], pattern: "github.event.issue.title" }
+  - { id: event-issue-body, kind: untrustedEventPattern, certainty: structural, evidence: [terraform-agents-md], pattern: "github.event.issue.body" }
+  - { id: event-pull-title, kind: untrustedEventPattern, certainty: structural, evidence: [terraform-agents-md], pattern: "github.event.pull_request.title" }
+  - { id: event-pull-body, kind: untrustedEventPattern, certainty: structural, evidence: [terraform-agents-md], pattern: "github.event.pull_request.body" }
+  - { id: event-comment-body, kind: untrustedEventPattern, certainty: structural, evidence: [terraform-agents-md], pattern: "github.event.comment.body" }

@@ -1,0 +1,302 @@
+# Generic webhook and queue idempotency lifecycle rule.
+# Queue, span, guard and excluded-path patterns are profile data.
+schemaVersion: "1"
+name: webhook-and-queue-idempotency-lifecycle
+
+inputs:
+  repo: { mode: single, type: string }
+  base: { mode: single, type: string }
+  head: { mode: single, type: string }
+  profile:
+    mode: single
+    type:
+      object:
+        required:
+          id: string
+          profileVersion: number
+          unmatchedMeaning: string
+          appliesTo:
+            object:
+              required: { repo: string }
+              optional: { pinnedHead: string, pinnedBase: string }
+          sources:
+            array:
+              object:
+                required: { id: string, kind: string, path: string, claims: { array: string } }
+                optional: { revision: string }
+          matchers:
+            array:
+              object:
+                required: { id: string, kind: string, certainty: string, evidence: { array: string } }
+                optional: { prefix: string, contains: string, suffix: string, callName: string, pattern: string }
+        optional:
+          judgment:
+            object:
+              optional:
+                model: string
+                combineMode: string
+                thresholds:
+                  object:
+                    optional: { finding: number, clean: number }
+  matchers:
+    mode: single
+    type:
+      array:
+        object:
+          required: { id: string, kind: string, certainty: string, evidence: { array: string } }
+          optional: { prefix: string, contains: string, suffix: string, callName: string, pattern: string }
+nodes:
+  - { id: repo, type: input, config: { input: repo } }
+  - { id: base, type: input, config: { input: base } }
+  - { id: head, type: input, config: { input: head } }
+  - { id: profile, type: input, config: { input: profile } }
+  - { id: matchers, type: input, config: { input: matchers } }
+  - { id: headTree, type: git.materialize, config: {} }
+  - { id: diff, type: git.diff, config: {} }
+  - { id: headGraph, type: analyzer.build, config: { provider: joern } }
+
+  - id: headMethods
+    type: query
+    config:
+      op: select
+      label: METHOD
+      intersectsDiff: true
+      diffSide: head
+      where:
+        op: All
+        operands:
+          - { op: Exists, operands: [ { node: [ source, file ] } ] }
+          - { op: Exists, operands: [ { node: [ fields, isExternal ] } ] }
+          - { op: Equals, operands: [ { node: [ fields, isExternal ] }, { literal: false } ] }
+  - id: headRows
+    type: compose
+    config:
+      fields:
+        file: { field: [ source, file ] }
+        nodeId: { field: [ id ] }
+        method: { field: [ fields ] }
+        lineStart: { field: [ fields, lineStart ] }
+        lineEnd: { field: [ fields, lineEnd ] }
+        sourceCode: { op: Coalesce, operands: [ { field: [ fields, sourceCode ] }, { field: [ fields, ownedSourceCode ] }, { field: [ fields, code ] }, { literal: "" } ] }
+        ownedSourceCode: { op: Coalesce, operands: [ { field: [ fields, ownedSourceCode ] }, { field: [ fields, sourceCode ] }, { field: [ fields, code ] }, { literal: "" } ] }
+        calls: { op: Coalesce, operands: [ { field: [ fields, ownedCalls ] }, { field: [ fields, calls ] }, { literal: [] } ] }
+        decisions: { op: Coalesce, operands: [ { field: [ fields, decisions ] }, { literal: [] } ] }
+        trys: { op: Coalesce, operands: [ { field: [ fields, trys ] }, { literal: [] } ] }
+        pf: { object: {} }
+  - { id: headGroups, type: group, config: { key: { field: [ file ] } } }
+
+  - id: headFacts0
+    type: compose
+    config:
+      inputs: { matchers: single }
+      fields:
+        file: { field: [ key ] }
+        methods: { map: { over: { field: [ members ] }, to: { elem: [ value ] } } }
+        allCallRows:
+          op: Flatten
+          operands:
+            - map:
+                over: { field: [ members ] }
+                to: { elem: [ value, calls ] }
+        fileSource:
+          op: Join
+          operands:
+            - map:
+                over: { field: [ members ] }
+                to: { op: Coalesce, operands: [ { elem: [ value, sourceCode ] }, { elem: [ value, ownedSourceCode ] }, { literal: "" } ] }
+            - { literal: "\n" }
+        pf:
+          object:
+            queueGetPatterns:
+              map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: queueGetJobPattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] }
+                to: { elem: [ pattern ] }
+            queueAddPatterns:
+              map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: queueAddPattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] }
+                to: { elem: [ pattern ] }
+            atomicJobIdPatterns:
+              map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: atomicJobIdPattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] }
+                to: { elem: [ pattern ] }
+            dedupDeletePatterns:
+              map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: dedupDeletePattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] }
+                to: { elem: [ pattern ] }
+            startSpanPatterns:
+              map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: manualStartSpanPattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] }
+                to: { elem: [ pattern ] }
+            spanEndPatterns:
+              map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: spanEndPattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] }
+                to: { elem: [ pattern ] }
+            finallyPatterns:
+              map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: finallyGuardPattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] }
+                to: { elem: [ pattern ] }
+            catchPatterns:
+              map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: catchGuardPattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] }
+                to: { elem: [ pattern ] }
+        excludedIds:
+          map:
+            over:
+              filter:
+                over: { input: matchers }
+                where:
+                  op: All
+                  operands:
+                    - { op: Equals, operands: [ { elem: [ kind ] }, { literal: excluded } ] }
+                    - { op: Any, operands: [ { op: Exists, operands: [ { elem: [ prefix ] } ] }, { op: Exists, operands: [ { elem: [ contains ] } ] }, { op: Exists, operands: [ { elem: [ suffix ] } ] } ] }
+                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ prefix ] } ] }, { op: StartsWith, operands: [ { field: [ key ] }, { elem: [ prefix ] } ] }, { literal: true } ] }
+                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ contains ] } ] }, { op: Contains, operands: [ { field: [ key ] }, { elem: [ contains ] } ] }, { literal: true } ] }
+                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ suffix ] } ] }, { op: EndsWith, operands: [ { field: [ key ] }, { elem: [ suffix ] } ] }, { literal: true } ] }
+            to: { elem: [ id ] }
+
+  - id: headFacts
+    type: compose
+    config:
+      fields:
+        file: { field: [ file ] }
+        methods: { field: [ methods ] }
+        fileSource: { field: [ fileSource ] }
+        pf: { field: [ pf ] }
+        excludedIds: { field: [ excludedIds ] }
+        nonAtomicQueueGetThenAdd:
+          op: All
+          operands:
+            - { op: ContainsAny, operands: [ { field: [ fileSource ] }, { field: [ pf, queueGetPatterns ] } ] }
+            - { op: ContainsAny, operands: [ { field: [ fileSource ] }, { field: [ pf, queueAddPatterns ] } ] }
+            - op: Not
+              operands:
+                - op: Any
+                  operands:
+                    - { op: ContainsAny, operands: [ { field: [ fileSource ] }, { field: [ pf, atomicJobIdPatterns ] } ] }
+                    - { op: ContainsAny, operands: [ { field: [ fileSource ] }, { field: [ pf, dedupDeletePatterns ] } ] }
+        spanEndedWithoutFinally:
+          op: All
+          operands:
+            - { op: ContainsAny, operands: [ { field: [ fileSource ] }, { field: [ pf, startSpanPatterns ] } ] }
+            - { op: ContainsAny, operands: [ { field: [ fileSource ] }, { field: [ pf, spanEndPatterns ] } ] }
+            - op: Not
+              operands:
+                - op: Any
+                  operands:
+                    - { op: ContainsAny, operands: [ { field: [ fileSource ] }, { field: [ pf, finallyPatterns ] } ] }
+                    - { op: ContainsAny, operands: [ { field: [ fileSource ] }, { field: [ pf, catchPatterns ] } ] }
+  - id: headCandidates
+    type: filter
+    config:
+      where:
+        op: All
+        operands:
+          - { op: Not, operands: [ { op: Exists, operands: [ { field: [ excludedIds, 0 ] } ] } ] }
+          - op: Any
+            operands:
+              - { op: ContainsAny, operands: [ { field: [ fileSource ] }, { field: [ pf, queueAddPatterns ] } ] }
+              - { op: ContainsAny, operands: [ { field: [ fileSource ] }, { field: [ pf, startSpanPatterns ] } ] }
+
+  - id: evaluated
+    type: compose
+    config:
+      fields:
+        file: { field: [ file ] }
+        methods: { field: [ methods ] }
+        fileSource: { field: [ fileSource ] }
+        pf: { field: [ pf ] }
+        excludedIds: { field: [ excludedIds ] }
+        nonAtomicQueueGetThenAdd: { field: [ nonAtomicQueueGetThenAdd ] }
+        spanEndedWithoutFinally: { field: [ spanEndedWithoutFinally ] }
+        clean:
+          op: Not
+          operands:
+            - { op: Any, operands: [ { field: [ nonAtomicQueueGetThenAdd ] }, { field: [ spanEndedWithoutFinally ] } ] }
+
+  - id: reports
+    type: compose
+    config:
+      fields:
+        facts:
+          object:
+            file: { field: [ file ] }
+            nonAtomicQueueGetThenAdd: { field: [ nonAtomicQueueGetThenAdd ] }
+            spanEndedWithoutFinally: { field: [ spanEndedWithoutFinally ] }
+            clean: { field: [ clean ] }
+        report:
+          object:
+            ruleId: { literal: webhook-and-queue-idempotency-lifecycle }
+            publicReasonCode: { literal: webhook-and-queue-idempotency-lifecycle }
+            file: { field: [ file ] }
+            lineStart: { literal: 0 }
+            lineEnd: { literal: 0 }
+            subject: { field: [ file ] }
+            bucket:
+              op: If
+              operands:
+                - { op: Exists, operands: [ { field: [ excludedIds, 0 ] } ] }
+                - { literal: excluded }
+                - { op: If, operands: [ { field: [ clean ] }, { literal: clean }, { literal: finding } ] }
+            evidence:
+              array:
+                - object:
+                    label: { literal: source }
+                    text: { field: [ fileSource ] }
+        headLink: { object: { file: { field: [ file ] }, line: { literal: 0 } } }
+  - { id: findings, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: finding } ] } } }
+  - { id: uncertain, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: uncertain } ] } } }
+  - { id: excluded, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: excluded } ] } } }
+  - { id: clean, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: clean } ] } } }
+  - { id: review, type: output, config: { name: review, inputs: { records: items, findings: items, uncertain: items, excluded: items, clean: items, deletionCoverage: items } } }
+
+edges:
+  - { from: repo.value, to: headTree.repo }
+  - { from: head.value, to: headTree.revision }
+  - { from: repo.value, to: diff.repo }
+  - { from: base.value, to: diff.base }
+  - { from: head.value, to: diff.head }
+  - { from: headTree.dir, to: headGraph.dir }
+  - { from: diff.diff, to: headMethods.diff }
+  - { from: headGraph.graph, to: headMethods.graph }
+  - { from: headMethods.nodes, to: headRows.items }
+  - { from: headRows.states, to: headGroups.items }
+  - { from: headGroups.groups, to: headFacts0.items }
+  - { from: matchers.value, to: headFacts0.matchers }
+  - { from: headFacts0.states, to: headFacts.items }
+  - { from: headFacts.states, to: headCandidates.items }
+  - { from: headCandidates.matched, to: evaluated.items }
+  - { from: evaluated.states, to: reports.items }
+  - { from: reports.states, to: findings.items }
+  - { from: reports.states, to: uncertain.items }
+  - { from: reports.states, to: excluded.items }
+  - { from: reports.states, to: clean.items }
+  - { from: reports.states, to: review.records }
+  - { from: findings.matched, to: review.findings }
+  - { from: uncertain.matched, to: review.uncertain }
+  - { from: excluded.matched, to: review.excluded }
+  - { from: clean.matched, to: review.clean }
+  - { from: diff.files, to: review.deletionCoverage }

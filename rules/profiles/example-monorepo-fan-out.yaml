@@ -1,0 +1,170 @@
+# Example monorepo per-project profile for rules/bounded-fan-out.yaml.
+#
+# Supplied to the rule as graph inputs by the caller (examples/run-domain.ts):
+#   profile  = this entire object (provenance, embedded in every Jev state)
+#   matchers = this file's `matchers` array (drives every data-driven decision)
+#
+# The rule DAG contains no project-specific names: every resource, benign
+# builtin, limiter factory and out-of-scope path lives here as a matcher
+# element evaluated with generic MatchFirst/In/StartsWith/Contains/EndsWith
+# operands.
+#
+# Matcher element kinds (all elements: id, kind, certainty, evidence):
+#   excluded       path out of scope; prefix / contains / suffix are ANDed on
+#                  the repo-relative file path (at least one must be given).
+#   resource       a reached call consumes a scarce external resource.
+#                  callGlob     glob over the qualified call `<receiver>.<name>`
+#                               (`<name>` alone for bare calls such as fetch).
+#                  fullNameGlob glob over Joern's type-resolved methodFullName.
+#                  resource     human-readable family name for reports.
+#   benign         a reached call is provably in-memory / no external resource
+#                  (callGlob, fullNameGlob, or receiverCtor = the constructor
+#                  a receiver identifier is bound to, e.g. `new Map()`).
+#   limiterFactory callName of a concurrency-limiter factory whose result,
+#                  bound to an identifier, wraps per-item work (`pLimit(n)`).
+#   limiterHint    substring of a wrapper call name that looks like a limiter
+#                  but whose binding is not a proven limiterFactory; work under
+#                  it is never counted as bounded (review needed instead).
+# Globs follow the `Matches` operand: `**` any text, `*` any text without `/`.
+#
+# `certainty`: "structural" = derived from Joern facts observed from analyzer
+# output (type-resolved methodFullName, import sites); "convention" = a
+# naming convention of this repository (receiver names), weaker evidence.
+
+id: example-monorepo-fan-out-profile
+profileVersion: 1
+appliesTo:
+  repo: example/monorepo
+sources:
+  - id: agents-md
+    kind: authored-doc
+    path: AGENTS.md
+    claims:
+      - "Bound concurrent fan-out whenever each operation consumes a scarce external resource — DB connections, API rate limits. Cap at or below the most constrained downstream limit and share one limiter per batch."
+  - id: cpg-fullnames
+    kind: analyzer-observation
+    path: "."
+    claims:
+      - "Joern jssrc resolves Prisma model calls to methodFullName `@acme/db/models:PrismaClient:<member>(<model>):<op>` (also `Pick<PrismaClient, ...>` and `tx:...` transaction receivers), and SDK calls to `<package>:<Class>:<member>(...)` (e.g. `@anthropic-ai/sdk:Anthropic:<member>(files):download`)."
+      - "JS builtins resolve to `__ecma.*`, `Object.*`, `Promise.*`, `JSON.*`; unresolved dynamic calls to `<unknownFullName>`."
+  - id: tree
+    kind: repository-tree
+    path: "."
+    claims:
+      - "Prisma clients are reached as prisma / this.prisma / db / this.db / tx / txn / transaction / prismaClient receivers."
+      - "SDK packages imported: openai, stripe, resend."
+      - "Concurrency limiters: `import pLimit from \"p-limit\"` and `p-map`."
+unmatchedMeaning: "A reached call that matches no resource or benign element is an unlisted call: when it is not bounded by a shared limiter the rule asks Jev whether it consumes a scarce external resource (uncertain unless P >= 0.7)."
+judgment:
+  model: "@cf/cloudflare/clef-flash"
+  combineMode: "max"
+  maxUnboundedCap: 1
+  thresholds:
+    finding: 0.7
+    clean: 0.7
+  checks:
+    callsLlmOrAi: { enabled: true, weight: 1.0 }
+    callsHttpOrExternalApi: { enabled: true, weight: 1.0 }
+    callsDbOrStore: { enabled: true, weight: 1.0 }
+    cap: { enabled: true, weight: 1.0 }
+    change: { enabled: true, weight: 1.0 }
+
+matchers:
+  # ---- excluded: tests, fixtures, generated code --------------------------
+  - { id: ex-test-suffix, kind: excluded, certainty: structural, evidence: [tree], suffix: ".test.ts" }
+  - { id: ex-test-suffix-x, kind: excluded, certainty: structural, evidence: [tree], suffix: ".test.tsx" }
+  - { id: ex-spec-suffix, kind: excluded, certainty: structural, evidence: [tree], suffix: ".spec.ts" }
+  - { id: ex-spec-suffix-x, kind: excluded, certainty: structural, evidence: [tree], suffix: ".spec.tsx" }
+  - { id: ex-tests-dir, kind: excluded, certainty: structural, evidence: [tree], contains: "/__tests__/" }
+  - { id: ex-e2e-dir, kind: excluded, certainty: structural, evidence: [tree], contains: "/e2e/" }
+  - { id: ex-e2e-root, kind: excluded, certainty: structural, evidence: [tree], prefix: "e2e/" }
+  - { id: ex-fixtures, kind: excluded, certainty: structural, evidence: [tree], contains: "/fixtures/" }
+  - { id: ex-mocks, kind: excluded, certainty: structural, evidence: [tree], contains: "/__mocks__/" }
+  - { id: ex-generated, kind: excluded, certainty: structural, evidence: [tree], contains: "/generated/" }
+  - { id: ex-dts, kind: excluded, certainty: structural, evidence: [tree], suffix: ".d.ts" }
+  - { id: ex-node-modules, kind: excluded, certainty: structural, evidence: [tree], contains: "node_modules/" }
+
+  # ---- resources: Prisma (DB connection pool) ------------------------------
+  - { id: res-prisma-type, kind: resource, resource: "Prisma", certainty: structural, evidence: [cpg-fullnames], fullNameGlob: "**PrismaClient**:<member>**" }
+  - { id: res-prisma-raw-type, kind: resource, resource: "Prisma", certainty: structural, evidence: [cpg-fullnames], fullNameGlob: "**PrismaClient:$**" }
+  - { id: res-prisma-tx-type, kind: resource, resource: "Prisma", certainty: structural, evidence: [cpg-fullnames], fullNameGlob: "tx:**" }
+  - { id: res-prisma-txn-type, kind: resource, resource: "Prisma", certainty: structural, evidence: [cpg-fullnames], fullNameGlob: "txn:**" }
+  - { id: res-prisma-recv, kind: resource, resource: "Prisma", certainty: convention, evidence: [tree], callGlob: "prisma.**" }
+  - { id: res-prisma-this-recv, kind: resource, resource: "Prisma", certainty: convention, evidence: [tree], callGlob: "this.prisma.**" }
+  - { id: res-prisma-client-recv, kind: resource, resource: "Prisma", certainty: convention, evidence: [tree], callGlob: "prismaClient.**" }
+  - { id: res-prisma-this-client-recv, kind: resource, resource: "Prisma", certainty: convention, evidence: [tree], callGlob: "this.prismaClient.**" }
+  - { id: res-prisma-db-recv, kind: resource, resource: "Prisma", certainty: convention, evidence: [tree], callGlob: "db.**" }
+  - { id: res-prisma-this-db-recv, kind: resource, resource: "Prisma", certainty: convention, evidence: [tree], callGlob: "this.db.**" }
+  - { id: res-prisma-deps-db-recv, kind: resource, resource: "Prisma", certainty: convention, evidence: [tree], callGlob: "deps.db.**" }
+  - { id: res-prisma-dependencies-recv, kind: resource, resource: "Prisma", certainty: convention, evidence: [tree], callGlob: "dependencies.prisma.**" }
+  - { id: res-prisma-tx-recv, kind: resource, resource: "Prisma", certainty: convention, evidence: [tree], callGlob: "tx.**" }
+  - { id: res-prisma-txn-recv, kind: resource, resource: "Prisma", certainty: convention, evidence: [tree], callGlob: "txn.**" }
+  - { id: res-prisma-transaction-recv, kind: resource, resource: "Prisma", certainty: convention, evidence: [tree], callGlob: "transaction.**" }
+
+  # ---- resources: HTTP and SDK clients (rate-limited external APIs) --------
+  - { id: res-fetch, kind: resource, resource: "HTTP fetch", certainty: structural, evidence: [tree], callGlob: "fetch" }
+  - { id: res-fetch-global, kind: resource, resource: "HTTP fetch", certainty: structural, evidence: [tree], callGlob: "globalThis.fetch" }
+  - { id: res-fetch-fn, kind: resource, resource: "HTTP fetch", certainty: convention, evidence: [tree], callGlob: "**.fetchFn" }
+  - { id: res-undici, kind: resource, resource: "HTTP fetch", certainty: structural, evidence: [tree], fullNameGlob: "undici:**" }
+  - { id: res-ky, kind: resource, resource: "HTTP fetch", certainty: structural, evidence: [tree], fullNameGlob: "ky:**" }
+  - { id: res-axios, kind: resource, resource: "HTTP fetch", certainty: structural, evidence: [tree], fullNameGlob: "axios:**" }
+  - { id: res-anthropic, kind: resource, resource: "Anthropic API", certainty: structural, evidence: [cpg-fullnames, tree], fullNameGlob: "@anthropic-ai/sdk:Anthropic:**" }
+  - { id: res-openai, kind: resource, resource: "OpenAI API", certainty: structural, evidence: [cpg-fullnames, tree], fullNameGlob: "openai:*OpenAI:**" }
+  - { id: res-openai-recv, kind: resource, resource: "OpenAI API", certainty: convention, evidence: [tree], callGlob: "openai.**" }
+  - { id: res-this-openai-recv, kind: resource, resource: "OpenAI API", certainty: convention, evidence: [tree], callGlob: "this.openai.**" }
+  - { id: res-slack, kind: resource, resource: "Slack Web API", certainty: structural, evidence: [cpg-fullnames, tree], fullNameGlob: "@slack/web-api:WebClient:**" }
+  - { id: res-gcs, kind: resource, resource: "Google Cloud Storage", certainty: structural, evidence: [cpg-fullnames, tree], fullNameGlob: "@google-cloud/storage:**" }
+  - { id: res-gcs-signed-url, kind: resource, resource: "Google Cloud Storage", certainty: convention, evidence: [tree], callGlob: "**.getSignedUrl" }
+  - { id: res-stripe, kind: resource, resource: "Stripe API", certainty: structural, evidence: [cpg-fullnames, tree], fullNameGlob: "stripe:**" }
+  - { id: res-resend, kind: resource, resource: "Resend API", certainty: structural, evidence: [cpg-fullnames, tree], fullNameGlob: "resend:**" }
+  - { id: res-aws-lambda, kind: resource, resource: "AWS Lambda API", certainty: structural, evidence: [cpg-fullnames, tree], fullNameGlob: "@aws-sdk/client-lambda:**" }
+
+  # ---- benign: provably in-memory builtins and local structures -----------
+  - { id: ok-ecma, kind: benign, certainty: structural, evidence: [cpg-fullnames], fullNameGlob: "__ecma.**" }
+  - { id: ok-whatwg, kind: benign, certainty: structural, evidence: [cpg-fullnames], fullNameGlob: "__whatwg.**" }
+  - { id: ok-object, kind: benign, certainty: structural, evidence: [cpg-fullnames], fullNameGlob: "Object.*" }
+  - { id: ok-json, kind: benign, certainty: structural, evidence: [cpg-fullnames], fullNameGlob: "JSON.*" }
+  - { id: ok-math, kind: benign, certainty: structural, evidence: [cpg-fullnames], fullNameGlob: "Math.*" }
+  - { id: ok-promise, kind: benign, certainty: structural, evidence: [cpg-fullnames], fullNameGlob: "Promise.*" }
+  - { id: ok-array, kind: benign, certainty: structural, evidence: [cpg-fullnames], fullNameGlob: "Array.*" }
+  - { id: ok-number, kind: benign, certainty: structural, evidence: [cpg-fullnames], fullNameGlob: "Number.*" }
+  - { id: ok-string, kind: benign, certainty: structural, evidence: [cpg-fullnames], fullNameGlob: "String.*" }
+  - { id: ok-console, kind: benign, certainty: structural, evidence: [cpg-fullnames], callGlob: "console.*" }
+  - { id: ok-structured-log, kind: benign, certainty: structural, evidence: [cpg-fullnames], fullNameGlob: "@acme/logging**" }
+  - { id: ok-errors, kind: benign, certainty: structural, evidence: [cpg-fullnames], fullNameGlob: "@acme/errors**" }
+  - { id: ok-map, kind: benign, certainty: structural, evidence: [cpg-fullnames], receiverCtor: "Map" }
+  - { id: ok-set, kind: benign, certainty: structural, evidence: [cpg-fullnames], receiverCtor: "Set" }
+  - { id: ok-weakmap, kind: benign, certainty: structural, evidence: [cpg-fullnames], receiverCtor: "WeakMap" }
+  - { id: ok-url, kind: benign, certainty: structural, evidence: [cpg-fullnames], receiverCtor: "URL" }
+  - { id: ok-date, kind: benign, certainty: structural, evidence: [cpg-fullnames], receiverCtor: "Date" }
+  # Array/iterator/promise methods and logging on any receiver are in-memory;
+  # lambdas passed to them are still traversed (followNestedMethods), and a
+  # resource matcher always wins over a benign one for the same call.
+  - { id: ok-array-map, kind: benign, certainty: convention, evidence: [cpg-fullnames], callGlob: "**.map" }
+  - { id: ok-array-filter, kind: benign, certainty: convention, evidence: [cpg-fullnames], callGlob: "**.filter" }
+  - { id: ok-array-flatmap, kind: benign, certainty: convention, evidence: [cpg-fullnames], callGlob: "**.flatMap" }
+  - { id: ok-array-reduce, kind: benign, certainty: convention, evidence: [cpg-fullnames], callGlob: "**.reduce" }
+  - { id: ok-array-some, kind: benign, certainty: convention, evidence: [cpg-fullnames], callGlob: "**.some" }
+  - { id: ok-array-every, kind: benign, certainty: convention, evidence: [cpg-fullnames], callGlob: "**.every" }
+  - { id: ok-array-find, kind: benign, certainty: convention, evidence: [cpg-fullnames], callGlob: "**.find" }
+  - { id: ok-array-includes, kind: benign, certainty: convention, evidence: [cpg-fullnames], callGlob: "**.includes" }
+  - { id: ok-array-push, kind: benign, certainty: convention, evidence: [cpg-fullnames], callGlob: "**.push" }
+  - { id: ok-array-join, kind: benign, certainty: convention, evidence: [cpg-fullnames], callGlob: "**.join" }
+  - { id: ok-string-split, kind: benign, certainty: convention, evidence: [cpg-fullnames], callGlob: "**.split" }
+  - { id: ok-number-tofixed, kind: benign, certainty: convention, evidence: [cpg-fullnames], callGlob: "**.toFixed" }
+  - { id: ok-promise-catch, kind: benign, certainty: convention, evidence: [cpg-fullnames], callGlob: "**.catch" }
+  - { id: ok-promise-then, kind: benign, certainty: convention, evidence: [cpg-fullnames], callGlob: "**.then" }
+  - { id: ok-promise-finally, kind: benign, certainty: convention, evidence: [cpg-fullnames], callGlob: "**.finally" }
+  - { id: ok-logger, kind: benign, certainty: convention, evidence: [tree], callGlob: "logger.*" }
+  - { id: ok-this-logger, kind: benign, certainty: convention, evidence: [tree], callGlob: "this.logger.*" }
+  - { id: ok-bigint, kind: benign, certainty: structural, evidence: [cpg-fullnames], callGlob: "BigInt" }
+  - { id: ok-number-fn, kind: benign, certainty: structural, evidence: [cpg-fullnames], callGlob: "Number" }
+  - { id: ok-string-fn, kind: benign, certainty: structural, evidence: [cpg-fullnames], callGlob: "String" }
+  - { id: ok-p-limit, kind: benign, certainty: structural, evidence: [tree], fullNameGlob: "p-limit:**" }
+
+  # ---- limiters --------------------------------------------------------------
+  - { id: lim-p-limit, kind: limiterFactory, certainty: structural, evidence: [tree], callName: "pLimit" }
+  - { id: hint-limit, kind: limiterHint, certainty: convention, evidence: [tree], contains: "imit" }
+  - { id: hint-queue, kind: limiterHint, certainty: convention, evidence: [tree], contains: "ueue" }
+  - { id: hint-throttle, kind: limiterHint, certainty: convention, evidence: [tree], contains: "hrottle" }
+  - { id: hint-semaphore, kind: limiterHint, certainty: convention, evidence: [tree], contains: "emaphore" }

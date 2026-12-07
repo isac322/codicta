@@ -1,0 +1,17 @@
+# Example Go service profile for github-actions-and-helm-workflow-guard.
+id: example-go-service-github-workflows-profile
+profileVersion: 1
+appliesTo:
+  repo: example/go-service
+unmatchedMeaning: "Unmatched workflow files remain in scope."
+sources:
+  - id: go-service-agents-md
+    kind: authored-doc
+    path: "AGENTS.md"
+    claims:
+      - "GitHub Actions workflows in example/go-service must not interpolate untrusted event fields directly into shell blocks."
+matchers:
+  - { id: workflow-scope, kind: workflowScope, certainty: structural, evidence: [go-service-agents-md], prefix: ".github/workflows/" }
+  - { id: event-issue-title, kind: untrustedEventPattern, certainty: structural, evidence: [go-service-agents-md], pattern: "github.event.issue.title" }
+  - { id: event-pull-title, kind: untrustedEventPattern, certainty: structural, evidence: [go-service-agents-md], pattern: "github.event.pull_request.title" }
+  - { id: event-comment-body, kind: untrustedEventPattern, certainty: structural, evidence: [go-service-agents-md], pattern: "github.event.comment.body" }

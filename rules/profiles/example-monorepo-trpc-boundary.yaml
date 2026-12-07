@@ -1,0 +1,48 @@
+# Example monorepo profile for trpc-client-router-boundary-guard.
+id: example-monorepo-trpc-boundary-profile
+profileVersion: 1
+appliesTo:
+  repo: example/monorepo
+unmatchedMeaning: "Unmatched client UI files remain in scope; explicit test and fixture exclusions are omitted from findings."
+sources:
+  - id: feature-guidance
+    kind: authored-doc
+    path: "docs/feature-architecture.md"
+    claims:
+      - "User-facing features should preserve bounded-context ownership rather than coordinating unrelated domain operations in the UI."
+  - id: client-router-patterns
+    kind: authored-doc
+    path: "docs/review-patterns.md"
+    claims:
+      - "UI client code calls a single bounded-context mutation endpoint instead of orchestrating multiple sequential mutateAsync calls across different domain routers."
+  - id: repository-tree
+    kind: repository-tree
+    path: "."
+    claims:
+      - "Client UI sources live under the apps/web scope and test or fixture files are not production mutation boundaries."
+matchers:
+  - { id: client-ui-scope, kind: clientUiScope, certainty: structural, evidence: [repository-tree], prefix: "apps/web/" }
+  - { id: excluded-test-ts, kind: excluded, certainty: structural, evidence: [repository-tree], suffix: ".test.ts" }
+  - { id: excluded-test-tsx, kind: excluded, certainty: structural, evidence: [repository-tree], suffix: ".test.tsx" }
+  - { id: excluded-spec-ts, kind: excluded, certainty: structural, evidence: [repository-tree], suffix: ".spec.ts" }
+  - { id: excluded-spec-tsx, kind: excluded, certainty: structural, evidence: [repository-tree], suffix: ".spec.tsx" }
+  - { id: excluded-stories-ts, kind: excluded, certainty: structural, evidence: [repository-tree], suffix: ".stories.ts" }
+  - { id: excluded-stories-tsx, kind: excluded, certainty: structural, evidence: [repository-tree], suffix: ".stories.tsx" }
+  - { id: excluded-tests-directory, kind: excluded, certainty: structural, evidence: [repository-tree], contains: "/__tests__/" }
+  - { id: excluded-app-test-dir, kind: excluded, certainty: structural, evidence: [repository-tree], prefix: "apps/web/test/" }
+  - { id: excluded-storybook-dir, kind: excluded, certainty: structural, evidence: [repository-tree], prefix: "apps/web/.storybook/" }
+  - { id: excluded-fixtures-directory, kind: excluded, certainty: structural, evidence: [repository-tree], contains: "/fixtures/" }
+  - { id: excluded-declaration, kind: excluded, certainty: structural, evidence: [repository-tree], suffix: ".d.ts" }
+  - { id: db-root-double, kind: forbiddenClientDataImport, certainty: structural, evidence: [feature-guidance, client-router-patterns], pattern: "from \"@acme/db\"" }
+  - { id: db-root-single, kind: forbiddenClientDataImport, certainty: structural, evidence: [feature-guidance, client-router-patterns], pattern: "from '@acme/db'" }
+  - { id: db-prisma-double, kind: forbiddenClientDataImport, certainty: structural, evidence: [feature-guidance, client-router-patterns], pattern: "from \"@acme/db/prisma" }
+  - { id: db-prisma-single, kind: forbiddenClientDataImport, certainty: structural, evidence: [feature-guidance, client-router-patterns], pattern: "from '@acme/db/prisma" }
+  - { id: db-adapter-double, kind: forbiddenClientDataImport, certainty: structural, evidence: [feature-guidance, client-router-patterns], pattern: "from \"@acme/db/adapter\"" }
+  - { id: db-adapter-single, kind: forbiddenClientDataImport, certainty: structural, evidence: [feature-guidance, client-router-patterns], pattern: "from '@acme/db/adapter'" }
+  - { id: queue-double, kind: forbiddenClientDataImport, certainty: structural, evidence: [feature-guidance, client-router-patterns], pattern: "from \"@acme/queue\"" }
+  - { id: queue-single, kind: forbiddenClientDataImport, certainty: structural, evidence: [feature-guidance, client-router-patterns], pattern: "from '@acme/queue'" }
+  - { id: prisma-client-double, kind: forbiddenClientDataImport, certainty: structural, evidence: [feature-guidance, client-router-patterns], pattern: "from \"@prisma/client\"" }
+  - { id: prisma-client-single, kind: forbiddenClientDataImport, certainty: structural, evidence: [feature-guidance, client-router-patterns], pattern: "from '@prisma/client'" }
+  - { id: prisma-client-value, kind: forbiddenClientDataImport, certainty: structural, evidence: [feature-guidance, client-router-patterns], pattern: "import { PrismaClient" }
+  - { id: use-server-double, kind: forbiddenServerActionDirective, certainty: structural, evidence: [feature-guidance, client-router-patterns], pattern: "\"use server\"" }
+  - { id: use-server-single, kind: forbiddenServerActionDirective, certainty: structural, evidence: [feature-guidance, client-router-patterns], pattern: "'use server'" }

@@ -1,0 +1,300 @@
+# Diff-scoped Prisma schema conventions.
+schemaVersion: "1"
+name: prisma-schema-conventions
+
+inputs:
+  repo: { mode: single, type: string }
+  base: { mode: single, type: string }
+  head: { mode: single, type: string }
+  profile:
+    mode: single
+    type:
+      object:
+        required:
+          id: string
+          profileVersion: number
+          unmatchedMeaning: string
+          appliesTo:
+            object:
+              required: { repo: string }
+              optional: { pinnedHead: string, pinnedBase: string }
+          sources:
+            array:
+              object:
+                required: { id: string, kind: string, path: string, claims: { array: string } }
+                optional: { revision: string }
+          matchers:
+            array:
+              object:
+                required: { id: string, kind: string, certainty: string, evidence: { array: string } }
+                optional: { prefix: string, contains: string, suffix: string, exact: string, callName: string, pattern: string, model: string, uniquePattern: string, indexPattern: string }
+        optional:
+          judgment:
+            object:
+              optional:
+                model: string
+                combineMode: string
+                thresholds:
+                  object:
+                    optional: { finding: number, clean: number }
+  matchers:
+    mode: single
+    type:
+      array:
+        object:
+          required: { id: string, kind: string, certainty: string, evidence: { array: string } }
+          optional: { prefix: string, contains: string, suffix: string, exact: string, callName: string, pattern: string, model: string, uniquePattern: string, indexPattern: string }
+nodes:
+  - { id: repo, type: input, config: { input: repo } }
+  - { id: base, type: input, config: { input: base } }
+  - { id: head, type: input, config: { input: head } }
+  - { id: profile, type: input, config: { input: profile } }
+  - { id: matchers, type: input, config: { input: matchers } }
+  - { id: headTree, type: git.materialize, config: {} }
+  - { id: baseTree, type: git.materialize, config: {} }
+  - { id: diff, type: git.diff, config: {} }
+  - id: headGraph
+    type: analyzer.build
+    config:
+      provider: joern
+      options:
+        includeFiles:
+          - "**/schema.prisma"
+  - id: baseGraph
+    type: analyzer.build
+    config:
+      provider: joern
+      options:
+        includeFiles:
+          - "**/schema.prisma"
+  - id: headMethods
+    type: query
+    onError: route
+    config:
+      op: select
+      label: ARTIFACT_BLOCK
+      intersectsDiff: true
+      diffSide: head
+      where:
+        op: Equals
+        operands:
+          - { node: [ fields, kind ] }
+          - { literal: "model" }
+  - id: headRows
+    type: compose
+    onError: route
+    config:
+      fields:
+        file: { op: Coalesce, operands: [ { field: [ source, file ] }, { field: [ fields, file ] }, { literal: "" } ] }
+        modelName: { op: Coalesce, operands: [ { field: [ fields, name ] }, { literal: "" } ] }
+        lineStart: { op: Coalesce, operands: [ { field: [ source, lineStart ] }, { field: [ fields, lineStart ] }, { literal: 1 } ] }
+        lineEnd: { op: Coalesce, operands: [ { field: [ source, lineEnd ] }, { field: [ fields, lineEnd ] }, { literal: 1 } ] }
+        code: { op: Coalesce, operands: [ { field: [ fields, sourceCode ] }, { field: [ fields, code ] }, { literal: "" } ] }
+  - id: headFacts0
+    type: compose
+    onError: route
+    config:
+      inputs: { matchers: single, profile: single }
+      fields:
+        file: { field: [ file ] }
+        modelName: { field: [ modelName ] }
+        lineStart: { field: [ lineStart ] }
+        lineEnd: { field: [ lineEnd ] }
+        code: { field: [ code ] }
+        profile: { input: profile }
+        pf:
+          object:
+            legacyNonUuidV7Models:
+              map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: legacyNonUuidV7Model } ] }, { op: Exists, operands: [ { elem: [ model ] } ] } ] }
+                to: { elem: [ model ] }
+            uuidV7IdPatterns:
+              map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: uuidV7IdPattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] }
+                to: { elem: [ pattern ] }
+            stringIdPatterns:
+              map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: stringIdPattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] }
+                to: { elem: [ pattern ] }
+            redundantUniqueIndexPatterns:
+              map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: redundantUniqueIndexPattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] }
+                to: { elem: [ pattern ] }
+            uniqueFieldMarkers:
+              map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: uniqueFieldMarker } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] }
+                to: { elem: [ pattern ] }
+        hasStringId:
+          op: ContainsAny
+          operands:
+            - op: RegexReplace
+              operands: [ { field: [ code ] }, { literal: "\\s+" }, { literal: " " } ]
+            - map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: stringIdPattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] }
+                to: { elem: [ pattern ] }
+        isLegacyModel:
+          op: In
+          operands:
+            - { field: [ modelName ] }
+            - map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: legacyNonUuidV7Model } ] }, { op: Exists, operands: [ { elem: [ model ] } ] } ] }
+                to: { elem: [ model ] }
+        hasUuidV7Default:
+          op: All
+          operands:
+            - { op: Contains, operands: [ { field: [ code ] }, { literal: "@default(uuid(7))" } ] }
+            - { op: Contains, operands: [ { field: [ code ] }, { literal: "@db.Uuid" } ] }
+        missingUuidV7Pk:
+          op: All
+          operands:
+            - op: ContainsAny
+              operands:
+                - op: RegexReplace
+                  operands: [ { field: [ code ] }, { literal: "\\s+" }, { literal: " " } ]
+                - map:
+                    over:
+                      filter:
+                        over: { input: matchers }
+                        where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: stringIdPattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] }
+                    to: { elem: [ pattern ] }
+            - op: Not
+              operands:
+                - op: In
+                  operands:
+                    - { field: [ modelName ] }
+                    - map:
+                        over:
+                          filter:
+                            over: { input: matchers }
+                            where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: legacyNonUuidV7Model } ] }, { op: Exists, operands: [ { elem: [ model ] } ] } ] }
+                        to: { elem: [ model ] }
+            - op: Not
+              operands:
+                - op: All
+                  operands:
+                    - { op: Contains, operands: [ { field: [ code ] }, { literal: "@default(uuid(7))" } ] }
+                    - { op: Contains, operands: [ { field: [ code ] }, { literal: "@db.Uuid" } ] }
+        redundantUniqueIndexHits:
+          filter:
+            over: { input: matchers }
+            where:
+              op: All
+              operands:
+                - { op: Equals, operands: [ { elem: [ kind ] }, { literal: redundantUniqueIndexPair } ] }
+                - { op: Exists, operands: [ { elem: [ uniquePattern ] } ] }
+                - { op: Exists, operands: [ { elem: [ indexPattern ] } ] }
+                - { op: Contains, operands: [ { op: RegexReplace, operands: [ { field: [ code ] }, { literal: "[ \\t]+" }, { literal: " " } ] }, { elem: [ uniquePattern ] } ] }
+                - { op: Contains, operands: [ { op: RegexReplace, operands: [ { field: [ code ] }, { literal: "[ \\t]+" }, { literal: " " } ] }, { elem: [ indexPattern ] } ] }
+  - id: headCandidates
+    type: filter
+    onError: route
+    config:
+      where:
+        op: Any
+        operands:
+          - { field: [ hasStringId ] }
+          - { op: Exists, operands: [ { field: [ redundantUniqueIndexHits, 0 ] } ] }
+          - { op: Exists, operands: [ { field: [ modelName ] } ] }
+  - id: evaluated
+    type: compose
+    onError: route
+    config:
+      fields:
+        file: { field: [ file ] }
+        modelName: { field: [ modelName ] }
+        lineStart: { field: [ lineStart ] }
+        lineEnd: { field: [ lineEnd ] }
+        code: { field: [ code ] }
+        missingUuidV7Pk: { field: [ missingUuidV7Pk ] }
+        hasRedundantUniqueSingleIndex: { op: Exists, operands: [ { field: [ redundantUniqueIndexHits, 0 ] } ] }
+        bucket:
+          op: If
+          operands:
+            - { op: Any, operands: [ { field: [ missingUuidV7Pk ] }, { op: Exists, operands: [ { field: [ redundantUniqueIndexHits, 0 ] } ] } ] }
+            - { literal: finding }
+            - { literal: clean }
+  - id: reports
+    type: compose
+    onError: route
+    config:
+      fields:
+        facts:
+          object:
+            file: { field: [ file ] }
+            modelName: { field: [ modelName ] }
+            code: { field: [ code ] }
+            missingUuidV7Pk: { field: [ missingUuidV7Pk ] }
+            hasRedundantUniqueSingleIndex: { field: [ hasRedundantUniqueSingleIndex ] }
+        report:
+          object:
+            ruleId: { literal: prisma-schema-conventions }
+            publicReasonCode: { literal: prisma-schema-conventions }
+            publicParams: { object: { modelName: { field: [ modelName ] } } }
+            file: { field: [ file ] }
+            lineStart: { field: [ lineStart ] }
+            lineEnd: { field: [ lineEnd ] }
+            subject: { field: [ modelName ] }
+            missingUuidV7Pk: { field: [ missingUuidV7Pk ] }
+            hasRedundantUniqueSingleIndex: { field: [ hasRedundantUniqueSingleIndex ] }
+            bucket: { field: [ bucket ] }
+            evidence:
+              array:
+                - object:
+                    label: { literal: source }
+                    text: { field: [ code ] }
+            headLink: { object: { file: { field: [ file ] }, line: { field: [ lineStart ] } } }
+  - { id: findings, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: finding } ] } } }
+  - { id: uncertain, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: uncertain } ] } } }
+  - { id: excluded, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: excluded } ] } } }
+  - { id: clean, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: clean } ] } } }
+  - { id: review, type: output, config: { name: review, inputs: { records: items, findings: items, uncertain: items, excluded: items, clean: items, deletionCoverage: items } } }
+edges:
+  - { from: repo.value, to: headTree.repo }
+  - { from: repo.value, to: baseTree.repo }
+  - { from: repo.value, to: diff.repo }
+  - { from: base.value, to: baseTree.revision }
+  - { from: base.value, to: diff.base }
+  - { from: head.value, to: headTree.revision }
+  - { from: head.value, to: diff.head }
+  - { from: baseTree.dir, to: baseGraph.dir }
+  - { from: headTree.dir, to: headGraph.dir }
+  - { from: headGraph.graph, to: headMethods.graph }
+  - { from: diff.diff, to: headMethods.diff }
+  - { from: headMethods.nodes, to: headRows.items }
+  - { from: headRows.states, to: headFacts0.items }
+  - { from: matchers.value, to: headFacts0.matchers }
+  - { from: profile.value, to: headFacts0.profile }
+  - { from: headFacts0.states, to: headCandidates.items }
+  - { from: headCandidates.matched, to: evaluated.items }
+  - { from: evaluated.states, to: reports.items }
+  - { from: reports.states, to: findings.items }
+  - { from: reports.states, to: uncertain.items }
+  - { from: reports.states, to: excluded.items }
+  - { from: reports.states, to: clean.items }
+  - { from: reports.states, to: review.records }
+  - { from: findings.matched, to: review.findings }
+  - { from: uncertain.matched, to: review.uncertain }
+  - { from: excluded.matched, to: review.excluded }
+  - { from: clean.matched, to: review.clean }
+  - { from: diff.files, to: review.deletionCoverage }

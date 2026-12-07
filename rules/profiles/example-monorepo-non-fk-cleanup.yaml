@@ -1,0 +1,51 @@
+# Example monorepo project profile for rules/non-fk-teardown-and-orphan-cleanup.yaml.
+id: example-monorepo-non-fk-cleanup-profile
+profileVersion: 1
+appliesTo:
+  repo: example/monorepo
+unmatchedMeaning: "Unmatched files remain in scope; only explicitly excluded paths are omitted."
+sources:
+  - id: tree
+    kind: repository-tree
+    path: "."
+    claims:
+      - "Non-foreign-key teardown paths must clean dependent orphan records."
+  - id: database-guidance
+    kind: authored-doc
+    path: packages/database/AGENTS.md
+    claims:
+      - "Primary entity teardown records disconnected target cleanup."
+      - "Secondary installation teardown removes orphaned notification channels."
+      - "Linked record teardown removes its dependent conversation."
+judgment:
+  model: "@cf/cloudflare/clef-flash"
+  combineMode: "max"
+  thresholds:
+    finding: 0.7
+    clean: 0.7
+
+matchers:
+  # Tests, fixtures, declarations, and dedicated cleanup implementations are outside scope.
+  - { id: ex-test-ts, kind: excluded, certainty: structural, evidence: [tree], suffix: ".test.ts" }
+  - { id: ex-spec-ts, kind: excluded, certainty: structural, evidence: [tree], suffix: ".spec.ts" }
+  - { id: ex-tests-dir, kind: excluded, certainty: structural, evidence: [tree], contains: "/__tests__/" }
+  - { id: ex-fixtures-dir, kind: excluded, certainty: structural, evidence: [tree], contains: "/fixtures/" }
+  - { id: ex-dts, kind: excluded, certainty: structural, evidence: [tree], suffix: ".d.ts" }
+  - { id: ex-cleanup-module, kind: excluded, certainty: structural, evidence: [tree], contains: "packages/db/src/cleanup.ts" }
+  - { id: ex-store-module, kind: excluded, certainty: structural, evidence: [tree], contains: "packages/db/src/store.ts" }
+  - { id: ex-preclear-module, kind: excluded, certainty: structural, evidence: [tree], contains: "packages/db/src/preclear.ts" }
+
+  - { id: doc-source-delete, kind: primaryDeletePattern, certainty: structural, evidence: [tree], pattern: ".documentSource.delete(" }
+  - { id: doc-source-delete-many, kind: primaryDeletePattern, certainty: structural, evidence: [tree], pattern: ".documentSource.deleteMany(" }
+  - { id: external-conn-delete, kind: primaryDeletePattern, certainty: structural, evidence: [tree], pattern: ".externalConnection.delete(" }
+  - { id: external-conn-delete-many, kind: primaryDeletePattern, certainty: structural, evidence: [tree], pattern: ".externalConnection.deleteMany(" }
+  - { id: primary-cleanup-helper, kind: primaryCleanupHelperPattern, certainty: structural, evidence: [tree], pattern: "cleanupOrphanedTargets(" }
+
+  - { id: chat-install-delete, kind: secondaryDeletePattern, certainty: structural, evidence: [tree], pattern: ".chatInstallation.delete(" }
+  - { id: chat-install-delete-many, kind: secondaryDeletePattern, certainty: structural, evidence: [tree], pattern: ".chatInstallation.deleteMany(" }
+  - { id: secondary-cleanup-helper, kind: secondaryCleanupHelperPattern, certainty: structural, evidence: [tree], pattern: "cleanupOrphanedChannels(" }
+
+  - { id: thread-link-delete, kind: linkedRecordDeletePattern, certainty: structural, evidence: [tree], pattern: ".threadLink.delete(" }
+  - { id: thread-link-delete-many, kind: linkedRecordDeletePattern, certainty: structural, evidence: [tree], pattern: ".threadLink.deleteMany(" }
+  - { id: conversation-record-delete, kind: linkedCleanupPattern, certainty: structural, evidence: [tree], pattern: ".conversationRecord.delete(" }
+  - { id: conversation-record-delete-many, kind: linkedCleanupPattern, certainty: structural, evidence: [tree], pattern: ".conversationRecord.deleteMany(" }

@@ -1,0 +1,427 @@
+# Generic parallel-adapter failure isolation rule.
+#
+# All repository paths, operation names, adapter names and fatal error classes
+# are supplied by the profile matcher input.  This graph only evaluates
+# structural analyzer facts and compares sibling files in each matcher group.
+
+schemaVersion: "1"
+name: parallel-adapter-failure-isolation
+
+inputs:
+  repo: { mode: single, type: string }
+  base: { mode: single, type: string }
+  head: { mode: single, type: string }
+  profile:
+    mode: single
+    type:
+      object:
+        required:
+          id: string
+          profileVersion: number
+          unmatchedMeaning: string
+          appliesTo:
+            object:
+              required: { repo: string }
+              optional: { pinnedHead: string, pinnedBase: string }
+          sources:
+            array:
+              object:
+                required: { id: string, kind: string, path: string, claims: { array: string } }
+                optional: { revision: string }
+          matchers:
+            array:
+              object:
+                required: { id: string, kind: string, certainty: string, evidence: { array: string } }
+                optional:
+                  prefix: string
+                  contains: string
+                  suffix: string
+                  callName: string
+                  callGlob: string
+                  groupId: string
+                  adapter: string
+                  expectedContract: string
+                  class: string
+                  method: string
+                  exact: string
+        optional:
+          judgment:
+            object:
+              optional:
+                model: string
+                combineMode: string
+                thresholds:
+                  object:
+                    optional: { finding: number, clean: number }
+                checks:
+                  object:
+                    optional:
+                      expectedPerItemFailure: { object: { optional: { enabled: boolean, weight: number } } }
+                      siblingContractMismatch: { object: { optional: { enabled: boolean, weight: number } } }
+                      change: { object: { optional: { enabled: boolean, weight: number } } }
+  matchers:
+    mode: single
+    type:
+      array:
+        object:
+          required: { id: string, kind: string, certainty: string, evidence: { array: string } }
+          optional:
+            prefix: string
+            contains: string
+            suffix: string
+            callName: string
+            callGlob: string
+            groupId: string
+            adapter: string
+            expectedContract: string
+            class: string
+            method: string
+            exact: string
+
+nodes:
+  - { id: repo, type: input, config: { input: repo } }
+  - { id: base, type: input, config: { input: base } }
+  - { id: head, type: input, config: { input: head } }
+  - { id: profile, type: input, config: { input: profile } }
+  - { id: matchers, type: input, config: { input: matchers } }
+  - { id: headTree, type: git.materialize, config: {} }
+  - { id: diff, type: git.diff, config: {} }
+  - { id: headGraph, type: analyzer.build, config: { provider: joern } }
+
+  - id: headMethods
+    type: query
+    onError: route
+    config:
+      op: select
+      label: METHOD
+      where:
+        op: All
+        operands:
+          - { op: Exists, operands: [ { node: [ source, file ] } ] }
+          - { op: Exists, operands: [ { node: [ fields, isExternal ] } ] }
+          - { op: Equals, operands: [ { node: [ fields, isExternal ] }, { literal: false } ] }
+          - { op: Exists, operands: [ { node: [ fields, name ] } ] }
+          - { op: NotEquals, operands: [ { node: [ fields, name ] }, { literal: ":program" } ] }
+
+  - id: headRows
+    type: compose
+    onError: route
+    config:
+      fields:
+        method:
+          object:
+            nodeId: { field: [ nodeId ] }
+            fields: { field: [ fields ] }
+            source: { field: [ source ] }
+        file: { field: [ source, file ] }
+  - { id: headGroups, type: group, onError: route, config: { key: { field: [ file ] } } }
+
+  # One row per sibling-adapter file. Methods nested in callbacks remain in
+  # the same group, so helper calls and catches are evaluated together.
+  - id: headFacts0
+    type: compose
+    onError: route
+    config:
+      inputs: { matchers: single }
+      fields:
+        key: { field: [ key ] }
+        file: { field: [ key ] }
+        methods: { map: { over: { field: [ members ] }, to: { elem: [ value, method ] } } }
+        sibling:
+          op: Find
+          operands:
+            - filter:
+                over: { input: matchers }
+                where:
+                  op: All
+                  operands:
+                    - { op: Equals, operands: [ { elem: [ kind ] }, { literal: siblingAdapter } ] }
+                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ prefix ] } ] }, { op: StartsWith, operands: [ { field: [ key ] }, { elem: [ prefix ] } ] }, { literal: true } ] }
+                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ contains ] } ] }, { op: Contains, operands: [ { field: [ key ] }, { elem: [ contains ] } ] }, { literal: true } ] }
+                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ suffix ] } ] }, { op: EndsWith, operands: [ { field: [ key ] }, { elem: [ suffix ] } ] }, { literal: true } ] }
+            - { literal: kind }
+            - { literal: siblingAdapter }
+        itemCallNames:
+          map:
+            over:
+              filter:
+                over: { input: matchers }
+                where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: itemOperation } ] }, { op: Exists, operands: [ { elem: [ callName ] } ] } ] }
+            to: { elem: [ callName ] }
+        fatalClasses:
+          map:
+            over:
+              filter:
+                over: { input: matchers }
+                where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: fatalErrorClass } ] }, { op: Exists, operands: [ { elem: [ class ] } ] } ] }
+            to: { elem: [ class ] }
+        allCalls:
+          op: Flatten
+          operands:
+            - map:
+                over: { field: [ members ] }
+                to: { map: { over: { op: Coalesce, operands: [ { elem: [ value, method, fields, ownedCalls ] }, { literal: [] } ] }, to: { elem: [ callName ] } } }
+        allCallRows:
+          op: Flatten
+          operands:
+            - map:
+                over: { field: [ members ] }
+                to: { op: Coalesce, operands: [ { elem: [ value, method, fields, ownedCalls ] }, { literal: [] } ] }
+        allCallIds:
+          op: Flatten
+          operands:
+            - map:
+                over: { field: [ members ] }
+                to: { map: { over: { op: Coalesce, operands: [ { elem: [ value, method, fields, ownedCalls ] }, { literal: [] } ] }, to: { elem: [ id ] } } }
+        catchObjects:
+          op: Flatten
+          operands:
+            - map:
+                over: { field: [ members ] }
+                to: { op: Coalesce, operands: [ { elem: [ value, method, fields, catchClauses ] }, { literal: [] } ] }
+  - id: headFacts
+    type: compose
+    onError: route
+    config:
+      inputs: { matchers: single }
+      fields:
+        key: { field: [ key ] }
+        file: { field: [ file ] }
+        methods: { field: [ methods ] }
+        sibling: { field: [ sibling ] }
+        itemCallNames: { field: [ itemCallNames ] }
+        fatalClasses: { field: [ fatalClasses ] }
+        allCalls: { field: [ allCalls ] }
+        allCallRows: { field: [ allCallRows ] }
+        allCallIds: { field: [ allCallIds ] }
+        catchObjects: { field: [ catchObjects ] }
+        itemCalls:
+          filter:
+            over: { field: [ allCallRows ] }
+            where: { op: In, operands: [ { elem: [ callName ] }, { field: [ itemCallNames ] } ] }
+        itemCallIds:
+          map:
+            over:
+              filter:
+                over: { field: [ allCallRows ] }
+                where: { op: In, operands: [ { elem: [ callName ] }, { field: [ itemCallNames ] } ] }
+            to: { elem: [ id ] }
+        hasItemOpCall:
+          op: In
+          operands:
+            - { literal: true }
+            - map:
+                over: { field: [ allCallRows ] }
+                to: { op: In, operands: [ { elem: [ callName ] }, { field: [ itemCallNames ] } ] }
+        hasAllSettled: { op: In, operands: [ { literal: allSettled }, { field: [ allCalls ] } ] }
+        hasIsolatingCatch:
+          op: In
+          operands:
+            - { literal: true }
+            - map:
+                over:
+                  filter:
+                    over: { field: [ catchObjects ] }
+                    where:
+                      op: Overlaps
+                      operands:
+                        - { op: Coalesce, operands: [ { elem: [ tryCallIds ] }, { literal: [] } ] }
+                        - map:
+                            over:
+                              filter:
+                                over: { field: [ allCallRows ] }
+                                where: { op: In, operands: [ { elem: [ callName ] }, { field: [ itemCallNames ] } ] }
+                            to: { elem: [ id ] }
+                to:
+                  op: Any
+                  operands:
+                    - { op: Equals, operands: [ { elem: [ swallows ] }, { literal: true } ] }
+                    - op: All
+                      operands:
+                        - { op: Exists, operands: [ { elem: [ paramUses, 0 ] } ] }
+                        - op: In
+                          operands:
+                            - { literal: true }
+                            - map:
+                                over: { op: Coalesce, operands: [ { elem: [ paramUses ] }, { literal: [] } ] }
+                                to:
+                                  op: All
+                                  operands:
+                                    - { op: Equals, operands: [ { elem: [ access ] }, { literal: instanceof } ] }
+                                    - { op: Overlaps, operands: [ { op: Coalesce, operands: [ { elem: [ comparedTo ] }, { literal: [] } ] }, { field: [ fatalClasses ] } ] }
+        isolationMode:
+          op: If
+          operands:
+            - op: Any
+              operands:
+                - { op: In, operands: [ { literal: allSettled }, { field: [ allCalls ] } ] }
+                - op: In
+                  operands:
+                    - { literal: true }
+                    - map:
+                        over:
+                          filter:
+                            over: { field: [ catchObjects ] }
+                            where:
+                              op: Overlaps
+                              operands:
+                                - { op: Coalesce, operands: [ { elem: [ tryCallIds ] }, { literal: [] } ] }
+                                - map:
+                                    over:
+                                      filter:
+                                        over: { field: [ allCallRows ] }
+                                        where: { op: In, operands: [ { elem: [ callName ] }, { field: [ itemCallNames ] } ] }
+                                    to: { elem: [ id ] }
+                        to:
+                          op: Any
+                          operands:
+                            - { op: Equals, operands: [ { elem: [ swallows ] }, { literal: true } ] }
+                            - op: All
+                              operands:
+                                - { op: Exists, operands: [ { elem: [ paramUses, 0 ] } ] }
+                                - op: In
+                                  operands:
+                                    - { literal: true }
+                                    - map:
+                                        over: { op: Coalesce, operands: [ { elem: [ paramUses ] }, { literal: [] } ] }
+                                        to:
+                                          op: All
+                                          operands:
+                                            - { op: Equals, operands: [ { elem: [ access ] }, { literal: instanceof } ] }
+                                            - { op: Overlaps, operands: [ { op: Coalesce, operands: [ { elem: [ comparedTo ] }, { literal: [] } ] }, { field: [ fatalClasses ] } ] }
+            - { literal: isolated }
+            - { literal: unisolated_fatal }
+        excludedIds:
+          map:
+            over:
+              filter:
+                over: { input: matchers }
+                where:
+                  op: All
+                  operands:
+                    - { op: Equals, operands: [ { elem: [ kind ] }, { literal: excluded } ] }
+                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ prefix ] } ] }, { op: StartsWith, operands: [ { field: [ key ] }, { elem: [ prefix ] } ] }, { literal: true } ] }
+                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ contains ] } ] }, { op: Contains, operands: [ { field: [ key ] }, { elem: [ contains ] } ] }, { literal: true } ] }
+                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ suffix ] } ] }, { op: EndsWith, operands: [ { field: [ key ] }, { elem: [ suffix ] } ] }, { literal: true } ] }
+            to: { elem: [ id ] }
+
+  - { id: headScoped, type: filter, onError: route, config: { where: { op: All, operands: [ { op: Not, operands: [ { op: IsNull, operands: [ { field: [ sibling ] } ] } ] }, { field: [ hasItemOpCall ] } ] } } }
+  - { id: headAdapterGroups, type: group, onError: route, config: { key: { field: [ sibling, groupId ] } } }
+
+  - id: siblingFacts
+    type: compose
+    onError: route
+    config:
+      inputs: { diff: single }
+      fields:
+        groupId: { field: [ key ] }
+        adapters: { map: { over: { field: [ members ] }, to: { elem: [ value ] } } }
+        isolatedAdapters:
+          filter:
+            over: { map: { over: { field: [ members ] }, to: { elem: [ value ] } } }
+            where: { op: Equals, operands: [ { elem: [ isolationMode ] }, { literal: isolated } ] }
+        hasIsolated:
+          op: In
+          operands:
+            - { literal: true }
+            - map:
+                over: { field: [ members ] }
+                to: { op: Equals, operands: [ { elem: [ value, isolationMode ] }, { literal: isolated } ] }
+
+  - { id: adapterSiblingJoin, type: join, onError: route, config: { leftKey: { field: [ sibling, groupId ] }, rightKey: { field: [ groupId ] } } }
+
+  - id: reports
+    type: compose
+    onError: route
+    config:
+      fields:
+        report:
+          object:
+            ruleId: { literal: parallel-adapter-failure-isolation }
+            publicReasonCode: { literal: parallel-adapter-failure-isolation }
+            publicParams: { object: { adapterName: { field: [ left, sibling, adapter ] } } }
+            bucket:
+              op: If
+              operands:
+                - { op: Exists, operands: [ { field: [ left, excludedIds, 0 ] } ] }
+                - { literal: excluded }
+                - op: If
+                  operands:
+                    - { op: All, operands: [ { field: [ right, hasIsolated ] }, { op: Equals, operands: [ { field: [ left, isolationMode ] }, { literal: unisolated_fatal } ] } ] }
+                    - { literal: finding }
+                    - { literal: clean }
+            file: { field: [ left, file ] }
+            lineStart: { literal: 0 }
+            lineEnd: { literal: 0 }
+            subject: { field: [ left, sibling, adapter ] }
+            reasons:
+              array:
+                - op: Join
+                  operands:
+                    - array:
+                        - { literal: "sibling adapter group=" }
+                        - { field: [ right, groupId ] }
+                        - { literal: " isolationMode=" }
+                        - { field: [ left, isolationMode ] }
+                    - { literal: "" }
+            evidence:
+              array:
+                - object:
+                    label: { literal: adapter }
+                    text: { field: [ left, file ] }
+                - object:
+                    label: { literal: isolation }
+                    text: { field: [ left, isolationMode ] }
+                - object:
+                    label: { literal: siblingGroup }
+                    text: { field: [ right, groupId ] }
+        facts: { field: [ left ] }
+        headLink: { object: { file: { field: [ left, file ] }, line: { literal: 0 } } }
+        jev: { object: { status: { literal: notAsked }, usage: { literal: null } } }
+
+  - { id: findings, type: filter, onError: route, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: finding } ] } } }
+  - { id: uncertain, type: filter, onError: route, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: uncertain } ] } } }
+  - { id: clean, type: filter, onError: route, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: clean } ] } } }
+  - { id: excluded, type: filter, onError: route, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: excluded } ] } } }
+
+  - id: review
+    type: output
+    config:
+      name: review
+      inputs:
+        records: items
+        findings: items
+        uncertain: items
+        excluded: items
+        clean: items
+
+edges:
+  - { from: repo.value, to: headTree.repo }
+  - { from: head.value, to: headTree.revision }
+  - { from: repo.value, to: diff.repo }
+  - { from: base.value, to: diff.base }
+  - { from: head.value, to: diff.head }
+  - { from: diff.diff, to: siblingFacts.diff }
+  - { from: headTree.dir, to: headGraph.dir }
+  - { from: headGraph.graph, to: headMethods.graph }
+  - { from: headMethods.nodes, to: headRows.items }
+  - { from: headRows.states, to: headGroups.items }
+  - { from: headGroups.groups, to: headFacts0.items }
+  - { from: matchers.value, to: headFacts0.matchers }
+  - { from: headFacts0.states, to: headFacts.items }
+  - { from: headFacts.states, to: headScoped.items }
+  - { from: matchers.value, to: headFacts.matchers }
+  - { from: headScoped.matched, to: headAdapterGroups.items }
+  - { from: headAdapterGroups.groups, to: siblingFacts.items }
+  - { from: headScoped.matched, to: adapterSiblingJoin.left }
+  - { from: siblingFacts.states, to: adapterSiblingJoin.right }
+  - { from: adapterSiblingJoin.joined, to: reports.items }
+  - { from: reports.states, to: findings.items }
+  - { from: reports.states, to: uncertain.items }
+  - { from: reports.states, to: clean.items }
+  - { from: reports.states, to: excluded.items }
+  - { from: reports.states, to: review.records }
+  - { from: findings.matched, to: review.findings }
+  - { from: uncertain.matched, to: review.uncertain }
+  - { from: clean.matched, to: review.clean }
+  - { from: excluded.matched, to: review.excluded }

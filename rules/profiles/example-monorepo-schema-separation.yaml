@@ -1,0 +1,45 @@
+# Project profile for api-input-output-schema-separation.
+# Repository paths, API method names, schema refinement calls and clock tokens belong here.
+id: example-monorepo-schema-separation-profile
+profileVersion: 1
+appliesTo:
+  repo: example/monorepo
+unmatchedMeaning: "Unmatched files remain in scope; only explicitly excluded paths are omitted."
+sources:
+  - id: api-router
+    kind: repository-tree
+    path: apps/api/
+    claims:
+      - "API router sources are in scope for schema separation."
+  - id: tree
+    kind: repository-tree
+    path: packages
+    claims:
+      - "API router contracts are reviewed in application source files."
+  - id: api-guidance
+    kind: authored-doc
+    path: AGENTS.md
+    claims:
+      - "Input validation constraints must not be reused by output serialization contracts."
+judgment:
+  model: "@cf/cloudflare/clef-flash"
+  combineMode: max
+  thresholds: { finding: 0.7, clean: 0.7 }
+matchers:
+  - { id: ex-test-ts, kind: excluded, certainty: structural, evidence: [tree], suffix: ".test.ts" }
+  - { id: ex-test-tsx, kind: excluded, certainty: structural, evidence: [tree], suffix: ".test.tsx" }
+  - { id: ex-spec-ts, kind: excluded, certainty: structural, evidence: [tree], suffix: ".spec.ts" }
+  - { id: ex-spec-tsx, kind: excluded, certainty: structural, evidence: [tree], suffix: ".spec.tsx" }
+  - { id: ex-tests-dir, kind: excluded, certainty: structural, evidence: [tree], contains: "/__tests__/" }
+  - { id: ex-e2e-dir, kind: excluded, certainty: structural, evidence: [tree], contains: "/e2e/" }
+  - { id: ex-e2e-root, kind: excluded, certainty: structural, evidence: [tree], prefix: "e2e/" }
+  - { id: ex-fixtures-dir, kind: excluded, certainty: structural, evidence: [tree], contains: "/fixtures/" }
+  - { id: ex-dts, kind: excluded, certainty: structural, evidence: [tree], suffix: ".d.ts" }
+  - { id: output, kind: outputMethodCall, certainty: structural, evidence: [tree], callName: "output" }
+  - { id: input, kind: inputMethodCall, certainty: structural, evidence: [tree], callName: "input" }
+  - { id: refine, kind: schemaRefineCall, certainty: structural, evidence: [tree], callName: "refine" }
+  - { id: super-refine, kind: schemaRefineCall, certainty: structural, evidence: [tree], callName: "superRefine" }
+  - { id: now, kind: timeDependentToken, certainty: structural, evidence: [tree], pattern: "Date.now" }
+  - { id: date, kind: timeDependentToken, certainty: structural, evidence: [tree], pattern: "new Date" }
+  - { id: performance-now, kind: timeDependentToken, certainty: structural, evidence: [tree], pattern: "performance.now" }
+  - { id: temporal-now, kind: timeDependentToken, certainty: structural, evidence: [tree], pattern: "Temporal.Now" }

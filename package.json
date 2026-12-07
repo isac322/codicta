@@ -1,0 +1,20 @@
+{
+  "name": "codicta",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/api.ts"
+  },
+  "scripts": {
+    "typecheck": "bun check",
+    "test": "bun test",
+    "review:domain": "bun examples/run-domain.ts",
+    "review:viewer": "bun scripts/review-viewer/server.ts"
+  },
+  "dependencies": {
+    "yaml": "^2.9.1"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5"
+  }
+}

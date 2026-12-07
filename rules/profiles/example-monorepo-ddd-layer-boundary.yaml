@@ -1,0 +1,50 @@
+# Project profile for ddd-layer-and-hexagonal-boundary.
+id: example-monorepo-ddd-layer-boundary-profile
+profileVersion: 1
+appliesTo:
+  repo: example/monorepo
+unmatchedMeaning: "Unmatched files remain in scope; only explicitly excluded paths are omitted."
+sources:
+  - id: repository-tree
+    kind: repository-tree
+    path: packages/modules
+    claims:
+      - "Domain modules are organized into domain, application, and infrastructure source layers."
+  - id: layer-direction-guidance
+    kind: authored-doc
+    path: packages/modules/AGENTS.md
+    claims:
+      - "Domain code is independent of application and infrastructure concerns."
+      - "Application code depends on ports, not direct infrastructure implementations."
+  - id: billing-guidance
+    kind: authored-doc
+    path: packages/modules/billing/AGENTS.md
+    claims:
+      - "Billing module layers preserve the domain and application boundary."
+matchers:
+  - { id: ex-test-ts, kind: excluded, certainty: structural, evidence: [repository-tree], suffix: ".test.ts" }
+  - { id: ex-spec-ts, kind: excluded, certainty: structural, evidence: [repository-tree], suffix: ".spec.ts" }
+  - { id: ex-tests-dir, kind: excluded, certainty: structural, evidence: [repository-tree], contains: "/__tests__/" }
+  - { id: ex-fixtures-dir, kind: excluded, certainty: structural, evidence: [repository-tree], contains: "/fixtures/" }
+  - { id: ex-dts, kind: excluded, certainty: structural, evidence: [repository-tree], suffix: ".d.ts" }
+  - { id: module-scope, kind: boundedContextScope, certainty: documented, evidence: [repository-tree], contains: "packages/modules/" }
+  - { id: domain-layer-scope, kind: domainLayerPathScope, certainty: documented, evidence: [layer-direction-guidance], contains: "/src/domain/" }
+  - { id: application-layer-scope, kind: applicationLayerPathScope, certainty: documented, evidence: [layer-direction-guidance], contains: "/src/application/" }
+  - { id: domain-from-application, kind: domainForbiddenPattern, certainty: documented, evidence: [layer-direction-guidance], pattern: 'from "../application' }
+  - { id: domain-from-infrastructure, kind: domainForbiddenPattern, certainty: documented, evidence: [layer-direction-guidance], pattern: 'from "../infrastructure' }
+  - { id: domain-infrastructure-path, kind: domainForbiddenPattern, certainty: documented, evidence: [layer-direction-guidance], pattern: "/infrastructure/" }
+  - { id: domain-database-client, kind: domainForbiddenPattern, certainty: documented, evidence: [layer-direction-guidance], pattern: "@acme/db/client" }
+  - { id: domain-database-runtime, kind: domainForbiddenPattern, certainty: documented, evidence: [layer-direction-guidance], pattern: "@acme/db/runtime" }
+  - { id: domain-prisma-client, kind: domainForbiddenPattern, certainty: documented, evidence: [layer-direction-guidance], pattern: "@prisma/client" }
+  - { id: domain-prisma-property, kind: domainForbiddenPattern, certainty: documented, evidence: [layer-direction-guidance], pattern: "this.prisma." }
+  - { id: domain-process-env, kind: domainForbiddenPattern, certainty: documented, evidence: [layer-direction-guidance], pattern: "process.env." }
+  - { id: domain-openai, kind: domainForbiddenPattern, certainty: documented, evidence: [layer-direction-guidance], pattern: "new OpenAI(" }
+  - { id: domain-anthropic, kind: domainForbiddenPattern, certainty: documented, evidence: [layer-direction-guidance], pattern: "new Anthropic(" }
+  - { id: application-repositories-path, kind: applicationForbiddenPattern, certainty: documented, evidence: [layer-direction-guidance], pattern: "/infrastructure/repositories" }
+  - { id: application-adapters-path, kind: applicationForbiddenPattern, certainty: documented, evidence: [layer-direction-guidance], pattern: "/infrastructure/adapters" }
+  - { id: application-lib-path, kind: applicationForbiddenPattern, certainty: documented, evidence: [layer-direction-guidance], pattern: "/infrastructure/lib" }
+  - { id: application-prisma-property, kind: applicationForbiddenPattern, certainty: documented, evidence: [layer-direction-guidance], pattern: "this.prisma." }
+  - { id: application-prisma-transaction, kind: applicationForbiddenPattern, certainty: documented, evidence: [layer-direction-guidance], pattern: "prisma.$transaction" }
+  - { id: application-process-env, kind: applicationForbiddenPattern, certainty: documented, evidence: [layer-direction-guidance], pattern: "process.env." }
+  - { id: application-openai, kind: applicationForbiddenPattern, certainty: documented, evidence: [layer-direction-guidance], pattern: "new OpenAI(" }
+  - { id: application-anthropic, kind: applicationForbiddenPattern, certainty: documented, evidence: [layer-direction-guidance], pattern: "new Anthropic(" }

@@ -1,0 +1,301 @@
+# Scope containment checks to explicit void calls whose source span changed.
+# Diagnostic patterns and excluded paths are supplied by the project profile.
+schemaVersion: "1"
+name: fire-and-forget-error-containment
+
+inputs:
+  repo: { mode: single, type: string }
+  base: { mode: single, type: string }
+  head: { mode: single, type: string }
+  profile:
+    mode: single
+    type:
+      object:
+        required:
+          id: string
+          profileVersion: number
+          unmatchedMeaning: string
+          appliesTo:
+            object:
+              required: { repo: string }
+              optional: { pinnedHead: string, pinnedBase: string }
+          sources:
+            array:
+              object:
+                required: { id: string, kind: string, path: string, claims: { array: string } }
+                optional: { revision: string }
+          matchers:
+            array:
+              object:
+                required: { id: string, kind: string, certainty: string, evidence: { array: string } }
+                optional: { prefix: string, contains: string, suffix: string, callName: string, pattern: string }
+        optional:
+          judgment:
+            object:
+              optional:
+                model: string
+                combineMode: string
+                thresholds:
+                  object:
+                    optional: { finding: number, clean: number }
+  matchers:
+    mode: single
+    type:
+      array:
+        object:
+          required: { id: string, kind: string, certainty: string, evidence: { array: string } }
+          optional: { prefix: string, contains: string, suffix: string, callName: string, pattern: string }
+nodes:
+  - { id: repo, type: input, config: { input: repo } }
+  - { id: base, type: input, config: { input: base } }
+  - { id: head, type: input, config: { input: head } }
+  - { id: profile, type: input, config: { input: profile } }
+  - { id: matchers, type: input, config: { input: matchers } }
+  - { id: headTree, type: git.materialize, config: {} }
+  - { id: diff, type: git.diff, config: {} }
+  - { id: headGraph, type: analyzer.build, config: { provider: joern } }
+
+  - id: headMethods
+    type: query
+    config:
+      op: select
+      label: METHOD
+      intersectsDiff: true
+      diffSide: head
+      where:
+        op: All
+        operands:
+          - { op: Exists, operands: [ { node: [ source, file ] } ] }
+          - { op: Equals, operands: [ { node: [ fields, isExternal ] }, { literal: false } ] }
+  - id: headFacts
+    type: compose
+    config:
+      inputs: { diff: single, matchers: single }
+      fields:
+        file: { field: [ source, file ] }
+        start: { field: [ source, lineStart ] }
+        source: { op: Coalesce, operands: [ { field: [ fields, sourceCode ] }, { field: [ fields, code ] }, { literal: "" } ] }
+        calls: { op: Coalesce, operands: [ { field: [ fields, ownedCalls ] }, { literal: [] } ] }
+        diffFile:
+          map:
+            over: { array: [ { input: diff } ] }
+            to: { op: Find, operands: [ { elem: [ files ] }, { literal: path }, { field: [ source, file ] } ] }
+        unsafeDiagnostics:
+          map:
+            over:
+              filter:
+                over: { input: matchers }
+                where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: unsafeDiagnosticCall } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] }
+            to: { elem: [ pattern ] }
+        safeWrappers:
+          map:
+            over:
+              filter:
+                over: { input: matchers }
+                where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: safeDiagnosticWrapper } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] }
+            to: { elem: [ pattern ] }
+        excludedIds:
+          map:
+            over:
+              filter:
+                over: { input: matchers }
+                where:
+                  op: All
+                  operands:
+                    - { op: Equals, operands: [ { elem: [ kind ] }, { literal: excluded } ] }
+                    - { op: Any, operands: [ { op: Exists, operands: [ { elem: [ prefix ] } ] }, { op: Exists, operands: [ { elem: [ contains ] } ] }, { op: Exists, operands: [ { elem: [ suffix ] } ] } ] }
+                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ prefix ] } ] }, { op: StartsWith, operands: [ { field: [ source, file ] }, { elem: [ prefix ] } ] }, { literal: true } ] }
+                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ contains ] } ] }, { op: Contains, operands: [ { field: [ source, file ] }, { elem: [ contains ] } ] }, { literal: true } ] }
+                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ suffix ] } ] }, { op: EndsWith, operands: [ { field: [ source, file ] }, { elem: [ suffix ] } ] }, { literal: true } ] }
+            to: { elem: [ id ] }
+
+  - id: changedCalls
+    type: compose
+    config:
+      fields:
+        file: { field: [ file ] }
+        excludedIds: { field: [ excludedIds ] }
+        unsafeDiagnostics: { field: [ unsafeDiagnostics ] }
+        safeWrappers: { field: [ safeWrappers ] }
+        annotatedSource: { op: AnnotateLines, operands: [ { field: [ source ] }, { field: [ start ] }, { field: [ diffFile, 0, hunks ] } ] }
+        calls:
+          filter:
+            over: { field: [ calls ] }
+            where:
+              op: All
+              operands:
+                - { op: Exists, operands: [ { elem: [ code ] } ] }
+                - { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ code ] } ] } ] }
+                - { op: Exists, operands: [ { elem: [ lineStart ] } ] }
+                - { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ lineStart ] } ] } ] }
+                - { op: IntersectsHunks, operands: [ { elem: [ lineStart ] }, { op: Coalesce, operands: [ { elem: [ lineEnd ] }, { elem: [ lineStart ] } ] }, { field: [ diffFile, 0, hunks ] } ] }
+
+  # Use analyzer call spans, not bare `void` tokens. The source check anchors the
+  # call at `void` and ignores inner calls whose result feeds a longer chain.
+  - id: scopedCalls
+    type: compose
+    config:
+      fields:
+        file: { field: [ file ] }
+        excludedIds: { field: [ excludedIds ] }
+        unsafeDiagnostics: { field: [ unsafeDiagnostics ] }
+        safeWrappers: { field: [ safeWrappers ] }
+        sites:
+          map:
+            over: { field: [ calls ] }
+            to:
+              object:
+                lineStart: { elem: [ lineStart ] }
+                lineEnd: { op: Coalesce, operands: [ { elem: [ lineEnd ] }, { elem: [ lineStart ] } ] }
+                code: { elem: [ code ] }
+                callName: { op: Coalesce, operands: [ { elem: [ callName ] }, { literal: null } ] }
+                hasTerminalCatch:
+                  op: Any
+                  operands:
+                    - op: All
+                      operands:
+                        - { op: Equals, operands: [ { elem: [ callName ] }, { literal: catch } ] }
+                        - { op: Not, operands: [ { op: In, operands: [ { op: Coalesce, operands: [ { elem: [ arguments, 0, code ] }, { literal: "" } ] }, { literal: [ "", "null", "undefined" ] } ] } ] }
+                    - op: All
+                      operands:
+                        - { op: Equals, operands: [ { elem: [ callName ] }, { literal: then } ] }
+                        - { op: Not, operands: [ { op: In, operands: [ { op: Coalesce, operands: [ { elem: [ arguments, 1, code ] }, { literal: "" } ] }, { literal: [ "", "null", "undefined" ] } ] } ] }
+                handler:
+                  op: If
+                  operands:
+                    - { op: Equals, operands: [ { elem: [ callName ] }, { literal: then } ] }
+                    - { op: Coalesce, operands: [ { elem: [ arguments, 1, code ] }, { literal: "" } ] }
+                    - { op: Coalesce, operands: [ { elem: [ arguments, 0, code ] }, { literal: "" } ] }
+                # Match literal call code at its reported line. Line prefixes
+                # preserve the location and let the chain lookahead cross lines.
+                underVoid:
+                  op: NotEquals
+                  operands:
+                    - { field: [ annotatedSource ] }
+                    - op: RegexReplace
+                      operands:
+                        - { field: [ annotatedSource ] }
+                        - op: Join
+                          operands:
+                            - array:
+                                - { literal: '(?:^|\n)(?:[+ ] ' }
+                                - { elem: [ lineStart ] }
+                                - { literal: '\| [^\n]*?(?<![\w$])void\b[^\S\n]*(?:\([^\S\n]*)*|[+ ] \d+\| [^\n]*?(?<![\w$])void\b[^\S\n]*(?:\([^\S\n]*)*\n[+ ] ' }
+                                - { elem: [ lineStart ] }
+                                - { literal: '\| [^\S\n]*(?:\([^\S\n]*)*)' }
+                                - op: RegexReplace
+                                  operands:
+                                    - { op: RegexReplace, operands: [ { elem: [ code ] }, { literal: '[.*+?^${}()|\[\]\\]' }, { literal: '\$&' } ] }
+                                    - { literal: '\n' }
+                                    - { literal: '\n[+ ] \d+\| ' }
+                                - { literal: '(?!(?:[^\S\n]|\n[+ ] \d+\| |\))*(?:[.\[(]|\?\.))' }
+                            - { literal: "" }
+                        - { literal: "" }
+
+  - id: evaluated
+    type: compose
+    config:
+      fields:
+        file: { field: [ file ] }
+        excludedIds: { field: [ excludedIds ] }
+        sites: { filter: { over: { field: [ sites ] }, where: { elem: [ underVoid ] } } }
+        uncontained:
+          filter:
+            over: { field: [ sites ] }
+            where:
+              op: All
+              operands:
+                - { elem: [ underVoid ] }
+                - op: Any
+                  operands:
+                    - { op: Not, operands: [ { elem: [ hasTerminalCatch ] } ] }
+                    - op: All
+                      operands:
+                        - { op: ContainsAny, operands: [ { elem: [ handler ] }, { field: [ unsafeDiagnostics ] } ] }
+                        - { op: Not, operands: [ { op: ContainsAny, operands: [ { elem: [ handler ] }, { field: [ safeWrappers ] } ] } ] }
+  - { id: candidates, type: filter, config: { where: { op: Exists, operands: [ { field: [ sites, 0 ] } ] } } }
+  - id: reports
+    type: compose
+    config:
+      fields:
+        facts:
+          object:
+            file: { field: [ file ] }
+            sites: { field: [ sites ] }
+            hasVoidFireAndForget: { literal: true }
+        report:
+          object:
+            ruleId: { literal: fire-and-forget-error-containment }
+            publicReasonCode: { literal: fire-and-forget-error-containment }
+            publicParams:
+              object:
+                callName: { op: Coalesce, operands: [ { field: [ uncontained, 0, callName ] }, { literal: null } ] }
+                failure:
+                  op: If
+                  operands:
+                    - { op: Coalesce, operands: [ { field: [ uncontained, 0, hasTerminalCatch ] }, { literal: false } ] }
+                    - { literal: unwrapped-diagnostic }
+                    - { literal: missing-terminal-catch }
+            file: { field: [ file ] }
+            lineStart: { op: Coalesce, operands: [ { field: [ uncontained, 0, lineStart ] }, { field: [ sites, 0, lineStart ] } ] }
+            lineEnd: { op: Coalesce, operands: [ { field: [ uncontained, 0, lineEnd ] }, { field: [ sites, 0, lineEnd ] } ] }
+            subject: { op: Coalesce, operands: [ { field: [ uncontained, 0, code ] }, { field: [ sites, 0, code ] } ] }
+            missingTerminalCatch: { op: Equals, operands: [ { op: Coalesce, operands: [ { field: [ uncontained, 0, hasTerminalCatch ] }, { literal: true } ] }, { literal: false } ] }
+            unescapedDiagnosticInFireAndForget: { op: Coalesce, operands: [ { field: [ uncontained, 0, hasTerminalCatch ] }, { literal: false } ] }
+            clean: { op: Not, operands: [ { op: Exists, operands: [ { field: [ uncontained, 0 ] } ] } ] }
+            bucket:
+              op: If
+              operands:
+                - { op: Exists, operands: [ { field: [ excludedIds, 0 ] } ] }
+                - { literal: excluded }
+                - { op: If, operands: [ { op: Exists, operands: [ { field: [ uncontained, 0 ] } ] }, { literal: finding }, { literal: clean } ] }
+            reasons:
+              array:
+                - op: If
+                  operands:
+                    - { op: Not, operands: [ { op: Exists, operands: [ { field: [ uncontained, 0 ] } ] } ] }
+                    - { literal: "The discarded call has a terminal rejection handler." }
+                    - op: If
+                      operands:
+                        - { field: [ uncontained, 0, hasTerminalCatch ] }
+                        - { literal: "The terminal rejection handler uses an unwrapped diagnostic call." }
+                        - { literal: "The call result is discarded without a terminal rejection handler." }
+            evidence:
+              array:
+                - object:
+                    label: { literal: source }
+                    text: { op: Coalesce, operands: [ { field: [ uncontained, 0, code ] }, { field: [ sites, 0, code ] } ] }
+        headLink: { object: { file: { field: [ file ] }, line: { op: Coalesce, operands: [ { field: [ uncontained, 0, lineStart ] }, { field: [ sites, 0, lineStart ] } ] } } }
+  - { id: findings, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: finding } ] } } }
+  - { id: uncertain, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: uncertain } ] } } }
+  - { id: excluded, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: excluded } ] } } }
+  - { id: clean, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: clean } ] } } }
+  - { id: review, type: output, config: { name: review, inputs: { records: items, findings: items, uncertain: items, excluded: items, clean: items, deletionCoverage: items } } }
+
+edges:
+  - { from: repo.value, to: headTree.repo }
+  - { from: head.value, to: headTree.revision }
+  - { from: repo.value, to: diff.repo }
+  - { from: base.value, to: diff.base }
+  - { from: head.value, to: diff.head }
+  - { from: headTree.dir, to: headGraph.dir }
+  - { from: diff.diff, to: headMethods.diff }
+  - { from: headGraph.graph, to: headMethods.graph }
+  - { from: headMethods.nodes, to: headFacts.items }
+  - { from: matchers.value, to: headFacts.matchers }
+  - { from: diff.diff, to: headFacts.diff }
+  - { from: headFacts.states, to: changedCalls.items }
+  - { from: changedCalls.states, to: scopedCalls.items }
+  - { from: scopedCalls.states, to: evaluated.items }
+  - { from: evaluated.states, to: candidates.items }
+  - { from: candidates.matched, to: reports.items }
+  - { from: reports.states, to: findings.items }
+  - { from: reports.states, to: uncertain.items }
+  - { from: reports.states, to: excluded.items }
+  - { from: reports.states, to: clean.items }
+  - { from: reports.states, to: review.records }
+  - { from: findings.matched, to: review.findings }
+  - { from: uncertain.matched, to: review.uncertain }
+  - { from: excluded.matched, to: review.excluded }
+  - { from: clean.matched, to: review.clean }
+  - { from: diff.files, to: review.deletionCoverage }

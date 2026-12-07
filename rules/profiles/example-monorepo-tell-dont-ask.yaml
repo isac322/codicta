@@ -1,0 +1,40 @@
+# Project profile for tell-dont-ask-aggregate.
+# Repository scopes and source patterns belong here rather than in the generic rule.
+id: example-monorepo-tell-dont-ask-profile
+profileVersion: 1
+appliesTo:
+  repo: example/monorepo
+unmatchedMeaning: "Unmatched files remain in scope; only explicitly excluded paths are omitted."
+sources:
+  - id: tree
+    kind: repository-tree
+    path: packages/modules
+    claims:
+      - "Aggregate state decisions belong inside domain aggregates and entities."
+  - id: domain-guidance
+    kind: authored-doc
+    path: docs/domain.md
+    claims:
+      - "External callers tell aggregates what to do instead of branching on their internal state."
+matchers:
+  - { id: ex-test-ts, kind: excluded, certainty: structural, evidence: [tree], suffix: ".test.ts" }
+  - { id: ex-spec-ts, kind: excluded, certainty: structural, evidence: [tree], suffix: ".spec.ts" }
+  - { id: ex-tests-dir, kind: excluded, certainty: structural, evidence: [tree], contains: "/__tests__/" }
+  - { id: ex-e2e-dir, kind: excluded, certainty: structural, evidence: [tree], contains: "/e2e/" }
+  - { id: ex-fixtures-dir, kind: excluded, certainty: structural, evidence: [tree], contains: "/fixtures/" }
+  - { id: ex-dts, kind: excluded, certainty: structural, evidence: [tree], suffix: ".d.ts" }
+  - { id: aggregate-dir, kind: domainAggregateScope, certainty: structural, evidence: [tree], contains: "/domain/aggregates/" }
+  - { id: entity-dir, kind: domainAggregateScope, certainty: structural, evidence: [tree], contains: "/domain/entities/" }
+  - { id: command-dir, kind: externalCallerScope, certainty: structural, evidence: [tree], contains: "/application/commands/" }
+  - { id: use-case-dir, kind: externalCallerScope, certainty: structural, evidence: [tree], contains: "/use-cases/" }
+  - { id: order-kind-ne, kind: externalStateBranchPattern, certainty: structural, evidence: [tree], pattern: "order.kind !==" }
+  - { id: order-kind-eq, kind: externalStateBranchPattern, certainty: structural, evidence: [tree], pattern: "order.kind ===" }
+  - { id: order-state-ne, kind: externalStateBranchPattern, certainty: structural, evidence: [tree], pattern: "order.state !==" }
+  - { id: order-state-eq, kind: externalStateBranchPattern, certainty: structural, evidence: [tree], pattern: "order.state ===" }
+  - { id: tier-level-ne, kind: externalStateBranchPattern, certainty: structural, evidence: [tree], pattern: "tier.level !==" }
+  - { id: tier-level-eq, kind: externalStateBranchPattern, certainty: structural, evidence: [tree], pattern: "tier.level ===" }
+  - { id: can-process, kind: domainMethodDelegationPattern, certainty: structural, evidence: [tree], pattern: ".canProcess(" }
+  - { id: can-approve, kind: domainMethodDelegationPattern, certainty: structural, evidence: [tree], pattern: ".canApprove(" }
+  - { id: can-transition, kind: domainMethodDelegationPattern, certainty: structural, evidence: [tree], pattern: ".canTransition(" }
+  - { id: is-allowed, kind: domainMethodDelegationPattern, certainty: structural, evidence: [tree], pattern: ".isAllowed(" }
+  - { id: evaluate, kind: domainMethodDelegationPattern, certainty: structural, evidence: [tree], pattern: ".evaluate(" }

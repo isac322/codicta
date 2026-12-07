@@ -1,0 +1,27 @@
+# Example Go service profile for go-and-cloud-service-guard.
+id: example-go-service-guard-profile
+profileVersion: 1
+appliesTo:
+  repo: example/go-service
+unmatchedMeaning: "Unmatched Go service files remain in scope."
+sources:
+  - id: go-service-agents-md
+    kind: authored-doc
+    path: "AGENTS.md"
+    claims:
+      - "HTTP routing must use the standard library http.ServeMux rather than a router library."
+      - "Go code must read environment variables through validated internal/config rather than calling os.Getenv or os.LookupEnv elsewhere."
+      - "App code must read environment variables through the validated shared config module rather than raw import.meta.env or process.env."
+matchers:
+  - { id: ex-test-go, kind: excluded, certainty: structural, evidence: [go-service-agents-md], suffix: "_test.go" }
+  - { id: ex-test-ts, kind: excluded, certainty: structural, evidence: [go-service-agents-md], suffix: ".test.ts" }
+  - { id: ex-test-tsx, kind: excluded, certainty: structural, evidence: [go-service-agents-md], suffix: ".test.tsx" }
+  - { id: ex-i18n, kind: excluded, certainty: structural, evidence: [go-service-agents-md], contains: "/locales/" }
+  - { id: ex-gen-go, kind: excluded, certainty: structural, evidence: [go-service-agents-md], suffix: ".gen.go" }
+  - { id: ex-gen-ts, kind: excluded, certainty: structural, evidence: [go-service-agents-md], suffix: ".gen.ts" }
+  - { id: sem-standard-http-router, kind: semanticReviewPattern, certainty: structural, evidence: [go-service-agents-md], pattern: "http.ServeMux" }
+  - { id: sem-go-validated-config-1, kind: semanticReviewPattern, certainty: structural, evidence: [go-service-agents-md], pattern: "os.Getenv" }
+  - { id: sem-go-validated-config-2, kind: semanticReviewPattern, certainty: structural, evidence: [go-service-agents-md], pattern: "os.LookupEnv" }
+  - { id: sem-app-validated-config-1, kind: semanticReviewPattern, certainty: structural, evidence: [go-service-agents-md], prefix: "apps/web/", pattern: "@/config" }
+  - { id: sem-app-validated-config-2, kind: semanticReviewPattern, certainty: structural, evidence: [go-service-agents-md], prefix: "apps/web/", pattern: "import.meta.env" }
+  - { id: sem-app-validated-config-3, kind: semanticReviewPattern, certainty: structural, evidence: [go-service-agents-md], prefix: "apps/web/", pattern: "process.env" }

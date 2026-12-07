@@ -1,0 +1,23 @@
+# Project profile for prisma-schema-conventions.
+id: example-monorepo-prisma-schema-profile
+profileVersion: 1
+appliesTo:
+  repo: example/monorepo
+unmatchedMeaning: "Unmatched models remain in scope; only models explicitly listed as legacy are exempt from the UUIDv7 primary-key convention."
+sources:
+  - id: schema-rules
+    kind: authored-doc
+    path: packages/db/AGENTS.md
+    claims:
+      - "Prisma schema models use UUIDv7 primary keys unless they are explicitly listed as legacy non-UUIDv7 models."
+      - "Prisma schema changes avoid redundant unique indexes when a field is already unique."
+matchers:
+  - { id: legacy-account, kind: legacyNonUuidV7Model, certainty: structural, evidence: [schema-rules], model: "LegacyAccount" }
+  - { id: legacy-workspace, kind: legacyNonUuidV7Model, certainty: structural, evidence: [schema-rules], model: "LegacyWorkspace" }
+  - { id: legacy-connection, kind: legacyNonUuidV7Model, certainty: structural, evidence: [schema-rules], model: "LegacyConnection" }
+  - { id: legacy-integration, kind: legacyNonUuidV7Model, certainty: structural, evidence: [schema-rules], model: "LegacyIntegration" }
+  - { id: string-id, kind: stringIdPattern, certainty: structural, evidence: [schema-rules], pattern: "id String @id" }
+  - { id: redundant-index-account-id, kind: redundantUniqueIndexPair, certainty: structural, evidence: [schema-rules], uniquePattern: "accountId String @unique", indexPattern: "@@index([accountId])" }
+  - { id: redundant-index-link-id, kind: redundantUniqueIndexPair, certainty: structural, evidence: [schema-rules], uniquePattern: "linkId String @unique", indexPattern: "@@index([linkId])" }
+  - { id: redundant-index-alert-id, kind: redundantUniqueIndexPair, certainty: structural, evidence: [schema-rules], uniquePattern: "alertId String @unique", indexPattern: "@@index([alertId])" }
+  - { id: redundant-index-external-id, kind: redundantUniqueIndexPair, certainty: structural, evidence: [schema-rules], uniquePattern: "externalId String @unique", indexPattern: "@@index([externalId])" }

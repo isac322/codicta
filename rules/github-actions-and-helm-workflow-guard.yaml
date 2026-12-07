@@ -1,0 +1,411 @@
+# Generic GitHub Actions interpolation and Helm chart registration guard.
+#
+# A changed Chart.yaml is registered when its chart directory name appears in every
+# `helmChartRegistrySource` file at head (for example the publish action and deploy
+# workflows). `registeredHelmChartPath` entries exempt charts that are deployed
+# through a different path.
+schemaVersion: "1"
+name: github-actions-and-helm-workflow-guard
+
+inputs:
+  repo: { mode: single, type: string }
+  base: { mode: single, type: string }
+  head: { mode: single, type: string }
+  profile:
+    mode: single
+    type:
+      object:
+        required:
+          id: string
+          profileVersion: number
+          unmatchedMeaning: string
+          appliesTo:
+            object:
+              required: { repo: string }
+          sources:
+            array:
+              object:
+                required: { id: string, kind: string, path: string, claims: { array: string } }
+          matchers:
+            array:
+              object:
+                required: { id: string, kind: string, certainty: string, evidence: { array: string } }
+                optional: { prefix: string, contains: string, suffix: string, exact: string, pattern: string }
+  matchers:
+    mode: single
+    type:
+      array:
+        object:
+          required: { id: string, kind: string, certainty: string, evidence: { array: string } }
+          optional: { prefix: string, contains: string, suffix: string, exact: string, pattern: string }
+
+nodes:
+  - { id: repo, type: input, config: { input: repo } }
+  - { id: base, type: input, config: { input: base } }
+  - { id: head, type: input, config: { input: head } }
+  - { id: profile, type: input, config: { input: profile } }
+  - { id: matchers, type: input, config: { input: matchers } }
+  - { id: headTree, type: git.materialize, config: {} }
+  - { id: diff, type: git.diff, config: {} }
+  - id: headGraph
+    type: analyzer.build
+    config:
+      provider: joern
+      options:
+        includeFiles:
+          - ".github/workflows/*.yml"
+          - ".github/workflows/*.yaml"
+          - ".github/actions/**/*.yml"
+          - ".github/actions/**/*.yaml"
+          - "**/Chart.yaml"
+
+  - id: headMethods
+    type: query
+    config:
+      op: select
+      label: FILE
+      intersectsDiff: true
+      diffSide: head
+  - id: headRows
+    type: compose
+    config:
+      fields:
+        file: { field: [ source, file ] }
+        code: { op: Coalesce, operands: [ { field: [ fields, code ] }, { field: [ fields, sourceCode ] }, { literal: "" } ] }
+        sourceCode: { op: Coalesce, operands: [ { field: [ fields, sourceCode ] }, { field: [ fields, code ] }, { literal: "" } ] }
+        runCode:
+          op: RegexReplace
+          operands:
+            - { op: Coalesce, operands: [ { field: [ fields, code ] }, { field: [ fields, sourceCode ] }, { literal: "" } ] }
+            - { literal: "(?:^|\\n)[ \\t]*(?!-?[ \\t]*run[ \\t]*:)[A-Za-z0-9_-]+[ \\t]*:[ \\t]*[^\\n]*" }
+            - { literal: "" }
+        lineStart: { field: [ source, lineStart ] }
+        lineEnd: { field: [ source, lineEnd ] }
+        profile: { input: profile }
+  - { id: headGroups, type: group, config: { key: { field: [ file ] } } }
+
+  - id: headFacts0
+    type: compose
+    config:
+      inputs: { matchers: single }
+      fields:
+        file: { field: [ key ] }
+        code: { field: [ members, 0, value, code ] }
+        sourceCode: { field: [ members, 0, value, sourceCode ] }
+        lineStart: { field: [ members, 0, value, lineStart ] }
+        lineEnd: { field: [ members, 0, value, lineEnd ] }
+        profile: { field: [ members, 0, value, profile ] }
+        records: { map: { over: { field: [ members ] }, to: { elem: [ value ] } } }
+        pf:
+          object:
+            workflowScopes:
+              map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: workflowScope } ] }, { op: Exists, operands: [ { elem: [ prefix ] } ] } ] }
+                to: { elem: [ prefix ] }
+            helmChartScopes:
+              map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: helmChartScope } ] }, { op: Exists, operands: [ { elem: [ prefix ] } ] } ] }
+                to: { elem: [ prefix ] }
+            registeredHelmChartPaths:
+              map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: registeredHelmChartPath } ] }, { op: Exists, operands: [ { elem: [ exact ] } ] } ] }
+                to: { elem: [ exact ] }
+        isWorkflowYaml:
+          op: ContainsAny
+          operands:
+            - { field: [ key ] }
+            - map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: workflowScope } ] }, { op: Exists, operands: [ { elem: [ prefix ] } ] } ] }
+                to: { elem: [ prefix ] }
+        isHelmChartYaml:
+          op: All
+          operands:
+            - op: ContainsAny
+              operands:
+                - { field: [ key ] }
+                - map:
+                    over:
+                      filter:
+                        over: { input: matchers }
+                        where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: helmChartScope } ] }, { op: Exists, operands: [ { elem: [ prefix ] } ] } ] }
+                    to: { elem: [ prefix ] }
+            - { op: EndsWith, operands: [ { field: [ key ] }, { literal: "Chart.yaml" } ] }
+        untrustedExpressions:
+          op: If
+          operands:
+            - op: All
+              operands:
+                - op: ContainsAny
+                  operands:
+                    - { field: [ key ] }
+                    - map:
+                        over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: workflowScope } ] }, { op: Exists, operands: [ { elem: [ prefix ] } ] } ] } } }
+                        to: { elem: [ prefix ] }
+                - { op: Contains, operands: [ { op: Coalesce, operands: [ { field: [ members, 0, value, code ] }, { field: [ members, 0, value, sourceCode ] }, { literal: "" } ] }, { literal: "run:" } ] }
+            - map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where:
+                      op: All
+                      operands:
+                        - { op: Equals, operands: [ { elem: [ kind ] }, { literal: untrustedEventPattern } ] }
+                        - { op: Exists, operands: [ { elem: [ pattern ] } ] }
+                        - op: Contains
+                          operands:
+                            - { field: [ members, 0, value, runCode ] }
+                            - { elem: [ pattern ] }
+                to: { op: RegexReplace, operands: [ { elem: [ pattern ] }, { literal: '\\.$' }, { literal: "" } ] }
+            - { array: [] }
+        isExemptHelmChart:
+          op: ContainsAny
+          operands:
+            - { field: [ key ] }
+            - map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: registeredHelmChartPath } ] }, { op: Exists, operands: [ { elem: [ exact ] } ] } ] }
+                to: { elem: [ exact ] }
+  - id: headCandidates
+    type: filter
+    config:
+      where:
+        op: Any
+        operands:
+          - { field: [ isWorkflowYaml ] }
+          - { field: [ isHelmChartYaml ] }
+  - { id: chartCandidates, type: filter, config: { where: { field: [ isHelmChartYaml ] } } }
+  - id: workflowRows
+    type: compose
+    config:
+      fields:
+        file: { field: [ file ] }
+        code: { field: [ code ] }
+        sourceCode: { field: [ sourceCode ] }
+        lineStart: { field: [ lineStart ] }
+        lineEnd: { field: [ lineEnd ] }
+        profile: { field: [ profile ] }
+        pf: { field: [ pf ] }
+        isWorkflowYaml: { field: [ isWorkflowYaml ] }
+        isHelmChartYaml: { field: [ isHelmChartYaml ] }
+        hasUntrustedGithubEventInterpolation: { op: Exists, operands: [ { field: [ untrustedExpressions, 0 ] } ] }
+        expression: { op: Coalesce, operands: [ { field: [ untrustedExpressions, 0 ] }, { literal: null } ] }
+        unregisteredHelmChart: { literal: false }
+        missingRegistrySources: { array: [] }
+
+  # --- Helm chart registration: every registry source file at head, not only changed ones ---
+  - id: registryFiles
+    type: query
+    config:
+      op: select
+      label: FILE
+  - id: registryRows
+    type: compose
+    config:
+      inputs: { matchers: single }
+      fields:
+        key: { literal: registry }
+        file: { field: [ source, file ] }
+        code: { op: Coalesce, operands: [ { field: [ fields, code ] }, { field: [ fields, sourceCode ] }, { literal: "" } ] }
+        isRegistrySource:
+          op: In
+          operands:
+            - { field: [ source, file ] }
+            - map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: helmChartRegistrySource } ] }, { op: Exists, operands: [ { elem: [ exact ] } ] } ] }
+                to: { elem: [ exact ] }
+  - { id: registrySources, type: filter, config: { where: { field: [ isRegistrySource ] } } }
+  - { id: registryGroup, type: group, config: { key: { field: [ key ] } } }
+  - { id: chartRegistryJoin, type: join, config: { leftKey: { literal: registry }, rightKey: { field: [ key ] } } }
+  - id: chartReferences
+    type: compose
+    config:
+      fields:
+        left: { field: [ left ] }
+        registeredIn:
+          map:
+            over:
+              filter:
+                over: { field: [ right, members ] }
+                where:
+                  op: Contains
+                  operands:
+                    - { elem: [ value, code ] }
+                    - { op: RegexReplace, operands: [ { field: [ left, file ] }, { literal: "^(?:.*/)?([^/]+)/Chart\\.yaml$" }, { literal: "$1" } ] }
+            to: { elem: [ value, file ] }
+  # Joined rows carry the chart under `left`; charts with no registry source at head arrive bare.
+  - { id: chartReferenceRows, type: union, config: { inputs: [ joined, unjoined ] } }
+  - id: chartRows
+    type: compose
+    config:
+      inputs: { matchers: single }
+      fields:
+        file: { op: Coalesce, operands: [ { field: [ left, file ] }, { field: [ file ] } ] }
+        code: { op: Coalesce, operands: [ { field: [ left, code ] }, { field: [ code ] } ] }
+        sourceCode: { op: Coalesce, operands: [ { field: [ left, sourceCode ] }, { field: [ sourceCode ] } ] }
+        lineStart: { op: Coalesce, operands: [ { field: [ left, lineStart ] }, { field: [ lineStart ] } ] }
+        lineEnd: { op: Coalesce, operands: [ { field: [ left, lineEnd ] }, { field: [ lineEnd ] } ] }
+        profile: { op: Coalesce, operands: [ { field: [ left, profile ] }, { field: [ profile ] } ] }
+        pf: { op: Coalesce, operands: [ { field: [ left, pf ] }, { field: [ pf ] } ] }
+        isWorkflowYaml: { op: Coalesce, operands: [ { field: [ left, isWorkflowYaml ] }, { field: [ isWorkflowYaml ] } ] }
+        isHelmChartYaml: { op: Coalesce, operands: [ { field: [ left, isHelmChartYaml ] }, { field: [ isHelmChartYaml ] } ] }
+        hasUntrustedGithubEventInterpolation: { literal: false }
+        missingRegistrySources:
+          op: If
+          operands:
+            - { op: Coalesce, operands: [ { field: [ left, isExemptHelmChart ] }, { field: [ isExemptHelmChart ] } ] }
+            - { array: [] }
+            - map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where:
+                      op: All
+                      operands:
+                        - { op: Equals, operands: [ { elem: [ kind ] }, { literal: helmChartRegistrySource } ] }
+                        - { op: Exists, operands: [ { elem: [ exact ] } ] }
+                        - { op: Not, operands: [ { op: In, operands: [ { elem: [ exact ] }, { op: Coalesce, operands: [ { field: [ registeredIn ] }, { array: [] } ] } ] } ] }
+                to: { elem: [ exact ] }
+  - id: chartFacts
+    type: compose
+    config:
+      fields:
+        file: { field: [ file ] }
+        code: { field: [ code ] }
+        sourceCode: { field: [ sourceCode ] }
+        lineStart: { field: [ lineStart ] }
+        lineEnd: { field: [ lineEnd ] }
+        profile: { field: [ profile ] }
+        pf: { field: [ pf ] }
+        isWorkflowYaml: { field: [ isWorkflowYaml ] }
+        isHelmChartYaml: { field: [ isHelmChartYaml ] }
+        hasUntrustedGithubEventInterpolation: { field: [ hasUntrustedGithubEventInterpolation ] }
+        expression: { literal: null }
+        unregisteredHelmChart: { op: In, operands: [ { literal: true }, { map: { over: { field: [ missingRegistrySources ] }, to: { literal: true } } } ] }
+        missingRegistrySources: { field: [ missingRegistrySources ] }
+  - { id: candidateRows, type: union, config: { inputs: [ workflows, charts ] } }
+
+  - id: evaluated
+    type: compose
+    config:
+      fields:
+        file: { field: [ file ] }
+        code: { field: [ code ] }
+        sourceCode: { field: [ sourceCode ] }
+        lineStart: { field: [ lineStart ] }
+        lineEnd: { field: [ lineEnd ] }
+        profile: { field: [ profile ] }
+        pf: { field: [ pf ] }
+        isWorkflowYaml: { field: [ isWorkflowYaml ] }
+        isHelmChartYaml: { field: [ isHelmChartYaml ] }
+        hasUntrustedGithubEventInterpolation: { field: [ hasUntrustedGithubEventInterpolation ] }
+        expression: { field: [ expression ] }
+        unregisteredHelmChart: { field: [ unregisteredHelmChart ] }
+        missingRegistrySources: { field: [ missingRegistrySources ] }
+        clean:
+          op: Not
+          operands: [ { op: Any, operands: [ { field: [ hasUntrustedGithubEventInterpolation ] }, { field: [ unregisteredHelmChart ] } ] } ]
+  - id: reports
+    type: compose
+    config:
+      fields:
+        facts:
+          object:
+            file: { field: [ file ] }
+            code: { field: [ code ] }
+            isWorkflowYaml: { field: [ isWorkflowYaml ] }
+            isHelmChartYaml: { field: [ isHelmChartYaml ] }
+            hasUntrustedGithubEventInterpolation: { field: [ hasUntrustedGithubEventInterpolation ] }
+            unregisteredHelmChart: { field: [ unregisteredHelmChart ] }
+            missingRegistrySources: { field: [ missingRegistrySources ] }
+            clean: { field: [ clean ] }
+        report:
+          object:
+            ruleId: { literal: github-actions-and-helm-workflow-guard }
+            publicReasonCode: { literal: github-actions-and-helm-workflow-guard }
+            publicParams:
+              object:
+                expression: { field: [ expression ] }
+                missingRegistrySources: { field: [ missingRegistrySources ] }
+            file: { field: [ file ] }
+            lineStart: { field: [ lineStart ] }
+            lineEnd: { field: [ lineEnd ] }
+            subject: { field: [ file ] }
+            bucket:
+              op: If
+              operands:
+                - { op: Any, operands: [ { field: [ hasUntrustedGithubEventInterpolation ] }, { field: [ unregisteredHelmChart ] } ] }
+                - { literal: finding }
+                - { literal: clean }
+            evidence:
+              array:
+                - object:
+                    label: { literal: source }
+                    text: { field: [ code ] }
+        headLink: { object: { file: { field: [ file ] }, line: { field: [ lineStart ] } } }
+  - { id: findings, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: finding } ] } } }
+  - { id: uncertain, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: uncertain } ] } } }
+  - { id: excluded, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: excluded } ] } } }
+  - { id: clean, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: clean } ] } } }
+  - { id: review, type: output, config: { name: review, inputs: { records: items, findings: items, uncertain: items, excluded: items, clean: items, deletionCoverage: items } } }
+
+edges:
+  - { from: repo.value, to: headTree.repo }
+  - { from: head.value, to: headTree.revision }
+  - { from: repo.value, to: diff.repo }
+  - { from: base.value, to: diff.base }
+  - { from: head.value, to: diff.head }
+  - { from: headTree.dir, to: headGraph.dir }
+  - { from: diff.diff, to: headMethods.diff }
+  - { from: headGraph.graph, to: headMethods.graph }
+  - { from: headMethods.nodes, to: headRows.items }
+  - { from: headRows.states, to: headGroups.items }
+  - { from: profile.value, to: headRows.profile }
+  - { from: headGroups.groups, to: headFacts0.items }
+  - { from: matchers.value, to: headFacts0.matchers }
+  - { from: headFacts0.states, to: headCandidates.items }
+  - { from: headCandidates.matched, to: chartCandidates.items }
+  - { from: chartCandidates.unmatched, to: workflowRows.items }
+  - { from: headGraph.graph, to: registryFiles.graph }
+  - { from: registryFiles.nodes, to: registryRows.items }
+  - { from: matchers.value, to: registryRows.matchers }
+  - { from: registryRows.states, to: registrySources.items }
+  - { from: registrySources.matched, to: registryGroup.items }
+  - { from: chartCandidates.matched, to: chartRegistryJoin.left }
+  - { from: registryGroup.groups, to: chartRegistryJoin.right }
+  - { from: chartRegistryJoin.joined, to: chartReferences.items }
+  - { from: chartReferences.states, to: chartReferenceRows.joined }
+  - { from: chartRegistryJoin.leftUnmatched, to: chartReferenceRows.unjoined }
+  - { from: chartReferenceRows.items, to: chartRows.items }
+  - { from: matchers.value, to: chartRows.matchers }
+  - { from: chartRows.states, to: chartFacts.items }
+  - { from: workflowRows.states, to: candidateRows.workflows }
+  - { from: chartFacts.states, to: candidateRows.charts }
+  - { from: candidateRows.items, to: evaluated.items }
+  - { from: evaluated.states, to: reports.items }
+  - { from: reports.states, to: findings.items }
+  - { from: reports.states, to: uncertain.items }
+  - { from: reports.states, to: excluded.items }
+  - { from: reports.states, to: clean.items }
+  - { from: reports.states, to: review.records }
+  - { from: findings.matched, to: review.findings }
+  - { from: uncertain.matched, to: review.uncertain }
+  - { from: excluded.matched, to: review.excluded }
+  - { from: clean.matched, to: review.clean }
+  - { from: diff.files, to: review.deletionCoverage }

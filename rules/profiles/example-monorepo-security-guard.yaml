@@ -1,0 +1,45 @@
+# Example monorepo profile for security-raw-sql-and-webhook-signature.
+id: example-monorepo-security-guard-profile
+profileVersion: 1
+appliesTo:
+  repo: example/monorepo
+unmatchedMeaning: "Unmatched files remain in scope; only explicitly excluded paths are omitted."
+sources:
+  - id: repository-tree
+    kind: repository-tree
+    path: "."
+    claims:
+      - "Application source is reviewed for raw SQL injection and webhook authenticity."
+  - id: security-guidance
+    kind: authored-doc
+    path: "docs/security-guidelines.md"
+    claims:
+      - "Raw SQL uses explicit allowlists and Stripe webhook bodies are signature verified before parsing."
+judgment:
+  model: "@cf/cloudflare/clef-flash"
+  combineMode: max
+  thresholds:
+    finding: 0.7
+    clean: 0.7
+matchers:
+  - { id: excluded-test-ts, kind: excluded, certainty: structural, evidence: [repository-tree], suffix: ".test.ts" }
+  - { id: excluded-spec-ts, kind: excluded, certainty: structural, evidence: [repository-tree], suffix: ".spec.ts" }
+  - { id: excluded-tests-directory, kind: excluded, certainty: structural, evidence: [repository-tree], contains: "/__tests__/" }
+  - { id: excluded-fixtures-directory, kind: excluded, certainty: structural, evidence: [repository-tree], contains: "/fixtures/" }
+  - { id: excluded-declaration, kind: excluded, certainty: structural, evidence: [repository-tree], suffix: ".d.ts" }
+  - { id: excluded-migrations, kind: excluded, certainty: structural, evidence: [repository-tree], contains: "/migrations/" }
+  - { id: excluded-scripts, kind: excluded, certainty: structural, evidence: [repository-tree], contains: "scripts/" }
+  - { id: ex-generated, kind: excluded, certainty: structural, evidence: [repository-tree], contains: "/generated/" }
+  - { id: ex-cli-ts, kind: excluded, certainty: structural, evidence: [repository-tree], suffix: ".cli.ts" }
+  - { id: unsafe-query-raw, kind: unsafeRawSqlPattern, certainty: structural, evidence: [security-guidance], pattern: "$queryRawUnsafe(" }
+  - { id: unsafe-execute-raw, kind: unsafeRawSqlPattern, certainty: structural, evidence: [security-guidance], pattern: "$executeRawUnsafe(" }
+  - { id: sql-allowlist-function, kind: sqlAllowlistGuardPattern, certainty: structural, evidence: [security-guidance], pattern: "safeQueryAllowlist" }
+  - { id: sql-allowlist-guard, kind: sqlAllowlistGuardPattern, certainty: structural, evidence: [security-guidance], pattern: "isAllowedQuery" }
+  - { id: sql-allowlist-partition, kind: sqlAllowlistGuardPattern, certainty: structural, evidence: [security-guidance], pattern: "PARTITION OF" }
+  - { id: stripe-path-token, kind: stripeWebhookPathPattern, certainty: structural, evidence: [repository-tree], contains: "stripe" }
+  - { id: webhook-path-token, kind: stripeWebhookPathPattern, certainty: structural, evidence: [repository-tree], contains: "webhook" }
+  - { id: body-json, kind: requestBodyPattern, certainty: structural, evidence: [security-guidance], pattern: ".json()" }
+  - { id: body-text, kind: requestBodyPattern, certainty: structural, evidence: [security-guidance], pattern: ".text()" }
+  - { id: body-request, kind: requestBodyPattern, certainty: structural, evidence: [security-guidance], pattern: "request.body" }
+  - { id: stripe-construct-event, kind: stripeSignatureVerifyPattern, certainty: structural, evidence: [security-guidance], pattern: "constructEvent(" }
+  - { id: stripe-construct-event-async, kind: stripeSignatureVerifyPattern, certainty: structural, evidence: [security-guidance], pattern: "constructEventAsync(" }

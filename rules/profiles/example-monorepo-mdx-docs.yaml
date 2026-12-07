@@ -1,0 +1,32 @@
+# Project profile for rules/mdx-docs-authoring-invariants.yaml.
+id: example-monorepo-mdx-docs-profile
+profileVersion: 1
+appliesTo:
+  repo: example/monorepo
+unmatchedMeaning: "Unmatched files remain in scope; only explicitly excluded paths are omitted."
+sources:
+  - id: docs-content-structure
+    kind: authored-doc
+    path: "docs/AGENTS.md"
+    claims:
+      - "Documentation pages follow the repository content structure."
+  - id: mdx-conventions
+    kind: authored-doc
+    path: "docs/docs-authoring.md"
+    claims:
+      - "Documentation pages follow the repository's MDX authoring conventions."
+      - "Documentation image placeholders follow the repository's authoring rules."
+  - id: repository-tree
+    kind: repository-tree
+    path: "."
+    claims:
+      - "Documentation MDX files are the reviewed authoring artifacts."
+matchers:
+  - { id: ex-fixtures-dir, kind: excluded, certainty: structural, evidence: [repository-tree], contains: "/fixtures/" }
+  - { id: docs-content, kind: docsMdxScope, certainty: structural, evidence: [repository-tree], prefix: "docs/content/" }
+  - { id: frontmatter-title-newline, kind: frontmatterTitlePattern, certainty: structural, evidence: [mdx-conventions], pattern: "\ntitle:" }
+  - { id: frontmatter-title-space, kind: frontmatterTitlePattern, certainty: structural, evidence: [mdx-conventions], pattern: "title: " }
+  - { id: directive-syntax, kind: forbiddenMdxPattern, certainty: structural, evidence: [mdx-conventions], pattern: "\n:::" }
+  - { id: image-todo, kind: forbiddenMdxPattern, certainty: structural, evidence: [mdx-conventions], pattern: "TODO_IMAGE:" }
+  - { id: mdx-import-double, kind: forbiddenMdxPattern, certainty: structural, evidence: [mdx-conventions], pattern: 'from "docs-ui' }
+  - { id: mdx-import-single, kind: forbiddenMdxPattern, certainty: structural, evidence: [mdx-conventions], pattern: "from 'docs-ui" }

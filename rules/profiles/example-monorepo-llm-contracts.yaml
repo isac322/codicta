@@ -1,0 +1,55 @@
+# Project profile for rules/llm-structured-output-and-tool-schema.yaml.
+# Repository paths, LLM call names, output-format phrases and schema tokens live here.
+id: example-monorepo-llm-contracts-profile
+profileVersion: 1
+appliesTo:
+  repo: example/monorepo
+unmatchedMeaning: "Unmatched files remain in scope; only explicitly excluded paths are omitted."
+sources:
+  - id: tree
+    kind: repository-tree
+    path: "."
+    claims:
+      - "LLM contract implementations and tool parameter descriptions are reviewed in source files."
+  - id: llm-guidance
+    kind: authored-doc
+    path: AGENTS.md
+    claims:
+      - "LLM calls should use structured output and tool schemas instead of prose-only format constraints."
+judgment:
+  model: "@cf/cloudflare/clef-flash"
+  combineMode: max
+  thresholds: { finding: 0.7, clean: 0.7 }
+matchers:
+  # ---- excluded: tests, fixtures, generated and declaration files -------------
+  - { id: ex-test-ts, kind: excluded, certainty: structural, evidence: [tree], suffix: ".test.ts" }
+  - { id: ex-test-tsx, kind: excluded, certainty: structural, evidence: [tree], suffix: ".test.tsx" }
+  - { id: ex-spec-ts, kind: excluded, certainty: structural, evidence: [tree], suffix: ".spec.ts" }
+  - { id: ex-spec-tsx, kind: excluded, certainty: structural, evidence: [tree], suffix: ".spec.tsx" }
+  - { id: ex-tests-dir, kind: excluded, certainty: structural, evidence: [tree], contains: "/__tests__/" }
+  - { id: ex-tests-root, kind: excluded, certainty: structural, evidence: [tree], prefix: "__tests__/" }
+  - { id: ex-e2e-dir, kind: excluded, certainty: structural, evidence: [tree], contains: "/e2e/" }
+  - { id: ex-e2e-root, kind: excluded, certainty: structural, evidence: [tree], prefix: "e2e/" }
+  - { id: ex-fixtures-dir, kind: excluded, certainty: structural, evidence: [tree], contains: "/fixtures/" }
+  - { id: ex-fixtures-root, kind: excluded, certainty: structural, evidence: [tree], prefix: "fixtures/" }
+  - { id: ex-mocks-dir, kind: excluded, certainty: structural, evidence: [tree], contains: "/__mocks__/" }
+  - { id: ex-dts, kind: excluded, certainty: structural, evidence: [tree], suffix: ".d.ts" }
+  - { id: ex-generated-dir, kind: excluded, certainty: structural, evidence: [tree], contains: "/generated/" }
+  - { id: ex-node-modules, kind: excluded, certainty: structural, evidence: [tree], contains: "node_modules/" }
+
+  # ---- generation calls --------------------------------------------------------
+  - { id: call-free-text, kind: freeTextCall, certainty: structural, evidence: [tree], callName: "generateText" }
+  - { id: call-structured-output, kind: structuredOutputCall, certainty: structural, evidence: [tree], callName: "generateObject" }
+
+  # ---- prose-format instructions ------------------------------------------------
+  - { id: smell-json-only, kind: outputFormatSmell, certainty: structural, evidence: [tree], pattern: "Return JSON only" }
+  - { id: smell-nothing-else, kind: outputFormatSmell, certainty: structural, evidence: [tree], pattern: "nothing else" }
+  - { id: smell-no-preamble, kind: outputFormatSmell, certainty: structural, evidence: [tree], pattern: "no preamble" }
+  - { id: smell-output-format, kind: outputFormatSmell, certainty: structural, evidence: [tree], pattern: "Do not include markdown" }
+
+  # ---- tool parameter prose and schema constraints ----------------------------
+  - { id: tool-parameter-descriptions, kind: toolParamDescriptionTarget, certainty: structural, evidence: [tree], pattern: "parameterDescriptions" }
+  - { id: prose-must-not-contain, kind: proseFormatSmell, certainty: structural, evidence: [tree], pattern: "MUST NOT contain" }
+  - { id: prose-avoid-format, kind: proseFormatSmell, certainty: structural, evidence: [tree], pattern: "Always format as" }
+  - { id: schema-tool-parameter-schemas, kind: schemaConstraintToken, certainty: structural, evidence: [tree], pattern: "parameterSchemas" }
+  - { id: schema-regex, kind: schemaConstraintToken, certainty: structural, evidence: [tree], pattern: ".regex(" }

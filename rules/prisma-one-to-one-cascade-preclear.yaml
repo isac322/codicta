@@ -1,0 +1,256 @@
+# Generic Prisma one-to-one emulated-cascade preclear rule.
+# Repository paths and parent/helper call patterns are supplied by the profile.
+schemaVersion: "1"
+name: prisma-one-to-one-cascade-preclear
+
+inputs:
+  repo: { mode: single, type: string }
+  base: { mode: single, type: string }
+  head: { mode: single, type: string }
+  profile:
+    mode: single
+    type:
+      object:
+        required:
+          id: string
+          profileVersion: number
+          unmatchedMeaning: string
+          appliesTo:
+            object:
+              required: { repo: string }
+              optional: { pinnedHead: string, pinnedBase: string }
+          sources:
+            array:
+              object:
+                required: { id: string, kind: string, path: string, claims: { array: string } }
+                optional: { revision: string }
+          matchers:
+            array:
+              object:
+                required: { id: string, kind: string, certainty: string, evidence: { array: string } }
+                optional: { prefix: string, contains: string, suffix: string, callName: string, pattern: string }
+        optional:
+          judgment:
+            object:
+              optional:
+                model: string
+                combineMode: string
+                thresholds:
+                  object:
+                    optional: { finding: number, clean: number }
+  matchers:
+    mode: single
+    type:
+      array:
+        object:
+          required: { id: string, kind: string, certainty: string, evidence: { array: string } }
+          optional: { prefix: string, contains: string, suffix: string, callName: string, pattern: string }
+nodes:
+  - { id: repo, type: input, config: { input: repo } }
+  - { id: base, type: input, config: { input: base } }
+  - { id: head, type: input, config: { input: head } }
+  - { id: profile, type: input, config: { input: profile } }
+  - { id: matchers, type: input, config: { input: matchers } }
+  - { id: headTree, type: git.materialize, config: {} }
+  - { id: diff, type: git.diff, config: {} }
+  - { id: headGraph, type: analyzer.build, config: { provider: joern } }
+
+  - id: headMethods
+    type: query
+    onError: route
+    config:
+      op: select
+      label: METHOD
+      intersectsDiff: true
+      diffSide: head
+      where:
+        op: All
+        operands:
+          - { op: Exists, operands: [ { node: [ source, file ] } ] }
+          - { op: Exists, operands: [ { node: [ fields, isExternal ] } ] }
+          - { op: Equals, operands: [ { node: [ fields, isExternal ] }, { literal: false } ] }
+          - { op: Exists, operands: [ { node: [ fields, name ] } ] }
+          - { op: NotEquals, operands: [ { node: [ fields, name ] }, { literal: ":program" } ] }
+  - id: headRows
+    type: compose
+    onError: route
+    config:
+      inputs: { profile: single }
+      fields:
+        nodeId: { field: [ nodeId ] }
+        file: { field: [ source, file ] }
+        lineStart: { field: [ source, lineStart ] }
+        lineEnd: { field: [ source, lineEnd ] }
+        method: { field: [ fields ] }
+        sourceCode: { op: Coalesce, operands: [ { field: [ fields, sourceCode ] }, { field: [ fields, ownedSourceCode ] }, { field: [ fields, code ] }, { literal: "" } ] }
+        ownedSourceCode: { op: Coalesce, operands: [ { field: [ fields, ownedSourceCode ] }, { field: [ fields, sourceCode ] }, { field: [ fields, code ] }, { literal: "" } ] }
+        calls: { op: Coalesce, operands: [ { field: [ fields, ownedCalls ] }, { field: [ fields, calls ] }, { literal: [] } ] }
+        decisions: { op: Coalesce, operands: [ { field: [ fields, ownedDecisions ] }, { field: [ fields, decisions ] }, { literal: [] } ] }
+        trys: { op: Coalesce, operands: [ { field: [ fields, ownedTrys ] }, { field: [ fields, trys ] }, { literal: [] } ] }
+        pf: { input: profile }
+  - { id: headGroups, type: group, onError: route, config: { key: { field: [ file ] } } }
+
+  - id: headFacts0
+    type: compose
+    onError: route
+    config:
+      inputs: { matchers: single }
+      fields:
+        file: { field: [ key ] }
+        lineStart: { op: Coalesce, operands: [ { field: [ members, 0, value, lineStart ] }, { literal: 0 } ] }
+        lineEnd: { op: Coalesce, operands: [ { field: [ members, 0, value, lineEnd ] }, { literal: 0 } ] }
+        fileSource:
+          op: RegexReplace
+          operands:
+            - op: Join
+              operands:
+                - map:
+                    over: { field: [ members ] }
+                    to: { op: Coalesce, operands: [ { elem: [ value, sourceCode ] }, { elem: [ value, ownedSourceCode ] }, { elem: [ value, method, sourceCode ] }, { literal: "" } ] }
+                - { literal: "\n" }
+            - { literal: "//[^\\n]*|/\\*[\\s\\S]*?\\*/" }
+            - { literal: "" }
+        pf:
+          object:
+            oneToOneParentDeletePatterns:
+              map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: oneToOneParentDeletePattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] }
+                to: { elem: [ pattern ] }
+            preclearHelperPatterns:
+              map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: preclearHelperPattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] }
+                to: { elem: [ pattern ] }
+        excludedIds:
+          map:
+            over:
+              filter:
+                over: { input: matchers }
+                where:
+                  op: All
+                  operands:
+                    - { op: Equals, operands: [ { elem: [ kind ] }, { literal: excluded } ] }
+                    - { op: Any, operands: [ { op: Exists, operands: [ { elem: [ prefix ] } ] }, { op: Exists, operands: [ { elem: [ contains ] } ] }, { op: Exists, operands: [ { elem: [ suffix ] } ] } ] }
+                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ prefix ] } ] }, { op: StartsWith, operands: [ { field: [ key ] }, { elem: [ prefix ] } ] }, { literal: true } ] }
+                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ contains ] } ] }, { op: Contains, operands: [ { field: [ key ] }, { elem: [ contains ] } ] }, { literal: true } ] }
+                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ suffix ] } ] }, { op: EndsWith, operands: [ { field: [ key ] }, { elem: [ suffix ] } ] }, { literal: true } ] }
+            to: { elem: [ id ] }
+
+  - id: headFacts
+    type: compose
+    onError: route
+    config:
+      fields:
+        file: { field: [ file ] }
+        lineStart: { field: [ lineStart ] }
+        lineEnd: { field: [ lineEnd ] }
+        fileSource: { field: [ fileSource ] }
+        pf: { field: [ pf ] }
+        excludedIds: { field: [ excludedIds ] }
+        hasOneToOneParentDelete: { op: ContainsAny, operands: [ { field: [ fileSource ] }, { field: [ pf, oneToOneParentDeletePatterns ] } ] }
+        hasPreclearHelper: { op: ContainsAny, operands: [ { field: [ fileSource ] }, { field: [ pf, preclearHelperPatterns ] } ] }
+        missingOneToOnePreclear:
+          op: All
+          operands:
+            - { op: ContainsAny, operands: [ { field: [ fileSource ] }, { field: [ pf, oneToOneParentDeletePatterns ] } ] }
+            - { op: Not, operands: [ { op: ContainsAny, operands: [ { field: [ fileSource ] }, { field: [ pf, preclearHelperPatterns ] } ] } ] }
+
+  - id: headCandidates
+    type: filter
+    onError: route
+    config:
+      where:
+        op: All
+        operands:
+          - { op: Not, operands: [ { op: Exists, operands: [ { field: [ excludedIds, 0 ] } ] } ] }
+          - { field: [ hasOneToOneParentDelete ] }
+
+  - id: evaluated
+    type: compose
+    onError: route
+    config:
+      fields:
+        file: { field: [ file ] }
+        lineStart: { field: [ lineStart ] }
+        lineEnd: { field: [ lineEnd ] }
+        fileSource: { field: [ fileSource ] }
+        pf: { field: [ pf ] }
+        excludedIds: { field: [ excludedIds ] }
+        missingOneToOnePreclear: { field: [ missingOneToOnePreclear ] }
+        clean:
+          op: Not
+          operands: [ { field: [ missingOneToOnePreclear ] } ]
+
+  - id: reports
+    type: compose
+    onError: route
+    config:
+      fields:
+        facts:
+          object:
+            file: { field: [ file ] }
+            fileSource: { field: [ fileSource ] }
+            missingOneToOnePreclear: { field: [ missingOneToOnePreclear ] }
+        report:
+          object:
+            ruleId: { literal: prisma-one-to-one-cascade-preclear }
+            publicReasonCode: { literal: prisma-one-to-one-cascade-preclear }
+            file: { field: [ file ] }
+            lineStart: { field: [ lineStart ] }
+            lineEnd: { field: [ lineEnd ] }
+            subject: { field: [ file ] }
+            bucket:
+              op: If
+              operands:
+                - { op: Exists, operands: [ { field: [ excludedIds, 0 ] } ] }
+                - { literal: excluded }
+                - op: If
+                  operands:
+                    - { field: [ clean ] }
+                    - { literal: clean }
+                    - { literal: finding }
+            evidence:
+              array:
+                - object:
+                    label: { literal: source }
+                    text: { field: [ fileSource ] }
+            headLink: { object: { file: { field: [ file ] }, line: { field: [ lineStart ] } } }
+  - { id: findings, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: finding } ] } } }
+  - { id: uncertain, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: uncertain } ] } } }
+  - { id: excluded, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: excluded } ] } } }
+  - { id: clean, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: clean } ] } } }
+  - { id: review, type: output, config: { name: review, inputs: { records: items, findings: items, uncertain: items, excluded: items, clean: items, deletionCoverage: items } } }
+
+edges:
+  - { from: repo.value, to: headTree.repo }
+  - { from: head.value, to: headTree.revision }
+  - { from: repo.value, to: diff.repo }
+  - { from: base.value, to: diff.base }
+  - { from: head.value, to: diff.head }
+  - { from: headTree.dir, to: headGraph.dir }
+  - { from: headGraph.graph, to: headMethods.graph }
+  - { from: diff.diff, to: headMethods.diff }
+  - { from: headMethods.nodes, to: headRows.items }
+  - { from: profile.value, to: headRows.profile }
+  - { from: headRows.states, to: headGroups.items }
+  - { from: headGroups.groups, to: headFacts0.items }
+  - { from: matchers.value, to: headFacts0.matchers }
+  - { from: headFacts0.states, to: headFacts.items }
+  - { from: headFacts.states, to: headCandidates.items }
+  - { from: headCandidates.matched, to: evaluated.items }
+  - { from: evaluated.states, to: reports.items }
+  - { from: reports.states, to: findings.items }
+  - { from: reports.states, to: uncertain.items }
+  - { from: reports.states, to: excluded.items }
+  - { from: reports.states, to: clean.items }
+  - { from: reports.states, to: review.records }
+  - { from: findings.matched, to: review.findings }
+  - { from: uncertain.matched, to: review.uncertain }
+  - { from: excluded.matched, to: review.excluded }
+  - { from: clean.matched, to: review.clean }
+  - { from: diff.files, to: review.deletionCoverage }

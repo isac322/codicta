@@ -1,0 +1,21 @@
+# Example Kubernetes GitOps profile for github-actions-and-helm-workflow-guard.
+id: example-k8s-github-workflows-profile
+profileVersion: 1
+appliesTo:
+  repo: example/k8s-gitops
+unmatchedMeaning: "Unmatched workflow and chart files remain in scope."
+sources:
+  - id: k8s-workflow-guidance
+    kind: authored-doc
+    path: "AGENTS.md"
+    claims:
+      - "GitHub Actions workflows in example/k8s-gitops must not interpolate untrusted event titles or bodies directly into shell blocks."
+matchers:
+  - { id: workflow-scope, kind: workflowScope, certainty: structural, evidence: [k8s-workflow-guidance], prefix: ".github/workflows/" }
+  - { id: action-scope, kind: workflowScope, certainty: structural, evidence: [k8s-workflow-guidance], prefix: ".github/actions/" }
+  - { id: event-issue-title, kind: untrustedEventPattern, certainty: structural, evidence: [k8s-workflow-guidance], pattern: "github.event.issue.title" }
+  - { id: event-issue-body, kind: untrustedEventPattern, certainty: structural, evidence: [k8s-workflow-guidance], pattern: "github.event.issue.body" }
+  - { id: event-pull-title, kind: untrustedEventPattern, certainty: structural, evidence: [k8s-workflow-guidance], pattern: "github.event.pull_request.title" }
+  - { id: event-pull-body, kind: untrustedEventPattern, certainty: structural, evidence: [k8s-workflow-guidance], pattern: "github.event.pull_request.body" }
+  - { id: event-comment-body, kind: untrustedEventPattern, certainty: structural, evidence: [k8s-workflow-guidance], pattern: "github.event.comment.body" }
+  - { id: event-review-body, kind: untrustedEventPattern, certainty: structural, evidence: [k8s-workflow-guidance], pattern: "github.event.review.body" }

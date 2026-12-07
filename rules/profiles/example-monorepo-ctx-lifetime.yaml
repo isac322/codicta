@@ -1,0 +1,33 @@
+# Project profile for rules/ctx-lifetime-and-propagation.yaml.
+id: example-monorepo-ctx-lifetime-profile
+profileVersion: 1
+appliesTo:
+  repo: example/monorepo
+unmatchedMeaning: "Only files containing context propagation or ambient-handle patterns are candidates; explicit exclusions take precedence."
+sources:
+  - id: tree
+    kind: repository-tree
+    path: "."
+    claims:
+      - "Context lifetime and propagation patterns are evaluated from repository source."
+matchers:
+  - { id: ex-test-ts, kind: excluded, certainty: structural, evidence: [tree], suffix: ".test.ts" }
+  - { id: ex-spec-ts, kind: excluded, certainty: structural, evidence: [tree], suffix: ".spec.ts" }
+  - { id: ex-tests-dir, kind: excluded, certainty: structural, evidence: [tree], contains: "/__tests__/" }
+  - { id: ex-e2e-dir, kind: excluded, certainty: structural, evidence: [tree], contains: "/e2e/" }
+  - { id: ex-fixtures-dir, kind: excluded, certainty: structural, evidence: [tree], contains: "/fixtures/" }
+  - { id: ex-dts, kind: excluded, certainty: structural, evidence: [tree], suffix: ".d.ts" }
+  - { id: ex-context-factory, kind: excluded, certainty: structural, evidence: [tree], suffix: "/context.ts" }
+  - { id: ex-server-context-factory, kind: excluded, certainty: structural, evidence: [tree], suffix: "/server-context.ts" }
+  - { id: ex-telemetry, kind: excluded, certainty: structural, evidence: [tree], suffix: "/telemetry.ts" }
+  - { id: ex-observability-package, kind: excluded, certainty: structural, evidence: [tree], contains: "packages/observability/" }
+  - { id: ex-worker-index, kind: excluded, certainty: structural, evidence: [tree], suffix: "services/worker/src/index.ts" }
+  - { id: ex-webhook-noop-ctx, kind: excluded, certainty: structural, evidence: [tree], suffix: "/webhooks/inbound.ts" }
+  - { id: forbidden-this-ctx, kind: forbiddenCtxStoragePattern, certainty: structural, evidence: [tree], pattern: "this.ctx =" }
+  - { id: forbidden-private-readonly-ctx, kind: forbiddenCtxStoragePattern, certainty: structural, evidence: [tree], pattern: "private readonly ctx:" }
+  - { id: forbidden-private-ctx, kind: forbiddenCtxStoragePattern, certainty: structural, evidence: [tree], pattern: "private ctx:" }
+  - { id: forbidden-sentry-scope, kind: forbiddenAmbientHandlePattern, certainty: structural, evidence: [tree], pattern: "Sentry.getCurrentScope(" }
+  - { id: forbidden-trace-span, kind: forbiddenAmbientHandlePattern, certainty: structural, evidence: [tree], pattern: "trace.getActiveSpan(" }
+  - { id: forbidden-tracer-span, kind: forbiddenAmbientHandlePattern, certainty: structural, evidence: [tree], pattern: "tracer.getActiveSpan(" }
+  - { id: ctx-parameter, kind: ctxAwareScopePattern, certainty: structural, evidence: [tree], pattern: "ctx: Context" }
+  - { id: ctx-package, kind: ctxAwareScopePattern, certainty: structural, evidence: [tree], pattern: "@acme/types" }

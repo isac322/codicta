@@ -1,0 +1,53 @@
+# Project profile for parallel-adapter-failure-isolation.
+# Repository-specific paths, operation names and fatal error classes belong here;
+# the rule graph remains generic.
+
+id: example-monorepo-adapter-isolation-profile
+profileVersion: 1
+appliesTo:
+  repo: example/monorepo
+sources:
+  - id: agents-md
+    kind: authored-doc
+    path: AGENTS.md
+    claims:
+      - "Per-item access failures must not abort sibling adapter work; expected failures drop only the affected item."
+  - id: adapter-tree
+    kind: repository-tree
+    path: packages/adapters/src
+    claims:
+      - "Adapter implementations are grouped by adapter family and share per-item operations."
+  - id: error-contracts
+    kind: source-observation
+    path: packages/adapters/src
+    claims:
+      - "Expected per-item access failures may be dropped; formatting, unsupported-file and upload-timeout errors remain fatal."
+unmatchedMeaning: "An unmatched adapter operation is structurally incomplete and requires semantic review."
+judgment:
+  model: "@cf/cloudflare/clef-flash"
+  combineMode: max
+  thresholds: { finding: 0.7, clean: 0.7 }
+  checks:
+    expectedPerItemFailure: { enabled: true, weight: 1.0 }
+    siblingContractMismatch: { enabled: true, weight: 1.0 }
+    change: { enabled: true, weight: 1.0 }
+
+matchers:
+  - { id: ex-test-ts, kind: excluded, certainty: structural, evidence: [adapter-tree], suffix: ".test.ts" }
+  - { id: ex-test-tsx, kind: excluded, certainty: structural, evidence: [adapter-tree], suffix: ".test.tsx" }
+  - { id: ex-spec-ts, kind: excluded, certainty: structural, evidence: [adapter-tree], suffix: ".spec.ts" }
+  - { id: ex-spec-tsx, kind: excluded, certainty: structural, evidence: [adapter-tree], suffix: ".spec.tsx" }
+  - { id: ex-tests-dir, kind: excluded, certainty: structural, evidence: [adapter-tree], contains: "/__tests__/" }
+  - { id: ex-e2e-dir, kind: excluded, certainty: structural, evidence: [adapter-tree], contains: "/e2e/" }
+  - { id: ex-fixtures-dir, kind: excluded, certainty: structural, evidence: [adapter-tree], contains: "/fixtures/" }
+  - { id: ex-dts, kind: excluded, certainty: structural, evidence: [adapter-tree], suffix: ".d.ts" }
+
+  - { id: op-attachment-download, kind: itemOperation, certainty: structural, evidence: [adapter-tree], groupId: attachment-download, callName: download, expectedContract: drop }
+
+  - { id: adapter-provider-a, kind: siblingAdapter, certainty: structural, evidence: [adapter-tree], groupId: attachment-download, adapter: provider-a, prefix: "packages/adapters/provider-a/src/" }
+  - { id: adapter-provider-b, kind: siblingAdapter, certainty: structural, evidence: [adapter-tree], groupId: attachment-download, adapter: provider-b, prefix: "packages/adapters/provider-b/src/" }
+
+  - { id: fatal-invalid-format, kind: fatalErrorClass, certainty: structural, evidence: [error-contracts], class: InvalidFormatError }
+  - { id: fatal-unsupported-file, kind: fatalErrorClass, certainty: structural, evidence: [error-contracts], class: UnsupportedFileError }
+  - { id: fatal-upload-timeout, kind: fatalErrorClass, certainty: structural, evidence: [error-contracts], class: UploadTimeoutError }
+  - { id: fatal-unsupported-mime, kind: fatalErrorClass, certainty: structural, evidence: [error-contracts], class: UnsupportedMimeTypeError }

@@ -1,0 +1,2713 @@
+# bounded-fan-out — "Bound concurrent fan-out whenever each operation consumes a scarce external resource —
+# DB connections, API rate limits. Cap at or below the most constrained downstream limit and
+# share one limiter per batch."
+#
+# Flow:
+#  1. Sites (structural). Every `Promise.all|allSettled|any|race` / `forEach`
+#     CALL whose owning METHOD intersects the head diff (head) or whose file is
+#     changed (base) is a candidate. Its ownedCalls row classifies the shape:
+#       map        Promise.X(<coll>.map|flatMap(cb)) — directly, or via an
+#                  identifier bound to that map call in the same METHOD;
+#       accum      Promise.X(<ident>) where <ident>.push|unshift(...) runs inside
+#                  a loop of the same METHOD (loop-accumulated promises);
+#       forEach    <coll>.forEach(cb) — a fan-out only when cb is async;
+#       unresolved Promise.X(<ident>) whose binding is unknown (review needed);
+#       notFanOut  anything else (fixed arity, non-map call) -> excluded.
+#  2. Per-item work roots: the callback METHOD (map/forEach); for accum, each
+#     pushed call's internal callees and lambda arguments, or — when the pushed
+#     call is a limiter invocation (`limit(() => work())`, `limit` bound to a
+#     profile limiterFactory) — the lambda it wraps. Up to 8 roots per site
+#     (slot explosion); more is incomplete evidence.
+#  3. Callee traversal from every root with followNestedMethods (inner lambdas
+#     are part of the work), bounded; coverage kept per root.
+#  4. Limiter facts per reached call (structural): a call is bounded when its
+#     root->call path passes a lambda passed to a call bound to a limiterFactory
+#     created outside the per-item work and outside any loop that does not also
+#     enclose the fan-out call ("shared"). A limiter created inside the work or
+#     per loop iteration is "perItem" (counts as unbounded). A lambda passed to a
+#     limiter-looking name without a proven factory binding is "wrapped" (never
+#     bounded, never unbounded: review needed).
+#  5. Resource facts per reached call: profile resource matchers (callGlob over
+#     `<receiver>.<name>`, fullNameGlob over Joern's methodFullName). Benign
+#     matchers, limiter invocations and internal (traversed) calls are not
+#     candidates; every other call is an unlisted call for the Jev `resource`
+#     question.
+#  6. Cap facts: the mapped collection expression or its binding mentions
+#     `.slice(` / `take:` -> the Jev `cap` question decides whether it is small
+#     enough.
+#  7. Newness from diff facts first: file added, owning METHOD inside a pure
+#     addition hunk, or no paired base site and a changed site span (new); one
+#     paired base site (LineAnchor pairing) where every head unbounded call was
+#     already unbounded on base (existing) or where some was not (new — and
+#     "worsened", also a finding, when the base site was already an unbounded
+#     resource fan-out and the change adds an unbounded call). Unpaired
+#     question.
+#  8. Jev is called only for sites that need one of the three semantic
+#     questions; answers are kept verbatim. Probabilities < 0.7, missing
+#     answers, incomplete coverage and unresolved shapes route to `uncertain`,
+#     never to `findings` or `clean`.
+#
+# Output `review`: records (every head site, all buckets), findings, uncertain,
+# clean, excluded. Every item value carries `report` (README "bounded-fan-out").
+# The graph holds no project names: resources, benign builtins, limiter
+# factories/hints and excluded paths come from the `matchers` input
+# (rules/profiles/example-monorepo-fan-out.yaml). The only literals are JS/Prisma
+# language shapes named by the rule itself (Promise combinators, map/flatMap,
+# forEach, push/unshift, `.slice(`, `take:`).
+
+schemaVersion: "1"
+name: bounded-fan-out
+
+inputs:
+  repo: { mode: single, type: string }
+  base: { mode: single, type: string }
+  head: { mode: single, type: string }
+  profile:
+    mode: single
+    type:
+      object:
+        required:
+          id: string
+          profileVersion: number
+          unmatchedMeaning: string
+          appliesTo:
+            object:
+              required: { repo: string }
+              optional: { pinnedHead: string, pinnedBase: string }
+          sources:
+            array:
+              object:
+                required: { id: string, kind: string, path: string, claims: { array: string } }
+                optional: { revision: string }
+          matchers:
+            array:
+              object:
+                required: { id: string, kind: string, certainty: string, evidence: { array: string } }
+                optional: { prefix: string, contains: string, suffix: string, callGlob: string, fullNameGlob: string, resource: string, receiverCtor: string, callName: string, disabledUnlessContains: string }
+        optional:
+          judgment:
+            object:
+              optional:
+                model: string
+                combineMode: string
+                maxUnboundedCap: number
+                thresholds:
+                  object:
+                    optional: { finding: number, clean: number }
+                checks:
+                  object:
+                    optional:
+                      callsLlmOrAi: { object: { optional: { enabled: boolean, weight: number } } }
+                      callsHttpOrExternalApi: { object: { optional: { enabled: boolean, weight: number } } }
+                      callsDbOrStore: { object: { optional: { enabled: boolean, weight: number } } }
+                      cap: { object: { optional: { enabled: boolean, weight: number } } }
+                      change: { object: { optional: { enabled: boolean, weight: number } } }
+  matchers:
+    mode: single
+    type:
+      array:
+        object:
+          required: { id: string, kind: string, certainty: string, evidence: { array: string } }
+          optional: { prefix: string, contains: string, suffix: string, callGlob: string, fullNameGlob: string, resource: string, receiverCtor: string, callName: string, disabledUnlessContains: string }
+
+nodes:
+  # --- inputs ------------------------------------------------------------------
+  - { id: repo, type: input, config: { input: repo } }
+  - { id: base, type: input, config: { input: base } }
+  - { id: head, type: input, config: { input: head } }
+  - { id: profile, type: input, config: { input: profile } }
+  - { id: matchers, type: input, config: { input: matchers } }
+
+  # --- git + analyzer artifacts --------------------------------------------------
+  - { id: baseTree, type: git.materialize, config: {} }
+  - { id: headTree, type: git.materialize, config: {} }
+  - { id: diff, type: git.diff, config: {} }
+  - { id: baseGraph, type: analyzer.build, config: { provider: joern } }
+  - { id: headGraph, type: analyzer.build, config: { provider: joern } }
+
+  # --- METHOD records (site owners and per-item work roots) ----------------------
+  - id: headMethods
+    type: query
+    onError: route
+    config:
+      op: select
+      label: METHOD
+      where:
+        op: All
+        operands:
+          - { op: Exists, operands: [ { node: [ source, file ] } ] }
+          - { op: Exists, operands: [ { node: [ fields, isExternal ] } ] }
+          - { op: Equals, operands: [ { node: [ fields, isExternal ] }, { literal: false } ] }
+          - { op: Exists, operands: [ { node: [ fields, name ] } ] }
+          - { op: NotEquals, operands: [ { node: [ fields, name ] }, { literal: ":program" } ] }
+  - id: baseMethods
+    type: query
+    onError: route
+    config:
+      op: select
+      label: METHOD
+      where:
+        op: All
+        operands:
+          - { op: Exists, operands: [ { node: [ source, file ] } ] }
+          - { op: Exists, operands: [ { node: [ fields, isExternal ] } ] }
+          - { op: Equals, operands: [ { node: [ fields, isExternal ] }, { literal: false } ] }
+          - { op: Exists, operands: [ { node: [ fields, name ] } ] }
+          - { op: NotEquals, operands: [ { node: [ fields, name ] }, { literal: ":program" } ] }
+
+  # --- candidate fan-out CALLs (by name only; the shape is decided from facts) -----
+  - id: headSiteCalls
+    type: query
+    onError: route
+    config:
+      op: select
+      label: CALL
+      where:
+        op: All
+        operands:
+          - { op: Exists, operands: [ { node: [ source, file ] } ] }
+          - { op: Exists, operands: [ { node: [ fields, methodId ] } ] }
+          - { op: Exists, operands: [ { node: [ fields, name ] } ] }
+          - { op: In, operands: [ { node: [ fields, name ] }, { literal: [ all, allSettled, any, race, forEach ] } ] }
+  - id: baseSiteCalls
+    type: query
+    onError: route
+    config:
+      op: select
+      label: CALL
+      where:
+        op: All
+        operands:
+          - { op: Exists, operands: [ { node: [ source, file ] } ] }
+          - { op: Exists, operands: [ { node: [ fields, methodId ] } ] }
+          - { op: Exists, operands: [ { node: [ fields, name ] } ] }
+          - { op: In, operands: [ { node: [ fields, name ] }, { literal: [ all, allSettled, any, race, forEach ] } ] }
+
+  # CALL -> owning METHOD (calls owned by :program or external stubs drop out).
+  - { id: headSiteOwners, type: join, onError: route, config: { leftKey: { field: [ fields, methodId ] }, rightKey: { field: [ nodeId ] } } }
+  - { id: baseSiteOwners, type: join, onError: route, config: { leftKey: { field: [ fields, methodId ] }, rightKey: { field: [ nodeId ] } } }
+
+  # --- site seed -------------------------------------------------------------------
+  - id: headSiteSeed
+    type: compose
+    onError: route
+    config:
+      fields:
+        side: { literal: head }
+        siteKey: { op: Join, operands: [ { array: [ { literal: head }, { field: [ left, nodeId ] } ] }, { literal: ":" } ] }
+        call: { field: [ left ] }
+        owner: { field: [ right ] }
+        file: { field: [ right, source, file ] }
+  - id: baseSiteSeed
+    type: compose
+    onError: route
+    config:
+      fields:
+        side: { literal: base }
+        siteKey: { op: Join, operands: [ { array: [ { literal: base }, { field: [ left, nodeId ] } ] }, { literal: ":" } ] }
+        call: { field: [ left ] }
+        owner: { field: [ right ] }
+        file: { field: [ right, source, file ] }
+  - { id: siteSeed, type: union, onError: route, config: { inputs: [ head, base ] } }
+
+  # Profile-derived pattern lists, excluded-path hits and the diff files. `pf` is
+  # computed once per site so per-row operands read plain lists instead of
+  # re-filtering the matchers input.
+  - id: siteFile
+    type: compose
+    onError: route
+    config:
+      fields:
+        side: { field: [ side ] }
+        siteKey: { field: [ siteKey ] }
+        call: { field: [ call ] }
+        owner: { field: [ owner ] }
+        file: { field: [ file ] }
+        diffFilesW: { map: { over: { array: [ { input: diff } ] }, to: { elem: [ files ] } } }
+        pf:
+          object:
+            resourceCallGlobs:
+              map:
+                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: resource } ] }, { op: Exists, operands: [ { elem: [ callGlob ] } ] } ] } } }
+                to: { elem: [ callGlob ] }
+            resourceFullNameGlobs:
+              map:
+                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: resource } ] }, { op: Exists, operands: [ { elem: [ fullNameGlob ] } ] } ] } } }
+                to: { elem: [ fullNameGlob ] }
+            resourceIndex:
+              map:
+                over: { filter: { over: { input: matchers }, where: { op: Equals, operands: [ { elem: [ kind ] }, { literal: resource } ] } } }
+                to:
+                  object:
+                    id: { elem: [ id ] }
+                    resource: { op: If, operands: [ { op: Exists, operands: [ { elem: [ resource ] } ] }, { elem: [ resource ] }, { elem: [ id ] } ] }
+                    glob: { op: If, operands: [ { op: Exists, operands: [ { elem: [ callGlob ] } ] }, { elem: [ callGlob ] }, { op: If, operands: [ { op: Exists, operands: [ { elem: [ fullNameGlob ] } ] }, { elem: [ fullNameGlob ] }, { literal: "" } ] } ] }
+                    certainty: { elem: [ certainty ] }
+            benignCallGlobs:
+              map:
+                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: benign } ] }, { op: Exists, operands: [ { elem: [ callGlob ] } ] } ] } } }
+                to: { elem: [ callGlob ] }
+            benignFullNameGlobs:
+              map:
+                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: benign } ] }, { op: Exists, operands: [ { elem: [ fullNameGlob ] } ] } ] } } }
+                to: { elem: [ fullNameGlob ] }
+            benignReceiverCtors:
+              map:
+                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: benign } ] }, { op: Exists, operands: [ { elem: [ receiverCtor ] } ] }, { op: Not, operands: [ { op: Exists, operands: [ { elem: [ disabledUnlessContains ] } ] } ] } ] } } }
+                to: { elem: [ receiverCtor ] }
+            conditionalBenignCtors:
+              filter:
+                over: { input: matchers }
+                where:
+                  op: All
+                  operands:
+                    - { op: Equals, operands: [ { elem: [ kind ] }, { literal: benign } ] }
+                    - { op: Exists, operands: [ { elem: [ receiverCtor ] } ] }
+                    - { op: Exists, operands: [ { elem: [ disabledUnlessContains ] } ] }
+            limiterFactories:
+              map:
+                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: limiterFactory } ] }, { op: Exists, operands: [ { elem: [ callName ] } ] } ] } } }
+                to: { elem: [ callName ] }
+            limiterHints:
+              map:
+                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: limiterHint } ] }, { op: Exists, operands: [ { elem: [ contains ] } ] } ] } } }
+                to: { elem: [ contains ] }
+        # Out-of-scope path matchers hit by the site file (declared keys ANDed).
+        excludedIds:
+          map:
+            over:
+              filter:
+                over: { input: matchers }
+                where:
+                  op: All
+                  operands:
+                    - { op: Equals, operands: [ { elem: [ kind ] }, { literal: excluded } ] }
+                    - { op: Any, operands: [ { op: Exists, operands: [ { elem: [ prefix ] } ] }, { op: Exists, operands: [ { elem: [ contains ] } ] }, { op: Exists, operands: [ { elem: [ suffix ] } ] } ] }
+                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ prefix ] } ] }, { op: StartsWith, operands: [ { field: [ file ] }, { elem: [ prefix ] } ] }, { literal: true } ] }
+                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ contains ] } ] }, { op: Contains, operands: [ { field: [ file ] }, { elem: [ contains ] } ] }, { literal: true } ] }
+                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ suffix ] } ] }, { op: EndsWith, operands: [ { field: [ file ] }, { elem: [ suffix ] } ] }, { literal: true } ] }
+            to: { elem: [ id ] }
+
+  # The diff row of the site file (head: path; base: oldPath for renames).
+  - id: siteScope
+    type: compose
+    onError: route
+    config:
+      fields:
+        side: { field: [ side ] }
+        siteKey: { field: [ siteKey ] }
+        call: { field: [ call ] }
+        owner: { field: [ owner ] }
+        file: { field: [ file ] }
+        pf: { field: [ pf ] }
+        excludedIds: { field: [ excludedIds ] }
+        diffFiles: { field: [ diffFilesW, 0 ] }
+        fileRows:
+          filter:
+            over: { field: [ diffFilesW, 0 ] }
+            where:
+              op: If
+              operands:
+                - { op: Equals, operands: [ { field: [ side ] }, { literal: head } ] }
+                - { op: Equals, operands: [ { elem: [ path ] }, { field: [ file ] } ] }
+                - op: If
+                  operands:
+                    - { op: All, operands: [ { op: Exists, operands: [ { elem: [ oldPath ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ oldPath ] } ] } ] } ] }
+                    - { op: Equals, operands: [ { elem: [ oldPath ] }, { field: [ file ] } ] }
+                    - { op: Equals, operands: [ { elem: [ path ] }, { field: [ file ] } ] }
+
+  # In scope: head sites whose owning METHOD intersects a head hunk; base sites
+  # in any changed file (pairing candidates).
+  - id: siteScope2
+    type: compose
+    onError: route
+    config:
+      fields:
+        side: { field: [ side ] }
+        siteKey: { field: [ siteKey ] }
+        call: { field: [ call ] }
+        owner: { field: [ owner ] }
+        file: { field: [ file ] }
+        pf: { field: [ pf ] }
+        excludedIds: { field: [ excludedIds ] }
+        diffFiles: { field: [ diffFiles ] }
+        fileDiff: { field: [ fileRows, 0 ] }
+        headPath:
+          op: If
+          operands:
+            - { op: Equals, operands: [ { field: [ side ] }, { literal: head } ] }
+            - { field: [ file ] }
+            - { op: If, operands: [ { op: Exists, operands: [ { field: [ fileRows, 0 ] } ] }, { field: [ fileRows, 0, path ] }, { field: [ file ] } ] }
+        inScope:
+          op: If
+          operands:
+            - { op: Exists, operands: [ { field: [ fileRows, 0 ] } ] }
+            - op: If
+              operands:
+                - { op: Equals, operands: [ { field: [ side ] }, { literal: head } ] }
+                - { op: IntersectsHunks, operands: [ { field: [ owner, source, lineStart ] }, { field: [ owner, source, lineEnd ] }, { field: [ fileRows, 0, hunks ] } ] }
+                - { literal: true }
+            - { literal: false }
+  - { id: siteInScope, type: filter, onError: route, config: { where: { op: Equals, operands: [ { field: [ inScope ] }, { literal: true } ] } } }
+
+  # --- site shape (ownedCalls facts of the owning METHOD) ----------------------------
+  - id: siteShape1
+    type: compose
+    onError: route
+    config:
+      fields:
+        side: { field: [ side ] }
+        siteKey: { field: [ siteKey ] }
+        call: { field: [ call ] }
+        owner: { field: [ owner ] }
+        file: { field: [ file ] }
+        headPath: { field: [ headPath ] }
+        fileDiff: { field: [ fileDiff ] }
+        diffFiles: { field: [ diffFiles ] }
+        pf: { field: [ pf ] }
+        excludedIds: { field: [ excludedIds ] }
+        siteRow: { op: Find, operands: [ { field: [ owner, fields, ownedCalls ] }, { literal: id }, { field: [ call, nodeId ] } ] }
+  - id: siteShape2
+    type: compose
+    onError: route
+    config:
+      fields:
+        side: { field: [ side ] }
+        siteKey: { field: [ siteKey ] }
+        call: { field: [ call ] }
+        owner: { field: [ owner ] }
+        file: { field: [ file ] }
+        headPath: { field: [ headPath ] }
+        fileDiff: { field: [ fileDiff ] }
+        diffFiles: { field: [ diffFiles ] }
+        pf: { field: [ pf ] }
+        excludedIds: { field: [ excludedIds ] }
+        siteRow: { field: [ siteRow ] }
+        callName: { op: If, operands: [ { op: IsNull, operands: [ { field: [ siteRow ] } ] }, { literal: null }, { field: [ siteRow, callName ] } ] }
+        isCombinator:
+          op: If
+          operands:
+            - { op: IsNull, operands: [ { field: [ siteRow ] } ] }
+            - { literal: false }
+            - op: All
+              operands:
+                - { op: Not, operands: [ { op: IsNull, operands: [ { field: [ siteRow, callName ] } ] } ] }
+                - { op: In, operands: [ { field: [ siteRow, callName ] }, { literal: [ all, allSettled, any, race ] } ] }
+                - { op: Not, operands: [ { op: IsNull, operands: [ { field: [ siteRow, receiver ] } ] } ] }
+                - { op: Equals, operands: [ { field: [ siteRow, receiver ] }, { literal: Promise } ] }
+        isForEach:
+          op: If
+          operands:
+            - { op: IsNull, operands: [ { field: [ siteRow ] } ] }
+            - { literal: false }
+            - { op: All, operands: [ { op: Not, operands: [ { op: IsNull, operands: [ { field: [ siteRow, callName ] } ] } ] }, { op: Equals, operands: [ { field: [ siteRow, callName ] }, { literal: forEach } ] } ] }
+        arg0:
+          op: If
+          operands:
+            - { op: IsNull, operands: [ { field: [ siteRow ] } ] }
+            - { literal: null }
+            - { op: If, operands: [ { op: Exists, operands: [ { field: [ siteRow, arguments, 0 ] } ] }, { field: [ siteRow, arguments, 0 ] }, { literal: null } ] }
+        siteLoopIds:
+          op: If
+          operands:
+            - { op: IsNull, operands: [ { field: [ siteRow ] } ] }
+            - { literal: [] }
+            - { map: { over: { field: [ siteRow, loops ] }, to: { elem: [ nodeId ] } } }
+  - id: siteShape3
+    type: compose
+    onError: route
+    config:
+      fields:
+        side: { field: [ side ] }
+        siteKey: { field: [ siteKey ] }
+        call: { field: [ call ] }
+        owner: { field: [ owner ] }
+        file: { field: [ file ] }
+        headPath: { field: [ headPath ] }
+        fileDiff: { field: [ fileDiff ] }
+        diffFiles: { field: [ diffFiles ] }
+        pf: { field: [ pf ] }
+        excludedIds: { field: [ excludedIds ] }
+        siteRow: { field: [ siteRow ] }
+        callName: { field: [ callName ] }
+        isCombinator: { field: [ isCombinator ] }
+        isForEach: { field: [ isForEach ] }
+        arg0: { field: [ arg0 ] }
+        siteLoopIds: { field: [ siteLoopIds ] }
+        # Promise.X(<call>): the argument's own ownedCalls row.
+        argCallRow:
+          op: If
+          operands:
+            - op: All
+              operands:
+                - { op: Not, operands: [ { op: IsNull, operands: [ { field: [ arg0 ] } ] } ] }
+                - { op: Equals, operands: [ { field: [ arg0, kind ] }, { literal: call } ] }
+                - { op: Not, operands: [ { op: IsNull, operands: [ { field: [ arg0, callId ] } ] } ] }
+            - { op: Find, operands: [ { field: [ owner, fields, ownedCalls ] }, { literal: id }, { field: [ arg0, callId ] } ] }
+            - { literal: null }
+        # Promise.X(<ident>) with <ident> bound to a call of the same METHOD.
+        argBoundRow:
+          op: If
+          operands:
+            - op: All
+              operands:
+                - { op: Not, operands: [ { op: IsNull, operands: [ { field: [ arg0 ] } ] } ] }
+                - { op: Equals, operands: [ { field: [ arg0, kind ] }, { literal: identifier } ] }
+                - { op: Exists, operands: [ { field: [ arg0, binding ] } ] }
+                - { op: Not, operands: [ { op: IsNull, operands: [ { field: [ arg0, binding ] } ] } ] }
+                - { op: Not, operands: [ { op: IsNull, operands: [ { field: [ arg0, binding, callId ] } ] } ] }
+            - { op: Find, operands: [ { field: [ owner, fields, ownedCalls ] }, { literal: id }, { field: [ arg0, binding, callId ] } ] }
+            - { literal: null }
+        # <ident>.push|unshift(...) inside a loop of the same METHOD.
+        pushRows:
+          op: If
+          operands:
+            - op: All
+              operands:
+                - { field: [ isCombinator ] }
+                - { op: Not, operands: [ { op: IsNull, operands: [ { field: [ arg0 ] } ] } ] }
+                - { op: Equals, operands: [ { field: [ arg0, kind ] }, { literal: identifier } ] }
+                - { op: Not, operands: [ { op: IsNull, operands: [ { field: [ arg0, code ] } ] } ] }
+            - filter:
+                over: { field: [ owner, fields, ownedCalls ] }
+                where:
+                  op: All
+                  operands:
+                    - { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ callName ] } ] } ] }
+                    - { op: In, operands: [ { elem: [ callName ] }, { literal: [ push, unshift ] } ] }
+                    - { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ receiver ] } ] } ] }
+                    - { op: Equals, operands: [ { elem: [ receiver ] }, { field: [ arg0, code ] } ] }
+                    - { op: Exists, operands: [ { elem: [ loops, 0 ] } ] }
+            - { literal: [] }
+  - id: siteShape4
+    type: compose
+    onError: route
+    config:
+      fields:
+        side: { field: [ side ] }
+        siteKey: { field: [ siteKey ] }
+        call: { field: [ call ] }
+        owner: { field: [ owner ] }
+        file: { field: [ file ] }
+        headPath: { field: [ headPath ] }
+        fileDiff: { field: [ fileDiff ] }
+        diffFiles: { field: [ diffFiles ] }
+        pf: { field: [ pf ] }
+        excludedIds: { field: [ excludedIds ] }
+        siteRow: { field: [ siteRow ] }
+        callName: { field: [ callName ] }
+        isCombinator: { field: [ isCombinator ] }
+        isForEach: { field: [ isForEach ] }
+        arg0: { field: [ arg0 ] }
+        siteLoopIds: { field: [ siteLoopIds ] }
+        mapRow:
+          op: If
+          operands:
+            - op: All
+              operands:
+                - { op: Not, operands: [ { op: IsNull, operands: [ { field: [ argCallRow ] } ] } ] }
+                - { op: Not, operands: [ { op: IsNull, operands: [ { field: [ argCallRow, callName ] } ] } ] }
+                - { op: In, operands: [ { field: [ argCallRow, callName ] }, { literal: [ map, flatMap ] } ] }
+            - { field: [ argCallRow ] }
+            - op: If
+              operands:
+                - op: All
+                  operands:
+                    - { op: Not, operands: [ { op: IsNull, operands: [ { field: [ argBoundRow ] } ] } ] }
+                    - { op: Not, operands: [ { op: IsNull, operands: [ { field: [ argBoundRow, callName ] } ] } ] }
+                    - { op: In, operands: [ { field: [ argBoundRow, callName ] }, { literal: [ map, flatMap ] } ] }
+                - { field: [ argBoundRow ] }
+                - { literal: null }
+        pushed:
+          map:
+            over: { field: [ pushRows ] }
+            to:
+              object:
+                pushId: { elem: [ id ] }
+                pushLine: { elem: [ lineStart ] }
+                arg: { op: If, operands: [ { op: Exists, operands: [ { elem: [ arguments, 0 ] } ] }, { elem: [ arguments, 0 ] }, { literal: null } ] }
+  - id: siteShape5
+    type: compose
+    onError: route
+    config:
+      fields:
+        side: { field: [ side ] }
+        siteKey: { field: [ siteKey ] }
+        call: { field: [ call ] }
+        owner: { field: [ owner ] }
+        file: { field: [ file ] }
+        headPath: { field: [ headPath ] }
+        fileDiff: { field: [ fileDiff ] }
+        diffFiles: { field: [ diffFiles ] }
+        pf: { field: [ pf ] }
+        excludedIds: { field: [ excludedIds ] }
+        siteRow: { field: [ siteRow ] }
+        callName: { field: [ callName ] }
+        isForEach: { field: [ isForEach ] }
+        siteLoopIds: { field: [ siteLoopIds ] }
+        mapRow: { field: [ mapRow ] }
+        kind:
+          op: If
+          operands:
+            - { field: [ isCombinator ] }
+            - op: If
+              operands:
+                - { op: Not, operands: [ { op: IsNull, operands: [ { field: [ mapRow ] } ] } ] }
+                - { literal: map }
+                - op: If
+                  operands:
+                    - { op: Exists, operands: [ { field: [ pushed, 0 ] } ] }
+                    - { literal: accum }
+                    - op: If
+                      operands:
+                        - op: All
+                          operands:
+                            - { op: Not, operands: [ { op: IsNull, operands: [ { field: [ arg0 ] } ] } ] }
+                            - { op: Equals, operands: [ { field: [ arg0, kind ] }, { literal: identifier } ] }
+                            - op: Not
+                              operands:
+                                - { op: All, operands: [ { op: Exists, operands: [ { field: [ arg0, binding ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { field: [ arg0, binding ] } ] } ] } ] }
+                        - { literal: unresolved }
+                        - { literal: notFanOut }
+            - { op: If, operands: [ { field: [ isForEach ] }, { literal: forEach }, { literal: notFanOut } ] }
+        # Each pushed argument resolved to its call row (a call, or an identifier
+        # bound to a call); null when unresolvable.
+        pushedRows:
+          map:
+            over: { field: [ pushed ] }
+            to:
+              object:
+                pushId: { elem: [ pushId ] }
+                pushLine: { elem: [ pushLine ] }
+                row:
+                  op: If
+                  operands:
+                    - { op: IsNull, operands: [ { elem: [ arg ] } ] }
+                    - { literal: null }
+                    - op: If
+                      operands:
+                        - { op: All, operands: [ { op: Equals, operands: [ { elem: [ arg, kind ] }, { literal: call } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ arg, callId ] } ] } ] } ] }
+                        - { op: Find, operands: [ { field: [ owner, fields, ownedCalls ] }, { literal: id }, { elem: [ arg, callId ] } ] }
+                        - op: If
+                          operands:
+                            - op: All
+                              operands:
+                                - { op: Equals, operands: [ { elem: [ arg, kind ] }, { literal: identifier } ] }
+                                - { op: Exists, operands: [ { elem: [ arg, binding ] } ] }
+                                - { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ arg, binding ] } ] } ] }
+                                - { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ arg, binding, callId ] } ] } ] }
+                            - { op: Find, operands: [ { field: [ owner, fields, ownedCalls ] }, { literal: id }, { elem: [ arg, binding, callId ] } ] }
+                            - { literal: null }
+        callbackArg:
+          op: If
+          operands:
+            - { op: All, operands: [ { op: Not, operands: [ { op: IsNull, operands: [ { field: [ mapRow ] } ] } ] }, { op: Exists, operands: [ { field: [ mapRow, arguments, 0 ] } ] } ] }
+            - { field: [ mapRow, arguments, 0 ] }
+            - { op: If, operands: [ { op: All, operands: [ { field: [ isForEach ] }, { op: Not, operands: [ { op: IsNull, operands: [ { field: [ arg0 ] } ] } ] } ] }, { field: [ arg0 ] }, { literal: null } ] }
+        # Collection expression (+ what it is bound to) for the cap exception.
+        capRecv:
+          op: If
+          operands:
+            - { op: Not, operands: [ { op: IsNull, operands: [ { field: [ mapRow ] } ] } ] }
+            - { op: If, operands: [ { op: IsNull, operands: [ { field: [ mapRow, receiver ] } ] }, { literal: "" }, { field: [ mapRow, receiver ] } ] }
+            - op: If
+              operands:
+                - { op: All, operands: [ { field: [ isForEach ] }, { op: Not, operands: [ { op: IsNull, operands: [ { field: [ siteRow, receiver ] } ] } ] } ] }
+                - { field: [ siteRow, receiver ] }
+                - { literal: "" }
+        capBinding:
+          op: If
+          operands:
+            - { op: Not, operands: [ { op: IsNull, operands: [ { field: [ mapRow ] } ] } ] }
+            - op: If
+              operands:
+                - { op: All, operands: [ { op: Exists, operands: [ { field: [ mapRow, receiverBinding ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { field: [ mapRow, receiverBinding ] } ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { field: [ mapRow, receiverBinding, code ] } ] } ] } ] }
+                - { field: [ mapRow, receiverBinding, code ] }
+                - { literal: "" }
+            - op: If
+              operands:
+                - { op: All, operands: [ { field: [ isForEach ] }, { op: Exists, operands: [ { field: [ siteRow, receiverBinding ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { field: [ siteRow, receiverBinding ] } ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { field: [ siteRow, receiverBinding, code ] } ] } ] } ] }
+                - { field: [ siteRow, receiverBinding, code ] }
+                - { literal: "" }
+
+  # Per-item work roots, direct pushed work and site-level facts. Owner record
+  # is dropped here (only the fields later stages read are kept).
+  - id: siteShape6
+    type: compose
+    onError: route
+    config:
+      fields:
+        role: { literal: site }
+        side: { field: [ side ] }
+        siteKey: { field: [ siteKey ] }
+        kind: { field: [ kind ] }
+        file: { field: [ file ] }
+        headPath: { field: [ headPath ] }
+        fileDiff: { field: [ fileDiff ] }
+        diffFiles: { field: [ diffFiles ] }
+        pf: { field: [ pf ] }
+        excludedIds: { field: [ excludedIds ] }
+        callName: { field: [ callName ] }
+        siteLoopIds: { field: [ siteLoopIds ] }
+        siteLine: { field: [ call, source, lineStart ] }
+        siteLineEnd: { field: [ call, source, lineEnd ] }
+        siteCode:
+          op: If
+          operands:
+            - { op: All, operands: [ { op: Exists, operands: [ { field: [ call, fields, code ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { field: [ call, fields, code ] } ] } ] } ] }
+            - { field: [ call, fields, code ] }
+            - { literal: "" }
+        ownerId: { field: [ owner, nodeId ] }
+        ownerFullName: { field: [ owner, fields, fullName ] }
+        ownerStart: { field: [ owner, source, lineStart ] }
+        ownerEnd: { field: [ owner, source, lineEnd ] }
+        # Owner source with '+ N| ' marks on lines changed by this PR (head only;
+        # Jev `change`/`cap` context).
+        annotatedOwner:
+          op: If
+          operands:
+            - op: All
+              operands:
+                - { op: Equals, operands: [ { field: [ side ] }, { literal: head } ] }
+                - { op: Exists, operands: [ { field: [ owner, fields, sourceCode ] } ] }
+                - { op: Not, operands: [ { op: IsNull, operands: [ { field: [ owner, fields, sourceCode ] } ] } ] }
+            - { op: AnnotateLines, operands: [ { field: [ owner, fields, sourceCode ] }, { field: [ owner, source, lineStart ] }, { field: [ fileDiff, hunks ] } ] }
+            - { literal: null }
+        roots:
+          op: If
+          operands:
+            - { op: In, operands: [ { field: [ kind ] }, { literal: [ map, forEach ] } ] }
+            - op: If
+              operands:
+                - { op: All, operands: [ { op: Not, operands: [ { op: IsNull, operands: [ { field: [ callbackArg ] } ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { field: [ callbackArg, callbackMethodId ] } ] } ] } ] }
+                - { array: [ { object: { rootId: { field: [ callbackArg, callbackMethodId ] }, via: { literal: callback }, limiter: { literal: null }, pushLine: { literal: null } } } ] }
+                - { literal: [] }
+            - op: If
+              operands:
+                - { op: Equals, operands: [ { field: [ kind ] }, { literal: accum } ] }
+                - op: Flatten
+                  operands:
+                    - map:
+                        over: { field: [ pushedRows ] }
+                        to:
+                          op: If
+                          operands:
+                            - { op: IsNull, operands: [ { elem: [ row ] } ] }
+                            - { literal: [] }
+                            - op: If
+                              operands:
+                                # limiter invocation: `limit(() => work())`, limit bound to a limiterFactory
+                                - op: All
+                                  operands:
+                                    - { op: Exists, operands: [ { elem: [ row, calleeBinding ] } ] }
+                                    - { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ row, calleeBinding ] } ] } ] }
+                                    - { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ row, calleeBinding, callName ] } ] } ] }
+                                    - { op: In, operands: [ { elem: [ row, calleeBinding, callName ] }, { field: [ pf, limiterFactories ] } ] }
+                                - op: If
+                                  operands:
+                                    - { op: All, operands: [ { op: Exists, operands: [ { elem: [ row, arguments, 0 ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ row, arguments, 0, callbackMethodId ] } ] } ] } ] }
+                                    - { array: [ { object: { rootId: { elem: [ row, arguments, 0, callbackMethodId ] }, via: { literal: limiterLambda }, limiter: { elem: [ row, calleeBinding ] }, pushLine: { elem: [ pushLine ] } } } ] }
+                                    - { literal: [] }
+                                - op: Concat
+                                  operands:
+                                    - map:
+                                        over: { op: Enumerate, operands: [ { op: Concat, operands: [ { elem: [ row, otherCandidateIds ] }, { op: If, operands: [ { op: Exists, operands: [ { elem: [ row, bindingCandidateIds ] } ] }, { elem: [ row, bindingCandidateIds ] }, { literal: [] } ] } ] }, { literal: "" } ] }
+                                        to: { object: { rootId: { elem: [ item ] }, via: { literal: pushedCallee }, limiter: { literal: null }, pushLine: { literal: null } } }
+                                    - map:
+                                        over:
+                                          filter:
+                                            over: { elem: [ row, arguments ] }
+                                            where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: lambda } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ callbackMethodId ] } ] } ] } ] }
+                                        to: { object: { rootId: { elem: [ callbackMethodId ] }, via: { literal: pushedLambda }, limiter: { literal: null }, pushLine: { literal: null } } }
+                - { literal: [] }
+        # Pushed calls that are not limiter invocations are per-item work themselves
+        # (e.g. `promises.push(prisma.x.create(...))`).
+        directWork:
+          op: If
+          operands:
+            - { op: Equals, operands: [ { field: [ kind ] }, { literal: accum } ] }
+            - map:
+                over:
+                  filter:
+                    over: { field: [ pushedRows ] }
+                    where:
+                      op: All
+                      operands:
+                        - { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ row ] } ] } ] }
+                        - op: Not
+                          operands:
+                            - op: All
+                              operands:
+                                - { op: Exists, operands: [ { elem: [ row, calleeBinding ] } ] }
+                                - { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ row, calleeBinding ] } ] } ] }
+                                - { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ row, calleeBinding, callName ] } ] } ] }
+                                - { op: In, operands: [ { elem: [ row, calleeBinding, callName ] }, { field: [ pf, limiterFactories ] } ] }
+                to: { elem: [ row ] }
+            - { literal: [] }
+        unresolvedPushes:
+          op: If
+          operands:
+            - { op: Equals, operands: [ { field: [ kind ] }, { literal: accum } ] }
+            - { map: { over: { filter: { over: { field: [ pushedRows ] }, where: { op: IsNull, operands: [ { elem: [ row ] } ] } } }, to: { elem: [ pushLine ] } } }
+            - { literal: [] }
+        unresolvedCallback:
+          op: All
+          operands:
+            - { op: In, operands: [ { field: [ kind ] }, { literal: [ map, forEach ] } ] }
+            - op: Not
+              operands:
+                - { op: All, operands: [ { op: Not, operands: [ { op: IsNull, operands: [ { field: [ callbackArg ] } ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { field: [ callbackArg, callbackMethodId ] } ] } ] } ] }
+        capEvidence: { object: { collection: { field: [ capRecv ] }, boundTo: { field: [ capBinding ] } } }
+        capVisible:
+          op: ContainsAny
+          operands:
+            - { op: Join, operands: [ { array: [ { field: [ capRecv ] }, { field: [ capBinding ] } ] }, { literal: " " } ] }
+            - { literal: [ ".slice(", "take:", "take :", ".splice(" ] }
+
+  # --- routing before traversal ------------------------------------------------------
+  # Work sites: not path-excluded and a fan-out shape. Head sites that are not
+  # (path-excluded, or notFanOut) are reported under review.excluded.
+  - id: siteRoute
+    type: filter
+    onError: route
+    config:
+      where:
+        op: All
+        operands:
+          - { op: Not, operands: [ { op: Exists, operands: [ { field: [ excludedIds, 0 ] } ] } ] }
+          - { op: NotEquals, operands: [ { field: [ kind ] }, { literal: notFanOut } ] }
+  - { id: headExcludedSites, type: filter, onError: route, config: { where: { op: Equals, operands: [ { field: [ side ] }, { literal: head } ] } } }
+
+  # --- slot explosion: one item per (site, root), at most 8 roots per site ----------
+  - { id: slot1, type: compose, onError: route, config: { fields: { rootKey: { op: Join, operands: [ { array: [ { field: [ siteKey ] }, { literal: "1" } ] }, { literal: ":" } ] }, siteKey: { field: [ siteKey ] }, side: { field: [ side ] }, pf: { field: [ pf ] }, siteLoopIds: { field: [ siteLoopIds ] }, root: { field: [ roots, 0 ] } } } }
+  - { id: slot2, type: compose, onError: route, config: { fields: { rootKey: { op: Join, operands: [ { array: [ { field: [ siteKey ] }, { literal: "2" } ] }, { literal: ":" } ] }, siteKey: { field: [ siteKey ] }, side: { field: [ side ] }, pf: { field: [ pf ] }, siteLoopIds: { field: [ siteLoopIds ] }, root: { field: [ roots, 1 ] } } } }
+  - { id: slot3, type: compose, onError: route, config: { fields: { rootKey: { op: Join, operands: [ { array: [ { field: [ siteKey ] }, { literal: "3" } ] }, { literal: ":" } ] }, siteKey: { field: [ siteKey ] }, side: { field: [ side ] }, pf: { field: [ pf ] }, siteLoopIds: { field: [ siteLoopIds ] }, root: { field: [ roots, 2 ] } } } }
+  - { id: slot4, type: compose, onError: route, config: { fields: { rootKey: { op: Join, operands: [ { array: [ { field: [ siteKey ] }, { literal: "4" } ] }, { literal: ":" } ] }, siteKey: { field: [ siteKey ] }, side: { field: [ side ] }, pf: { field: [ pf ] }, siteLoopIds: { field: [ siteLoopIds ] }, root: { field: [ roots, 3 ] } } } }
+  - { id: slot5, type: compose, onError: route, config: { fields: { rootKey: { op: Join, operands: [ { array: [ { field: [ siteKey ] }, { literal: "5" } ] }, { literal: ":" } ] }, siteKey: { field: [ siteKey ] }, side: { field: [ side ] }, pf: { field: [ pf ] }, siteLoopIds: { field: [ siteLoopIds ] }, root: { field: [ roots, 4 ] } } } }
+  - { id: slot6, type: compose, onError: route, config: { fields: { rootKey: { op: Join, operands: [ { array: [ { field: [ siteKey ] }, { literal: "6" } ] }, { literal: ":" } ] }, siteKey: { field: [ siteKey ] }, side: { field: [ side ] }, pf: { field: [ pf ] }, siteLoopIds: { field: [ siteLoopIds ] }, root: { field: [ roots, 5 ] } } } }
+  - { id: slot7, type: compose, onError: route, config: { fields: { rootKey: { op: Join, operands: [ { array: [ { field: [ siteKey ] }, { literal: "7" } ] }, { literal: ":" } ] }, siteKey: { field: [ siteKey ] }, side: { field: [ side ] }, pf: { field: [ pf ] }, siteLoopIds: { field: [ siteLoopIds ] }, root: { field: [ roots, 6 ] } } } }
+  - { id: slot8, type: compose, onError: route, config: { fields: { rootKey: { op: Join, operands: [ { array: [ { field: [ siteKey ] }, { literal: "8" } ] }, { literal: ":" } ] }, siteKey: { field: [ siteKey ] }, side: { field: [ side ] }, pf: { field: [ pf ] }, siteLoopIds: { field: [ siteLoopIds ] }, root: { field: [ roots, 7 ] } } } }
+  - { id: slotUnion, type: union, onError: route, config: { inputs: [ s1, s2, s3, s4, s5, s6, s7, s8 ] } }
+  - { id: slotPresent, type: filter, onError: route, config: { where: { op: Exists, operands: [ { field: [ root ] } ] } } }
+  - { id: headSlots, type: filter, onError: route, config: { where: { op: Equals, operands: [ { field: [ side ] }, { literal: head } ] } } }
+
+  # Root METHOD records (roots that are not internal METHODs stay unmatched and
+  # surface as missing roots -> incomplete).
+  - { id: headRootJoin, type: join, onError: route, config: { leftKey: { field: [ root, rootId ] }, rightKey: { field: [ nodeId ] } } }
+  - { id: baseRootJoin, type: join, onError: route, config: { leftKey: { field: [ root, rootId ] }, rightKey: { field: [ nodeId ] } } }
+  - id: headRootItems
+    type: compose
+    onError: route
+    config:
+      fields:
+        nodeId: { field: [ right, nodeId ] }
+        label: { field: [ right, label ] }
+        fields: { field: [ right, fields ] }
+        source: { field: [ right, source ] }
+        rootKey: { field: [ left, rootKey ] }
+        siteKey: { field: [ left, siteKey ] }
+        side: { field: [ left, side ] }
+        pf: { field: [ left, pf ] }
+        siteLoopIds: { field: [ left, siteLoopIds ] }
+        via: { field: [ left, root, via ] }
+        limiter: { field: [ left, root, limiter ] }
+        pushLine: { field: [ left, root, pushLine ] }
+  - id: baseRootItems
+    type: compose
+    onError: route
+    config:
+      fields:
+        nodeId: { field: [ right, nodeId ] }
+        label: { field: [ right, label ] }
+        fields: { field: [ right, fields ] }
+        source: { field: [ right, source ] }
+        rootKey: { field: [ left, rootKey ] }
+        siteKey: { field: [ left, siteKey ] }
+        side: { field: [ left, side ] }
+        pf: { field: [ left, pf ] }
+        siteLoopIds: { field: [ left, siteLoopIds ] }
+        via: { field: [ left, root, via ] }
+        limiter: { field: [ left, root, limiter ] }
+        pushLine: { field: [ left, root, pushLine ] }
+
+  # --- per-item work: bounded callee traversal incl. nested lambdas -----------------
+  - id: headWork
+    type: traverse
+    onError: route
+    config: { relation: callee, maxDepth: 5, maxNodesPerRoot: 80, excludeIntrinsicOperatorStubs: true, budgetMode: excludeExternalLeafStubs, followNestedMethods: true, resolveReceiverBindings: true }
+  - id: baseWork
+    type: traverse
+    onError: route
+    config: { relation: callee, maxDepth: 5, maxNodesPerRoot: 80, excludeIntrinsicOperatorStubs: true, budgetMode: excludeExternalLeafStubs, followNestedMethods: true, resolveReceiverBindings: true }
+
+  # Traversal records tagged with their root item (meta.parents[0]) so both
+  # sides can be unioned before the shared member/row stages.
+  - id: headWorkTagged
+    type: compose
+    onError: route
+    config:
+      fields:
+        rootItemId: { meta: [ parents, 0 ] }
+        nodeId: { field: [ nodeId ] }
+        fields: { field: [ fields ] }
+        source: { field: [ source ] }
+        depth: { field: [ depth ] }
+        path: { field: [ path ] }
+  - id: baseWorkTagged
+    type: compose
+    onError: route
+    config:
+      fields:
+        rootItemId: { meta: [ parents, 0 ] }
+        nodeId: { field: [ nodeId ] }
+        fields: { field: [ fields ] }
+        source: { field: [ source ] }
+        depth: { field: [ depth ] }
+        path: { field: [ path ] }
+  - { id: workNodes, type: union, onError: route, config: { inputs: [ head, base ] } }
+
+  # Reached METHOD -> summary + its non-operator call rows, tagged with the
+  # root->member path (for limiter-path checks).
+  - id: memberRows
+    type: compose
+    onError: route
+    config:
+      fields:
+        role: { literal: member }
+        rootItemId: { field: [ rootItemId ] }
+        member:
+          object:
+            nodeId: { field: [ nodeId ] }
+            name: { field: [ fields, name ] }
+            fullName: { field: [ fields, fullName ] }
+            file: { op: If, operands: [ { op: Exists, operands: [ { field: [ source, file ] } ] }, { field: [ source, file ] }, { literal: null } ] }
+            line: { op: If, operands: [ { op: Exists, operands: [ { field: [ source, lineStart ] } ] }, { field: [ source, lineStart ] }, { literal: null } ] }
+            depth: { field: [ depth ] }
+            path: { field: [ path ] }
+            isExternal: { op: If, operands: [ { op: Exists, operands: [ { field: [ fields, isExternal ] } ] }, { field: [ fields, isExternal ] }, { literal: null } ] }
+            passedAs: { op: If, operands: [ { op: Exists, operands: [ { field: [ fields, passedAs ] } ] }, { field: [ fields, passedAs ] }, { literal: null } ] }
+        rows:
+          op: If
+          operands:
+            - { op: Exists, operands: [ { field: [ fields, ownedCalls ] } ] }
+            - map:
+                over:
+                  filter:
+                    over: { field: [ fields, ownedCalls ] }
+                    where:
+                      op: All
+                      operands:
+                        - { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ callName ] } ] } ] }
+                        - { op: Not, operands: [ { op: StartsWith, operands: [ { elem: [ callName ] }, { literal: "<operator" } ] } ] }
+                        - { op: NotEquals, operands: [ { elem: [ callName ] }, { literal: "" } ] }
+                to:
+                  object:
+                    id: { elem: [ id ] }
+                    code: { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] }
+                    file: { op: If, operands: [ { op: IsNull, operands: [ { elem: [ file ] } ] }, { literal: "" }, { elem: [ file ] } ] }
+                    line: { op: If, operands: [ { op: IsNull, operands: [ { elem: [ lineStart ] } ] }, { literal: 0 }, { elem: [ lineStart ] } ] }
+                    callName: { elem: [ callName ] }
+                    receiver: { elem: [ receiver ] }
+                    methodFullName: { elem: [ methodFullName ] }
+                    bindingCandidateIds: { elem: [ bindingCandidateIds ] }
+                    internal: { op: Any, operands: [ { op: Exists, operands: [ { elem: [ otherCandidateIds, 0 ] } ] }, { op: Exists, operands: [ { elem: [ bindingCandidateIds, 0 ] } ] } ] }
+                    calleeFactory: { op: If, operands: [ { op: All, operands: [ { op: Exists, operands: [ { elem: [ calleeBinding ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ calleeBinding ] } ] } ] } ] }, { elem: [ calleeBinding, callName ] }, { literal: null } ] }
+                    receiverCtor: { op: If, operands: [ { op: All, operands: [ { op: Exists, operands: [ { elem: [ receiverBinding ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ receiverBinding ] } ] } ] } ] }, { elem: [ receiverBinding, callName ] }, { literal: null } ] }
+                    receiverCtorCode: { op: If, operands: [ { op: All, operands: [ { op: Exists, operands: [ { elem: [ receiverBinding ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ receiverBinding ] } ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ receiverBinding, code ] } ] } ] } ] }, { elem: [ receiverBinding, code ] }, { literal: null } ] }
+                    path: { field: [ path ] }
+            - { literal: [] }
+
+  # --- root evaluation: root record + coverage + reached members -----------------
+  - { id: headRootCov, type: join, onError: route, config: { leftKey: { meta: [ id ] }, rightKey: { meta: [ parents, 0 ] } } }
+  - { id: baseRootCov, type: join, onError: route, config: { leftKey: { meta: [ id ] }, rightKey: { meta: [ parents, 0 ] } } }
+  - { id: headRootHeads, type: compose, onError: route, config: { fields: { role: { literal: root }, rootItemId: { meta: [ parents, 0 ] }, root: { field: [ left ] }, coverage: { field: [ right ] } } } }
+  - { id: baseRootHeads, type: compose, onError: route, config: { fields: { role: { literal: root }, rootItemId: { meta: [ parents, 0 ] }, root: { field: [ left ] }, coverage: { field: [ right ] } } } }
+  - { id: rootParts, type: union, onError: route, config: { inputs: [ head, base, members ] } }
+  - { id: rootGroups, type: group, onError: route, config: { key: { field: [ rootItemId ] } } }
+  - id: rootEval0
+    type: compose
+    onError: route
+    config:
+      fields:
+        rootHead: { op: Find, operands: [ { map: { over: { field: [ members ] }, to: { elem: [ value ] } } }, { literal: role }, { literal: root } ] }
+        memberVals: { filter: { over: { map: { over: { field: [ members ] }, to: { elem: [ value ] } } }, where: { op: Equals, operands: [ { elem: [ role ] }, { literal: member } ] } } }
+  - id: rootEval1
+    type: compose
+    onError: route
+    config:
+      fields:
+        rootKey: { field: [ rootHead, root, rootKey ] }
+        siteKey: { field: [ rootHead, root, siteKey ] }
+        side: { field: [ rootHead, root, side ] }
+        pf: { field: [ rootHead, root, pf ] }
+        siteLoopIds: { field: [ rootHead, root, siteLoopIds ] }
+        via: { field: [ rootHead, root, via ] }
+        limiter: { field: [ rootHead, root, limiter ] }
+        pushLine: { field: [ rootHead, root, pushLine ] }
+        rootId: { field: [ rootHead, root, nodeId ] }
+        rootFullName: { field: [ rootHead, root, fields, fullName ] }
+        rootFile: { op: If, operands: [ { op: Exists, operands: [ { field: [ rootHead, root, source, file ] } ] }, { field: [ rootHead, root, source, file ] }, { literal: null } ] }
+        rootLine: { op: If, operands: [ { op: Exists, operands: [ { field: [ rootHead, root, source, lineStart ] } ] }, { field: [ rootHead, root, source, lineStart ] }, { literal: null } ] }
+        rootIsAsync: { op: If, operands: [ { op: Exists, operands: [ { field: [ rootHead, root, fields, isAsync ] } ] }, { field: [ rootHead, root, fields, isAsync ] }, { literal: null } ] }
+        coverage:
+          object:
+            emittedNodes: { field: [ rootHead, coverage, emittedNodes ] }
+            budgetedNodes: { field: [ rootHead, coverage, budgetedNodes ] }
+            unexplored: { field: [ rootHead, coverage, unexplored ] }
+            incomplete: { field: [ rootHead, coverage, incomplete ] }
+        memberIds: { op: Concat, operands: [ { array: [ { field: [ rootHead, root, nodeId ] } ] }, { map: { over: { field: [ memberVals ] }, to: { elem: [ member, nodeId ] } } } ] }
+        members: { map: { over: { field: [ memberVals ] }, to: { elem: [ member ] } } }
+        # Root's own call rows (path = [root]) + every reached member's rows.
+        rows:
+          op: Concat
+          operands:
+            - map:
+                over:
+                  filter:
+                    over: { field: [ rootHead, root, fields, ownedCalls ] }
+                    where:
+                      op: All
+                      operands:
+                        - { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ callName ] } ] } ] }
+                        - { op: Not, operands: [ { op: StartsWith, operands: [ { elem: [ callName ] }, { literal: "<operator" } ] } ] }
+                        - { op: NotEquals, operands: [ { elem: [ callName ] }, { literal: "" } ] }
+                to:
+                  object:
+                    id: { elem: [ id ] }
+                    code: { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] }
+                    file: { op: If, operands: [ { op: IsNull, operands: [ { elem: [ file ] } ] }, { literal: "" }, { elem: [ file ] } ] }
+                    line: { op: If, operands: [ { op: IsNull, operands: [ { elem: [ lineStart ] } ] }, { literal: 0 }, { elem: [ lineStart ] } ] }
+                    callName: { elem: [ callName ] }
+                    receiver: { elem: [ receiver ] }
+                    methodFullName: { elem: [ methodFullName ] }
+                    bindingCandidateIds: { elem: [ bindingCandidateIds ] }
+                    internal: { op: Any, operands: [ { op: Exists, operands: [ { elem: [ otherCandidateIds, 0 ] } ] }, { op: Exists, operands: [ { elem: [ bindingCandidateIds, 0 ] } ] } ] }
+                    calleeFactory: { op: If, operands: [ { op: All, operands: [ { op: Exists, operands: [ { elem: [ calleeBinding ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ calleeBinding ] } ] } ] } ] }, { elem: [ calleeBinding, callName ] }, { literal: null } ] }
+                    receiverCtor: { op: If, operands: [ { op: All, operands: [ { op: Exists, operands: [ { elem: [ receiverBinding ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ receiverBinding ] } ] } ] } ] }, { elem: [ receiverBinding, callName ] }, { literal: null } ] }
+                    receiverCtorCode: { op: If, operands: [ { op: All, operands: [ { op: Exists, operands: [ { elem: [ receiverBinding ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ receiverBinding ] } ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ receiverBinding, code ] } ] } ] } ] }, { elem: [ receiverBinding, code ] }, { literal: null } ] }
+                    path: { array: [ { field: [ rootHead, root, nodeId ] } ] }
+            - { op: Flatten, operands: [ { map: { over: { field: [ memberVals ] }, to: { elem: [ rows ] } } } ] }
+
+  # Limiter facts. A root that is itself a limiter-wrapped lambda (accum push)
+  # and every reached lambda passed to a call are classified:
+  #   shared  - callee bound to a limiterFactory call created outside the per-item
+  #             work (binding METHOD not a member) and in no loop that does not
+  #             also enclose the fan-out call;
+  #   perItem - bound to a limiterFactory but not shared;
+  #   hint    - passed to a limiter-looking name with no factory binding.
+  - id: rootEval2
+    type: compose
+    onError: route
+    config:
+      fields:
+        rootKey: { field: [ rootKey ] }
+        siteKey: { field: [ siteKey ] }
+        side: { field: [ side ] }
+        via: { field: [ via ] }
+        limiter: { field: [ limiter ] }
+        pushLine: { field: [ pushLine ] }
+        rootId: { field: [ rootId ] }
+        rootFullName: { field: [ rootFullName ] }
+        rootFile: { field: [ rootFile ] }
+        rootLine: { field: [ rootLine ] }
+        rootIsAsync: { field: [ rootIsAsync ] }
+        coverage: { field: [ coverage ] }
+        members: { field: [ members ] }
+        rows: { field: [ rows ] }
+        rootLimiterStatus:
+          op: If
+          operands:
+            - { op: Equals, operands: [ { field: [ via ] }, { literal: limiterLambda } ] }
+            - op: If
+              operands:
+                - op: All
+                  operands:
+                    - { op: Not, operands: [ { op: IsNull, operands: [ { field: [ limiter ] } ] } ] }
+                    - { op: Not, operands: [ { op: IsNull, operands: [ { field: [ limiter, callName ] } ] } ] }
+                    - { op: In, operands: [ { field: [ limiter, callName ] }, { field: [ pf, limiterFactories ] } ] }
+                - op: If
+                  operands:
+                    - op: All
+                      operands:
+                        - { op: Not, operands: [ { op: In, operands: [ { literal: false }, { map: { over: { field: [ limiter, loops ] }, to: { op: In, operands: [ { elem: [ nodeId ] }, { field: [ siteLoopIds ] } ] } } } ] } ] }
+                        - { op: Not, operands: [ { op: IsNull, operands: [ { field: [ limiter, methodId ] } ] } ] }
+                        - { op: Not, operands: [ { op: In, operands: [ { field: [ limiter, methodId ] }, { field: [ memberIds ] } ] } ] }
+                    - { literal: shared }
+                    - { literal: perItem }
+                - { literal: unproven }
+            - { literal: none }
+        lambdaFacts:
+          map:
+            over: { field: [ members ] }
+            to:
+              object:
+                nodeId: { elem: [ nodeId ] }
+                factory:
+                  op: All
+                  operands:
+                    - { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ passedAs ] } ] } ] }
+                    - { op: Exists, operands: [ { elem: [ passedAs, calleeBinding ] } ] }
+                    - { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ passedAs, calleeBinding ] } ] } ] }
+                    - { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ passedAs, calleeBinding, callName ] } ] } ] }
+                    - { op: In, operands: [ { elem: [ passedAs, calleeBinding, callName ] }, { field: [ pf, limiterFactories ] } ] }
+                shared:
+                  op: All
+                  operands:
+                    - { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ passedAs ] } ] } ] }
+                    - { op: Exists, operands: [ { elem: [ passedAs, calleeBinding ] } ] }
+                    - { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ passedAs, calleeBinding ] } ] } ] }
+                    - { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ passedAs, calleeBinding, callName ] } ] } ] }
+                    - { op: In, operands: [ { elem: [ passedAs, calleeBinding, callName ] }, { field: [ pf, limiterFactories ] } ] }
+                    - { op: Not, operands: [ { op: In, operands: [ { literal: false }, { map: { over: { elem: [ passedAs, calleeBinding, loops ] }, to: { op: In, operands: [ { elem: [ nodeId ] }, { field: [ siteLoopIds ] } ] } } } ] } ] }
+                    - { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ passedAs, calleeBinding, methodId ] } ] } ] }
+                    - { op: Not, operands: [ { op: In, operands: [ { elem: [ passedAs, calleeBinding, methodId ] }, { field: [ memberIds ] } ] } ] }
+                hint:
+                  op: All
+                  operands:
+                    - { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ passedAs ] } ] } ] }
+                    - { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ passedAs, callName ] } ] } ] }
+                    - { op: ContainsAny, operands: [ { elem: [ passedAs, callName ] }, { field: [ pf, limiterHints ] } ] }
+  - id: rootEval3
+    type: compose
+    onError: route
+    config:
+      fields:
+        rootKey: { field: [ rootKey ] }
+        siteKey: { field: [ siteKey ] }
+        side: { field: [ side ] }
+        via: { field: [ via ] }
+        pushLine: { field: [ pushLine ] }
+        rootId: { field: [ rootId ] }
+        rootFullName: { field: [ rootFullName ] }
+        rootFile: { field: [ rootFile ] }
+        rootLine: { field: [ rootLine ] }
+        rootIsAsync: { field: [ rootIsAsync ] }
+        coverage: { field: [ coverage ] }
+        members: { field: [ members ] }
+        rows: { field: [ rows ] }
+        rootLimiterStatus: { field: [ rootLimiterStatus ] }
+        limiterCode: { op: If, operands: [ { op: All, operands: [ { op: Not, operands: [ { op: IsNull, operands: [ { field: [ limiter ] } ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { field: [ limiter, code ] } ] } ] } ] }, { field: [ limiter, code ] }, { literal: null } ] }
+        limitedIds: { map: { over: { filter: { over: { field: [ lambdaFacts ] }, where: { elem: [ shared ] } } }, to: { elem: [ nodeId ] } } }
+        perItemIds: { map: { over: { filter: { over: { field: [ lambdaFacts ] }, where: { op: All, operands: [ { elem: [ factory ] }, { op: Not, operands: [ { elem: [ shared ] } ] } ] } } }, to: { elem: [ nodeId ] } } }
+        wrapperIds: { map: { over: { filter: { over: { field: [ lambdaFacts ] }, where: { op: All, operands: [ { elem: [ hint ] }, { op: Not, operands: [ { elem: [ factory ] } ] } ] } } }, to: { elem: [ nodeId ] } } }
+        # Members whose root->member path passes a shared limiter lambda: anything
+        # left unexplored below them is bounded by that limiter.
+        coveredIds: { map: { over: { filter: { over: { field: [ members ] }, where: { op: Overlaps, operands: [ { elem: [ path ] }, { map: { over: { filter: { over: { field: [ lambdaFacts ] }, where: { elem: [ shared ] } } }, to: { elem: [ nodeId ] } } } ] } } }, to: { elem: [ nodeId ] } } }
+  - id: rootEval4
+    type: compose
+    onError: route
+    config:
+      fields:
+        role: { literal: root }
+        rootKey: { field: [ rootKey ] }
+        siteKey: { field: [ siteKey ] }
+        side: { field: [ side ] }
+        via: { field: [ via ] }
+        pushLine: { field: [ pushLine ] }
+        rootId: { field: [ rootId ] }
+        rootFullName: { field: [ rootFullName ] }
+        rootFile: { field: [ rootFile ] }
+        rootLine: { field: [ rootLine ] }
+        rootIsAsync: { field: [ rootIsAsync ] }
+        # Unexplored frontier that is not below a shared limiter (a shared root
+        # limiter covers the whole root).
+        coverage:
+          object:
+            emittedNodes: { field: [ coverage, emittedNodes ] }
+            budgetedNodes: { field: [ coverage, budgetedNodes ] }
+            providerIncomplete: { field: [ coverage, incomplete ] }
+            unexplored:
+              op: If
+              operands:
+                - { op: Equals, operands: [ { field: [ rootLimiterStatus ] }, { literal: shared } ] }
+                - { literal: [] }
+                - { op: Take, operands: [ { filter: { over: { field: [ coverage, unexplored ] }, where: { op: Not, operands: [ { op: In, operands: [ { elem: [ fromNodeId ] }, { field: [ coveredIds ] } ] } ] } } }, { literal: 10 } ] }
+        rootLimiterStatus: { field: [ rootLimiterStatus ] }
+        limiterCode: { field: [ limiterCode ] }
+        limitedIds: { field: [ limitedIds ] }
+        perItemIds: { field: [ perItemIds ] }
+        wrapperIds: { field: [ wrapperIds ] }
+        members: { op: Take, operands: [ { map: { over: { field: [ members ] }, to: { object: { fullName: { elem: [ fullName ] }, depth: { elem: [ depth ] }, file: { elem: [ file ] }, line: { elem: [ line ] } } } } }, { literal: 40 } ] }
+        rows:
+          map:
+            over: { field: [ rows ] }
+            to:
+              object:
+                id: { elem: [ id ] }
+                code: { elem: [ code ] }
+                file: { elem: [ file ] }
+                line: { elem: [ line ] }
+                callName: { elem: [ callName ] }
+                receiver: { elem: [ receiver ] }
+                methodFullName: { elem: [ methodFullName ] }
+                path: { elem: [ path ] }
+                bindingCandidateIds: { elem: [ bindingCandidateIds ] }
+                internal: { elem: [ internal ] }
+                calleeFactory: { elem: [ calleeFactory ] }
+                receiverCtor: { elem: [ receiverCtor ] }
+                receiverCtorCode: { elem: [ receiverCtorCode ] }
+                sharedLimited: { op: Any, operands: [ { op: Overlaps, operands: [ { elem: [ path ] }, { field: [ limitedIds ] } ] }, { op: Equals, operands: [ { field: [ rootLimiterStatus ] }, { literal: shared } ] } ] }
+                perItemLimited: { op: Any, operands: [ { op: Overlaps, operands: [ { elem: [ path ] }, { field: [ perItemIds ] } ] }, { op: Equals, operands: [ { field: [ rootLimiterStatus ] }, { literal: perItem } ] } ] }
+                wrapped: { op: Any, operands: [ { op: Overlaps, operands: [ { elem: [ path ] }, { field: [ wrapperIds ] } ] }, { op: Equals, operands: [ { field: [ rootLimiterStatus ] }, { literal: unproven } ] } ] }
+
+  # --- site aggregation: site item + its evaluated roots ------------------------------
+  - { id: siteParts, type: union, onError: route, config: { inputs: [ sites, roots ] } }
+  - { id: siteGroups, type: group, onError: route, config: { key: { field: [ siteKey ] } } }
+  - id: siteEval0
+    type: compose
+    onError: route
+    config:
+      fields:
+        site: { op: Find, operands: [ { map: { over: { field: [ members ] }, to: { elem: [ value ] } } }, { literal: role }, { literal: site } ] }
+        roots: { filter: { over: { map: { over: { field: [ members ] }, to: { elem: [ value ] } } }, where: { op: Equals, operands: [ { elem: [ role ] }, { literal: root } ] } } }
+  - id: siteEval1
+    type: compose
+    onError: route
+    config:
+      fields:
+        side: { field: [ site, side ] }
+        siteKey: { field: [ site, siteKey ] }
+        kind: { field: [ site, kind ] }
+        file: { field: [ site, file ] }
+        headPath: { field: [ site, headPath ] }
+        fileDiff: { field: [ site, fileDiff ] }
+        diffFiles: { field: [ site, diffFiles ] }
+        pf: { field: [ site, pf ] }
+        callName: { field: [ site, callName ] }
+        siteLine: { field: [ site, siteLine ] }
+        siteLineEnd: { field: [ site, siteLineEnd ] }
+        siteCode: { field: [ site, siteCode ] }
+        inlineConditionalBenignDisabled:
+          op: In
+          operands:
+            - { literal: true }
+            - map:
+                over: { op: Coalesce, operands: [ { field: [ site, pf, conditionalBenignCtors ] }, { literal: [] } ] }
+                to:
+                  op: All
+                  operands:
+                    - { op: Contains, operands: [ { op: Coalesce, operands: [ { field: [ site, siteCode ] }, { literal: "" } ] }, { op: Join, operands: [ { array: [ { literal: "new " }, { elem: [ receiverCtor ] } ] }, { literal: "" } ] } ] }
+                    - { op: Not, operands: [ { op: Contains, operands: [ { op: Coalesce, operands: [ { field: [ site, siteCode ] }, { literal: "" } ] }, { elem: [ disabledUnlessContains ] } ] } ] }
+
+        ownerFullName: { field: [ site, ownerFullName ] }
+        ownerStart: { field: [ site, ownerStart ] }
+        ownerEnd: { field: [ site, ownerEnd ] }
+        annotatedOwner: { field: [ site, annotatedOwner ] }
+        capEvidence: { field: [ site, capEvidence ] }
+        capVisible: { field: [ site, capVisible ] }
+        unresolvedCallback: { field: [ site, unresolvedCallback ] }
+        unresolvedPushes: { field: [ site, unresolvedPushes ] }
+        rootSummaries:
+          map:
+            over: { field: [ roots ] }
+            to:
+              object:
+                rootKey: { elem: [ rootKey ] }
+                via: { elem: [ via ] }
+                rootFullName: { elem: [ rootFullName ] }
+                rootFile: { elem: [ rootFile ] }
+                rootLine: { elem: [ rootLine ] }
+                rootIsAsync: { elem: [ rootIsAsync ] }
+                rootLimiterStatus: { elem: [ rootLimiterStatus ] }
+                limiterCode: { elem: [ limiterCode ] }
+                coverage: { elem: [ coverage ] }
+                members: { elem: [ members ] }
+        rows:
+          op: Concat
+          operands:
+            - { op: Flatten, operands: [ { map: { over: { field: [ roots ] }, to: { elem: [ rows ] } } } ] }
+            # Pushed calls themselves (owned by the site's METHOD, never under a limiter).
+            - map:
+                over: { field: [ site, directWork ] }
+                to:
+                  object:
+                    id: { elem: [ id ] }
+                    code: { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] }
+                    file: { op: If, operands: [ { op: IsNull, operands: [ { elem: [ file ] } ] }, { literal: "" }, { elem: [ file ] } ] }
+                    line: { op: If, operands: [ { op: IsNull, operands: [ { elem: [ lineStart ] } ] }, { literal: 0 }, { elem: [ lineStart ] } ] }
+                    callName: { elem: [ callName ] }
+                    receiver: { elem: [ receiver ] }
+                    methodFullName: { elem: [ methodFullName ] }
+                    bindingCandidateIds: { elem: [ bindingCandidateIds ] }
+                    internal: { op: Any, operands: [ { op: Exists, operands: [ { elem: [ otherCandidateIds, 0 ] } ] }, { op: Exists, operands: [ { elem: [ bindingCandidateIds, 0 ] } ] } ] }
+                    calleeFactory: { op: If, operands: [ { op: All, operands: [ { op: Exists, operands: [ { elem: [ calleeBinding ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ calleeBinding ] } ] } ] } ] }, { elem: [ calleeBinding, callName ] }, { literal: null } ] }
+                    receiverCtor: { op: If, operands: [ { op: All, operands: [ { op: Exists, operands: [ { elem: [ receiverBinding ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ receiverBinding ] } ] } ] } ] }, { elem: [ receiverBinding, callName ] }, { literal: null } ] }
+                    receiverCtorCode: { op: If, operands: [ { op: All, operands: [ { op: Exists, operands: [ { elem: [ receiverBinding ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ receiverBinding ] } ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ receiverBinding, code ] } ] } ] } ] }, { elem: [ receiverBinding, code ] }, { literal: null } ] }
+                    sharedLimited: { literal: false }
+                    perItemLimited: { literal: false }
+                    wrapped: { literal: false }
+        conditionalBenignIds:
+          op: Flatten
+          operands:
+            - op: Concat
+              operands:
+                - map:
+                    over:
+                      filter:
+                        over:
+                          op: Flatten
+                          operands:
+                            - map:
+                                over: { field: [ roots ] }
+                                to: { elem: [ rows ] }
+                        where:
+                          op: All
+                          operands:
+                            - { op: Exists, operands: [ { elem: [ receiverCtor ] } ] }
+                            - { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ receiverCtor ] } ] } ] }
+                            - { op: In, operands: [ { elem: [ receiverCtor ] }, { map: { over: { op: Coalesce, operands: [ { field: [ site, pf, conditionalBenignCtors ] }, { literal: [] } ] }, to: { elem: [ receiverCtor ] } } } ] }
+                            - op: Not
+                              operands:
+                                - op: ContainsAny
+                                  operands:
+                                    - { op: Coalesce, operands: [ { elem: [ receiverCtorCode ] }, { literal: "" } ] }
+                                    - map:
+                                        over: { array: [ { op: Find, operands: [ { field: [ site, pf, conditionalBenignCtors ] }, { literal: receiverCtor }, { elem: [ receiverCtor ] } ] } ] }
+                                        to: { elem: [ disabledUnlessContains ] }
+                    to: { elem: [ bindingCandidateIds ] }
+                - map:
+                    over:
+                      filter:
+                        over: { field: [ site, directWork ] }
+                        where:
+                          op: All
+                          operands:
+                            - { op: Exists, operands: [ { elem: [ receiverBinding ] } ] }
+                            - { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ receiverBinding ] } ] } ] }
+                            - { op: In, operands: [ { elem: [ receiverBinding, callName ] }, { map: { over: { op: Coalesce, operands: [ { field: [ site, pf, conditionalBenignCtors ] }, { literal: [] } ] }, to: { elem: [ receiverCtor ] } } } ] }
+                            - op: Not
+                              operands:
+                                - op: ContainsAny
+                                  operands:
+                                    - { op: Coalesce, operands: [ { elem: [ receiverBinding, code ] }, { literal: "" } ] }
+                                    - map:
+                                        over: { array: [ { op: Find, operands: [ { field: [ site, pf, conditionalBenignCtors ] }, { literal: receiverCtor }, { elem: [ receiverBinding, callName ] } ] } ] }
+                                        to: { elem: [ disabledUnlessContains ] }
+                    to: { elem: [ bindingCandidateIds ] }
+        expectedRootKeys: { map: { over: { op: Enumerate, operands: [ { field: [ site, roots ] }, { literal: "" } ] }, to: { op: Join, operands: [ { array: [ { field: [ site, siteKey ] }, { elem: [ label ] } ] }, { literal: ":" } ] } } }
+        evaluatedRootKeys: { map: { over: { field: [ roots ] }, to: { elem: [ rootKey ] } } }
+        rootsTruncated: { op: Exists, operands: [ { field: [ site, roots, 8 ] } ] }
+        coverageIncomplete:
+          op: In
+          operands:
+            - { literal: true }
+            - map:
+                over: { field: [ roots ] }
+                to:
+                  op: Any
+                  operands:
+                    - { op: Exists, operands: [ { elem: [ coverage, unexplored, 0 ] } ] }
+        callbackAsync:
+          op: If
+          operands:
+            - { op: All, operands: [ { op: Equals, operands: [ { field: [ site, kind ] }, { literal: forEach } ] }, { op: Exists, operands: [ { field: [ roots, 0 ] } ] } ] }
+            - { field: [ roots, 0, rootIsAsync ] }
+            - { literal: null }
+
+  # Row classification against the profile (strings; null = no match).
+  - id: siteEval2
+    type: compose
+    onError: route
+    config:
+      fields:
+        side: { field: [ side ] }
+        siteKey: { field: [ siteKey ] }
+        kind: { field: [ kind ] }
+        file: { field: [ file ] }
+        headPath: { field: [ headPath ] }
+        fileDiff: { field: [ fileDiff ] }
+        diffFiles: { field: [ diffFiles ] }
+        pf: { field: [ pf ] }
+        callName: { field: [ callName ] }
+        siteLine: { field: [ siteLine ] }
+        siteLineEnd: { field: [ siteLineEnd ] }
+        siteCode: { field: [ siteCode ] }
+        inlineConditionalBenignDisabled: { field: [ inlineConditionalBenignDisabled ] }
+
+        ownerFullName: { field: [ ownerFullName ] }
+        ownerStart: { field: [ ownerStart ] }
+        ownerEnd: { field: [ ownerEnd ] }
+        annotatedOwner: { field: [ annotatedOwner ] }
+        capEvidence: { field: [ capEvidence ] }
+        capVisible: { field: [ capVisible ] }
+        unresolvedCallback: { field: [ unresolvedCallback ] }
+        unresolvedPushes: { field: [ unresolvedPushes ] }
+        rootSummaries: { field: [ rootSummaries ] }
+        rootsTruncated: { field: [ rootsTruncated ] }
+        coverageIncomplete: { field: [ coverageIncomplete ] }
+        callbackAsync: { field: [ callbackAsync ] }
+        conditionalBenignIds: { field: [ conditionalBenignIds ] }
+        missingRoots:
+          map:
+            over: { filter: { over: { op: Enumerate, operands: [ { field: [ expectedRootKeys ] }, { literal: "" } ] }, where: { op: Not, operands: [ { op: In, operands: [ { elem: [ item ] }, { field: [ evaluatedRootKeys ] } ] } ] } } }
+            to: { elem: [ item ] }
+        rows:
+          map:
+            over: { field: [ rows ] }
+            to:
+              object:
+                qualified: { op: If, operands: [ { op: IsNull, operands: [ { elem: [ receiver ] } ] }, { elem: [ callName ] }, { op: Join, operands: [ { array: [ { elem: [ receiver ] }, { elem: [ callName ] } ] }, { literal: "." } ] } ] }
+                code: { elem: [ code ] }
+                file: { elem: [ file ] }
+                line: { elem: [ line ] }
+                path: { elem: [ path ] }
+                bindingCandidateIds: { elem: [ bindingCandidateIds ] }
+                methodFullName: { elem: [ methodFullName ] }
+                receiverCtor: { elem: [ receiverCtor ] }
+                receiverCtorCode: { elem: [ receiverCtorCode ] }
+                disabledSanitizer:
+                  op: Any
+                  operands:
+                    - { field: [ inlineConditionalBenignDisabled ] }
+                    - op: All
+                      operands:
+                        - { op: Exists, operands: [ { elem: [ receiverCtor ] } ] }
+                        - { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ receiverCtor ] } ] } ] }
+                        - { op: In, operands: [ { elem: [ receiverCtor ] }, { map: { over: { op: Coalesce, operands: [ { field: [ pf, conditionalBenignCtors ] }, { literal: [] } ] }, to: { elem: [ receiverCtor ] } } } ] }
+                        - op: Not
+                          operands:
+                            - op: ContainsAny
+                              operands:
+                                - { op: Coalesce, operands: [ { elem: [ receiverCtorCode ] }, { literal: "" } ] }
+                                - map:
+                                    over: { array: [ { op: Find, operands: [ { field: [ pf, conditionalBenignCtors ] }, { literal: receiverCtor }, { elem: [ receiverCtor ] } ] } ] }
+                                    to: { elem: [ disabledUnlessContains ] }
+                    - { op: Overlaps, operands: [ { elem: [ path ] }, { field: [ conditionalBenignIds ] } ] }
+                internal: { elem: [ internal ] }
+                sharedLimited: { elem: [ sharedLimited ] }
+                perItemLimited: { elem: [ perItemLimited ] }
+                wrapped: { elem: [ wrapped ] }
+                resourceGlob:
+                  op: MatchFirst
+                  operands:
+                    - { op: If, operands: [ { op: IsNull, operands: [ { elem: [ receiver ] } ] }, { elem: [ callName ] }, { op: Join, operands: [ { array: [ { elem: [ receiver ] }, { elem: [ callName ] } ] }, { literal: "." } ] } ] }
+                    - { field: [ pf, resourceCallGlobs ] }
+                resourceFullGlob: { op: If, operands: [ { op: IsNull, operands: [ { elem: [ methodFullName ] } ] }, { literal: null }, { op: MatchFirst, operands: [ { elem: [ methodFullName ] }, { field: [ pf, resourceFullNameGlobs ] } ] } ] }
+                benignGlob:
+                  op: MatchFirst
+                  operands:
+                    - { op: If, operands: [ { op: IsNull, operands: [ { elem: [ receiver ] } ] }, { elem: [ callName ] }, { op: Join, operands: [ { array: [ { elem: [ receiver ] }, { elem: [ callName ] } ] }, { literal: "." } ] } ] }
+                    - { field: [ pf, benignCallGlobs ] }
+                benignFullGlob: { op: If, operands: [ { op: IsNull, operands: [ { elem: [ methodFullName ] } ] }, { literal: null }, { op: MatchFirst, operands: [ { elem: [ methodFullName ] }, { field: [ pf, benignFullNameGlobs ] } ] } ] }
+                benignCtor:
+                  op: Any
+                  operands:
+                    - { op: If, operands: [ { op: IsNull, operands: [ { elem: [ receiverCtor ] } ] }, { literal: false }, { op: In, operands: [ { elem: [ receiverCtor ] }, { field: [ pf, benignReceiverCtors ] } ] } ] }
+                limiterInvocation: { op: If, operands: [ { op: IsNull, operands: [ { elem: [ calleeFactory ] } ] }, { literal: false }, { op: In, operands: [ { elem: [ calleeFactory ] }, { field: [ pf, limiterFactories ] } ] } ] }
+
+  # Resource rows (profile resource hit) and unlisted candidate rows (no
+  # resource/benign hit, not a limiter invocation, not a traversed internal call).
+  - id: siteEval3
+    type: compose
+    onError: route
+    config:
+      fields:
+        side: { field: [ side ] }
+        siteKey: { field: [ siteKey ] }
+        kind: { field: [ kind ] }
+        file: { field: [ file ] }
+        headPath: { field: [ headPath ] }
+        fileDiff: { field: [ fileDiff ] }
+        diffFiles: { field: [ diffFiles ] }
+        resourceIndex: { field: [ pf, resourceIndex ] }
+        callName: { field: [ callName ] }
+        siteLine: { field: [ siteLine ] }
+        siteLineEnd: { field: [ siteLineEnd ] }
+        siteCode: { field: [ siteCode ] }
+        ownerFullName: { field: [ ownerFullName ] }
+        ownerStart: { field: [ ownerStart ] }
+        ownerEnd: { field: [ ownerEnd ] }
+        annotatedOwner: { field: [ annotatedOwner ] }
+        capEvidence: { field: [ capEvidence ] }
+        capVisible: { field: [ capVisible ] }
+        unresolvedCallback: { field: [ unresolvedCallback ] }
+        unresolvedPushes: { field: [ unresolvedPushes ] }
+        rootSummaries: { field: [ rootSummaries ] }
+        rootsTruncated: { field: [ rootsTruncated ] }
+        coverageIncomplete: { field: [ coverageIncomplete ] }
+        callbackAsync: { field: [ callbackAsync ] }
+        missingRoots: { field: [ missingRoots ] }
+        resourceRows:
+          map:
+            over:
+              filter:
+                over: { field: [ rows ] }
+                where:
+                  op: All
+                  operands:
+                    - { op: Not, operands: [ { elem: [ disabledSanitizer ] } ] }
+                    - { op: Any, operands: [ { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ resourceGlob ] } ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ resourceFullGlob ] } ] } ] } ] }
+            to:
+              object:
+                qualified: { elem: [ qualified ] }
+                code: { elem: [ code ] }
+                file: { elem: [ file ] }
+                line: { elem: [ line ] }
+                methodFullName: { elem: [ methodFullName ] }
+                sharedLimited: { elem: [ sharedLimited ] }
+                perItemLimited: { elem: [ perItemLimited ] }
+                wrapped: { elem: [ wrapped ] }
+                matcher:
+                  op: Find
+                  operands:
+                    - { field: [ pf, resourceIndex ] }
+                    - { literal: glob }
+                    - { op: If, operands: [ { op: IsNull, operands: [ { elem: [ resourceGlob ] } ] }, { elem: [ resourceFullGlob ] }, { elem: [ resourceGlob ] } ] }
+        candidateRows:
+          map:
+            over:
+              filter:
+                over: { field: [ rows ] }
+                where:
+                  op: All
+                  operands:
+                    - { op: Not, operands: [ { elem: [ disabledSanitizer ] } ] }
+                    - { op: IsNull, operands: [ { elem: [ resourceGlob ] } ] }
+                    - { op: IsNull, operands: [ { elem: [ resourceFullGlob ] } ] }
+                    - { op: IsNull, operands: [ { elem: [ benignGlob ] } ] }
+                    - { op: IsNull, operands: [ { elem: [ benignFullGlob ] } ] }
+                    - { op: Not, operands: [ { elem: [ benignCtor ] } ] }
+                    - { op: Not, operands: [ { elem: [ limiterInvocation ] } ] }
+                    - { op: Not, operands: [ { elem: [ internal ] } ] }
+            to:
+              object:
+                qualified: { elem: [ qualified ] }
+                code: { elem: [ code ] }
+                file: { elem: [ file ] }
+                line: { elem: [ line ] }
+                methodFullName: { elem: [ methodFullName ] }
+                sharedLimited: { elem: [ sharedLimited ] }
+                perItemLimited: { elem: [ perItemLimited ] }
+                wrapped: { elem: [ wrapped ] }
+
+  # Site evaluation (both sides): bounded/unbounded partitions, completeness, pair key.
+  - id: siteEval4
+    type: compose
+    onError: route
+    config:
+      fields:
+        side: { field: [ side ] }
+        siteKey: { field: [ siteKey ] }
+        kind: { field: [ kind ] }
+        headPath: { field: [ headPath ] }
+        fileDiff: { field: [ fileDiff ] }
+        resourceIndex: { field: [ resourceIndex ] }
+        callName: { field: [ callName ] }
+        siteLine: { field: [ siteLine ] }
+        siteLineEnd: { field: [ siteLineEnd ] }
+        siteCode: { field: [ siteCode ] }
+        ownerFullName: { field: [ ownerFullName ] }
+        ownerStart: { field: [ ownerStart ] }
+        ownerEnd: { field: [ ownerEnd ] }
+        annotatedOwner: { field: [ annotatedOwner ] }
+        capEvidence: { field: [ capEvidence ] }
+        capVisible: { field: [ capVisible ] }
+        callbackAsync: { field: [ callbackAsync ] }
+        rootSummaries: { field: [ rootSummaries ] }
+        unlimitedResource: { filter: { over: { field: [ resourceRows ] }, where: { op: All, operands: [ { op: Not, operands: [ { elem: [ sharedLimited ] } ] }, { op: Not, operands: [ { elem: [ wrapped ] } ] } ] } } }
+        wrappedResource: { filter: { over: { field: [ resourceRows ] }, where: { op: All, operands: [ { op: Not, operands: [ { elem: [ sharedLimited ] } ] }, { elem: [ wrapped ] } ] } } }
+        sharedResource: { filter: { over: { field: [ resourceRows ] }, where: { elem: [ sharedLimited ] } } }
+        unlimitedCandidates: { filter: { over: { field: [ candidateRows ] }, where: { op: All, operands: [ { op: Not, operands: [ { elem: [ sharedLimited ] } ] }, { op: Not, operands: [ { elem: [ wrapped ] } ] } ] } } }
+        wrappedCandidates: { filter: { over: { field: [ candidateRows ] }, where: { op: All, operands: [ { op: Not, operands: [ { elem: [ sharedLimited ] } ] }, { elem: [ wrapped ] } ] } } }
+        resourceQ: { map: { over: { filter: { over: { field: [ resourceRows ] }, where: { op: All, operands: [ { op: Not, operands: [ { elem: [ sharedLimited ] } ] }, { op: Not, operands: [ { elem: [ wrapped ] } ] } ] } } }, to: { elem: [ qualified ] } } }
+        candQ: { map: { over: { filter: { over: { field: [ candidateRows ] }, where: { op: All, operands: [ { op: Not, operands: [ { elem: [ sharedLimited ] } ] }, { op: Not, operands: [ { elem: [ wrapped ] } ] } ] } } }, to: { elem: [ qualified ] } } }
+        sharedQ: { map: { over: { filter: { over: { field: [ resourceRows ] }, where: { elem: [ sharedLimited ] } } }, to: { elem: [ qualified ] } } }
+        incompleteReasons:
+          op: Flatten
+          operands:
+            - array:
+                - { op: If, operands: [ { field: [ coverageIncomplete ] }, { literal: [ "탐색 한도 초과(미탐색 callee 존재)" ] }, { literal: [] } ] }
+                - { op: If, operands: [ { op: Exists, operands: [ { field: [ missingRoots, 0 ] } ] }, { literal: [ "per-item 루트 METHOD 일부를 찾지 못함" ] }, { literal: [] } ] }
+                - { op: If, operands: [ { field: [ rootsTruncated ] }, { literal: [ "per-item 루트가 8개를 넘어 일부만 평가" ] }, { literal: [] } ] }
+                - { op: If, operands: [ { field: [ unresolvedCallback ] }, { literal: [ "콜백 METHOD를 정적으로 확인할 수 없음" ] }, { literal: [] } ] }
+                - { op: If, operands: [ { op: Exists, operands: [ { field: [ unresolvedPushes, 0 ] } ] }, { literal: [ "push된 값의 호출을 정적으로 확인할 수 없음" ] }, { literal: [] } ] }
+        pairKey:
+          object:
+            file: { field: [ headPath ] }
+            callName: { field: [ callName ] }
+            anchor: { op: LineAnchor, operands: [ { field: [ diffFiles ] }, { field: [ file ] }, { field: [ siteLine ] }, { field: [ side ] } ] }
+
+  # --- base/head pairing: one head site + every base site sharing its pair key --------
+  - { id: headEvals, type: filter, onError: route, config: { where: { op: Equals, operands: [ { field: [ side ] }, { literal: head } ] } } }
+  - { id: sitePairs, type: join, onError: route, config: { leftKey: { field: [ pairKey ] }, rightKey: { field: [ pairKey ] } } }
+  - id: pairMarks
+    type: compose
+    onError: route
+    config:
+      fields:
+        role: { literal: base }
+        siteKey: { field: [ left, siteKey ] }
+        base:
+          object:
+            siteKey: { field: [ right, siteKey ] }
+            line: { field: [ right, siteLine ] }
+            code: { field: [ right, siteCode ] }
+            kind: { field: [ right, kind ] }
+            resourceQ: { field: [ right, resourceQ ] }
+            unlimitedWorkQ: { op: Concat, operands: [ { field: [ right, resourceQ ] }, { field: [ right, candQ ] } ] }
+            sharedQ: { field: [ right, sharedQ ] }
+  - id: headSiteMarks
+    type: compose
+    onError: route
+    config:
+      fields:
+        role: { literal: head }
+        siteKey: { field: [ siteKey ] }
+        ev:
+          object:
+            siteKey: { field: [ siteKey ] }
+            kind: { field: [ kind ] }
+            headPath: { field: [ headPath ] }
+            fileDiff: { field: [ fileDiff ] }
+            resourceIndex: { field: [ resourceIndex ] }
+            callName: { field: [ callName ] }
+            siteLine: { field: [ siteLine ] }
+            siteLineEnd: { field: [ siteLineEnd ] }
+            siteCode: { field: [ siteCode ] }
+            ownerFullName: { field: [ ownerFullName ] }
+            ownerStart: { field: [ ownerStart ] }
+            ownerEnd: { field: [ ownerEnd ] }
+            annotatedOwner: { field: [ annotatedOwner ] }
+            capEvidence: { field: [ capEvidence ] }
+            capVisible: { field: [ capVisible ] }
+            callbackAsync: { field: [ callbackAsync ] }
+            rootSummaries: { field: [ rootSummaries ] }
+            unlimitedResource: { field: [ unlimitedResource ] }
+            wrappedResource: { field: [ wrappedResource ] }
+            sharedResource: { field: [ sharedResource ] }
+            unlimitedCandidates: { field: [ unlimitedCandidates ] }
+            wrappedCandidates: { field: [ wrappedCandidates ] }
+            resourceQ: { field: [ resourceQ ] }
+            candQ: { field: [ candQ ] }
+            incompleteReasons: { field: [ incompleteReasons ] }
+  - { id: pairParts, type: union, onError: route, config: { inputs: [ heads, bases ] } }
+  - { id: pairGroups, type: group, onError: route, config: { key: { field: [ siteKey ] } } }
+  - id: headPaired
+    type: compose
+    onError: route
+    config:
+      fields:
+        headMark: { op: Find, operands: [ { map: { over: { field: [ members ] }, to: { elem: [ value ] } } }, { literal: role }, { literal: head } ] }
+        baseMatches: { map: { over: { filter: { over: { map: { over: { field: [ members ] }, to: { elem: [ value ] } } }, where: { op: Equals, operands: [ { elem: [ role ] }, { literal: base } ] } } }, to: { elem: [ base ] } } }
+
+  # --- schema cap candidates -----------------------------------------------------------
+  # zod-style `.max(n)` / `.length(n)` calls with a literal bound whose value is an
+  # object-literal property (`propertyKey`) in the head site's file. A property key
+  # that names the fan-out collection (the collection identifier, or a `.key`
+  # member in the collection / its binding) makes the call a cap *candidate*; the
+  # Jev `cap` question decides whether it applies and is small enough.
+  - id: headCapMethods
+    type: query
+    onError: route
+    config:
+      op: select
+      label: METHOD
+      where:
+        op: All
+        operands:
+          - { op: Exists, operands: [ { node: [ source, file ] } ] }
+          - { op: Exists, operands: [ { node: [ fields, ownedCalls ] } ] }
+          - { op: Not, operands: [ { op: IsNull, operands: [ { node: [ fields, ownedCalls ] } ] } ] }
+          - op: In
+            operands:
+              - { literal: true }
+              - map:
+                  over: { node: [ fields, ownedCalls ] }
+                  to:
+                    op: If
+                    operands:
+                      - { op: IsNull, operands: [ { elem: [ callName ] } ] }
+                      - { literal: false }
+                      - { op: In, operands: [ { elem: [ callName ] }, { literal: [ max, length ] } ] }
+  - id: headCapFacts
+    type: compose
+    onError: route
+    config:
+      fields:
+        file: { field: [ source, file ] }
+        caps:
+          map:
+            over:
+              filter:
+                over: { field: [ fields, ownedCalls ] }
+                where:
+                  op: If
+                  operands:
+                    - op: Any
+                      operands:
+                        - { op: IsNull, operands: [ { elem: [ callName ] } ] }
+                        - { op: Not, operands: [ { op: Exists, operands: [ { elem: [ propertyKey ] } ] } ] }
+                        - { op: Not, operands: [ { op: Exists, operands: [ { elem: [ arguments, 0 ] } ] } ] }
+                        - { op: IsNull, operands: [ { elem: [ receiver ] } ] }
+                    - { literal: false }
+                    - op: All
+                      operands:
+                        - { op: In, operands: [ { elem: [ callName ] }, { literal: [ max, length ] } ] }
+                        - { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ propertyKey ] } ] } ] }
+                        - { op: Equals, operands: [ { elem: [ arguments, 0, kind ] }, { literal: literal } ] }
+                        - { op: NotEquals, operands: [ { elem: [ receiver ] }, { literal: Math } ] }
+            to:
+              object:
+                key: { elem: [ propertyKey ] }
+                call: { elem: [ callName ] }
+                bound: { elem: [ arguments, 0, code ] }
+                line: { elem: [ lineStart ] }
+                code: { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] }
+                method: { field: [ fields, fullName ] }
+  - id: headCapPresent
+    type: filter
+    onError: route
+    config: { where: { op: Exists, operands: [ { field: [ caps, 0 ] } ] } }
+  - { id: headCapGroups, type: group, onError: route, config: { key: { field: [ file ] } } }
+  - id: headCapFiles
+    type: compose
+    onError: route
+    config:
+      fields:
+        file: { field: [ key ] }
+        caps: { op: Flatten, operands: [ { map: { over: { field: [ members ] }, to: { elem: [ value, caps ] } } } ] }
+  - id: headCapJoin
+    type: join
+    onError: route
+    config: { leftKey: { field: [ headMark, ev, headPath ] }, rightKey: { field: [ file ] } }
+  - id: headPairedCaps
+    type: compose
+    onError: route
+    config:
+      fields:
+        headMark: { field: [ left, headMark ] }
+        baseMatches: { field: [ left, baseMatches ] }
+        schemaCaps:
+          filter:
+            over: { field: [ right, caps ] }
+            where:
+              op: Any
+              operands:
+                - { op: Equals, operands: [ { field: [ left, headMark, ev, capEvidence, collection ] }, { elem: [ key ] } ] }
+                - op: Contains
+                  operands:
+                    - { op: Join, operands: [ { array: [ { field: [ left, headMark, ev, capEvidence, collection ] }, { field: [ left, headMark, ev, capEvidence, boundTo ] }, { literal: "" } ] }, { literal: " " } ] }
+                    - { op: Join, operands: [ { array: [ { literal: "." }, { elem: [ key ] } ] }, { literal: "" } ] }
+  - id: headPairedNoCaps
+    type: compose
+    onError: route
+    config:
+      fields:
+        headMark: { field: [ headMark ] }
+        baseMatches: { field: [ baseMatches ] }
+        schemaCaps: { literal: [] }
+  - { id: headPairedAll, type: union, onError: route, config: { inputs: [ withCaps, noCaps ] } }
+
+  # --- newness from diff facts ---------------------------------------------------------
+  - id: newness1
+    type: compose
+    onError: route
+    config:
+      fields:
+        ev: { field: [ headMark, ev ] }
+        baseMatches: { field: [ baseMatches ] }
+        schemaCaps: { field: [ schemaCaps ] }
+        fileAdded: { op: Equals, operands: [ { field: [ headMark, ev, fileDiff, status ] }, { literal: added } ] }
+        # The owning METHOD lies entirely inside one pure-addition hunk.
+        ownerPureAdded:
+          op: In
+          operands:
+            - { literal: true }
+            - map:
+                over: { field: [ headMark, ev, fileDiff, hunks ] }
+                to:
+                  op: All
+                  operands:
+                    - { op: Equals, operands: [ { elem: [ oldLines ] }, { literal: 0 } ] }
+                    - { op: LessOrEqual, operands: [ { elem: [ newStart ] }, { field: [ headMark, ev, ownerStart ] } ] }
+                    - { op: Greater, operands: [ { elem: [ newEnd ] }, { field: [ headMark, ev, ownerEnd ] } ] }
+        siteChanged: { op: IntersectsHunks, operands: [ { field: [ headMark, ev, siteLine ] }, { field: [ headMark, ev, siteLineEnd ] }, { field: [ headMark, ev, fileDiff, hunks ] } ] }
+        hasBase: { op: Exists, operands: [ { field: [ baseMatches, 0 ] } ] }
+        manyBase: { op: Exists, operands: [ { field: [ baseMatches, 1 ] } ] }
+        baseUnlimitedQ: { op: Flatten, operands: [ { map: { over: { field: [ baseMatches ] }, to: { elem: [ unlimitedWorkQ ] } } } ] }
+        baseResourceQ: { op: Flatten, operands: [ { map: { over: { field: [ baseMatches ] }, to: { elem: [ resourceQ ] } } } ] }
+  - id: newness2
+    type: compose
+    onError: route
+    config:
+      fields:
+        ev: { field: [ ev ] }
+        baseMatches: { field: [ baseMatches ] }
+        schemaCaps: { field: [ schemaCaps ] }
+        fileAdded: { field: [ fileAdded ] }
+        ownerPureAdded: { field: [ ownerPureAdded ] }
+        siteChanged: { field: [ siteChanged ] }
+        hasBase: { field: [ hasBase ] }
+        manyBase: { field: [ manyBase ] }
+        baseWasViolating: { op: Exists, operands: [ { field: [ baseResourceQ, 0 ] } ] }
+        # Some head unbounded call is not unbounded on the paired base site.
+        resNotInBase: { op: In, operands: [ { literal: false }, { map: { over: { op: Enumerate, operands: [ { field: [ ev, resourceQ ] }, { literal: "" } ] }, to: { op: In, operands: [ { elem: [ item ] }, { field: [ baseUnlimitedQ ] } ] } } } ] }
+        candNotInBase: { op: In, operands: [ { literal: false }, { map: { over: { op: Enumerate, operands: [ { field: [ ev, candQ ] }, { literal: "" } ] }, to: { op: In, operands: [ { elem: [ item ] }, { field: [ baseUnlimitedQ ] } ] } } } ] }
+        pairState:
+          op: If
+          operands:
+            - { op: Any, operands: [ { field: [ fileAdded ] }, { field: [ ownerPureAdded ] } ] }
+            - { literal: new }
+            - op: If
+              operands:
+                - { op: Not, operands: [ { field: [ hasBase ] } ] }
+                - { op: If, operands: [ { field: [ siteChanged ] }, { literal: new }, { literal: undecided } ] }
+                - { op: If, operands: [ { field: [ manyBase ] }, { literal: undecided }, { literal: paired } ] }
+  - id: decide1
+    type: compose
+    onError: route
+    config:
+      fields:
+        ev: { field: [ ev ] }
+        baseMatches: { field: [ baseMatches ] }
+        schemaCaps: { field: [ schemaCaps ] }
+        fileAdded: { field: [ fileAdded ] }
+        ownerPureAdded: { field: [ ownerPureAdded ] }
+        siteChanged: { field: [ siteChanged ] }
+        hasBase: { field: [ hasBase ] }
+        manyBase: { field: [ manyBase ] }
+        baseWasViolating: { field: [ baseWasViolating ] }
+        pairState: { field: [ pairState ] }
+        newnessRes:
+          op: If
+          operands:
+            - { op: Equals, operands: [ { field: [ pairState ] }, { literal: paired } ] }
+            - { op: If, operands: [ { field: [ resNotInBase ] }, { op: If, operands: [ { field: [ baseWasViolating ] }, { literal: worsened }, { literal: new } ] }, { literal: existing } ] }
+            - { field: [ pairState ] }
+        newnessCand:
+          op: If
+          operands:
+            - { op: Equals, operands: [ { field: [ pairState ] }, { literal: paired } ] }
+            - { op: If, operands: [ { field: [ candNotInBase ] }, { op: If, operands: [ { field: [ baseWasViolating ] }, { literal: worsened }, { literal: new } ] }, { literal: existing } ] }
+            - { field: [ pairState ] }
+        established: { op: Exists, operands: [ { field: [ ev, unlimitedResource, 0 ] } ] }
+        hasCandidates: { op: Exists, operands: [ { field: [ ev, unlimitedCandidates, 0 ] } ] }
+        hasWrapped: { op: Any, operands: [ { op: Exists, operands: [ { field: [ ev, wrappedResource, 0 ] } ] }, { op: Exists, operands: [ { field: [ ev, wrappedCandidates, 0 ] } ] } ] }
+        incomplete: { op: Exists, operands: [ { field: [ ev, incompleteReasons, 0 ] } ] }
+        asyncState:
+          op: If
+          operands:
+            - { op: NotEquals, operands: [ { field: [ ev, kind ] }, { literal: forEach } ] }
+            - { literal: n/a }
+            - op: If
+              operands:
+                - { op: IsNull, operands: [ { field: [ ev, callbackAsync ] } ] }
+                - { literal: unknown }
+                - { op: If, operands: [ { field: [ ev, callbackAsync ] }, { literal: async }, { literal: sync } ] }
+  - id: decide2
+    type: compose
+    onError: route
+    config:
+      fields:
+        siteKey: { field: [ ev, siteKey ] }
+        d:
+          object:
+            ev: { field: [ ev ] }
+            baseMatches: { field: [ baseMatches ] }
+            schemaCaps: { field: [ schemaCaps ] }
+            fileAdded: { field: [ fileAdded ] }
+            ownerPureAdded: { field: [ ownerPureAdded ] }
+            siteChanged: { field: [ siteChanged ] }
+            hasBase: { field: [ hasBase ] }
+            manyBase: { field: [ manyBase ] }
+            baseWasViolating: { field: [ baseWasViolating ] }
+            # Head unbounded calls the paired base site did not already run
+            # unbounded (resourceQ + candQ minus base unlimitedWorkQ).
+            addedQ:
+              map:
+                over:
+                  filter:
+                    over: { op: Enumerate, operands: [ { op: Concat, operands: [ { field: [ ev, resourceQ ] }, { field: [ ev, candQ ] } ] }, { literal: "" } ] }
+                    where:
+                      op: Not
+                      operands:
+                        - op: In
+                          operands:
+                            - { elem: [ item ] }
+                            - op: Flatten
+                              operands:
+                                - map: { over: { field: [ baseMatches ] }, to: { elem: [ unlimitedWorkQ ] } }
+                to: { elem: [ item ] }
+            pairState: { field: [ pairState ] }
+            newnessRes: { field: [ newnessRes ] }
+            newnessCand: { field: [ newnessCand ] }
+            established: { field: [ established ] }
+            hasCandidates: { field: [ hasCandidates ] }
+            hasWrapped: { field: [ hasWrapped ] }
+            incomplete: { field: [ incomplete ] }
+            asyncState: { field: [ asyncState ] }
+            eligible: { op: All, operands: [ { op: NotEquals, operands: [ { field: [ ev, kind ] }, { literal: unresolved } ] }, { op: In, operands: [ { field: [ asyncState ] }, { literal: [ n/a, async ] } ] } ] }
+            askResource:
+              op: All
+              operands:
+                - { op: NotEquals, operands: [ { field: [ ev, kind ] }, { literal: unresolved } ] }
+                - { op: In, operands: [ { field: [ asyncState ] }, { literal: [ n/a, async ] } ] }
+                - { op: Any, operands: [ { op: Not, operands: [ { field: [ established ] } ] }, { op: Equals, operands: [ { field: [ newnessCand ] }, { literal: worsened } ] } ] }
+                - { field: [ hasCandidates ] }
+                - { op: NotEquals, operands: [ { field: [ newnessCand ] }, { literal: existing } ] }
+            askCap:
+              op: All
+              operands:
+                - { op: NotEquals, operands: [ { field: [ ev, kind ] }, { literal: unresolved } ] }
+                - { op: In, operands: [ { field: [ asyncState ] }, { literal: [ n/a, async ] } ] }
+                - { op: Any, operands: [ { field: [ ev, capVisible ] }, { op: Exists, operands: [ { field: [ schemaCaps, 0 ] } ] } ] }
+                - { op: Any, operands: [ { field: [ established ] }, { field: [ hasCandidates ] } ] }
+                - { op: NotEquals, operands: [ { op: If, operands: [ { field: [ established ] }, { field: [ newnessRes ] }, { field: [ newnessCand ] } ] }, { literal: existing } ] }
+            askChange:
+              op: All
+              operands:
+                - { op: NotEquals, operands: [ { field: [ ev, kind ] }, { literal: unresolved } ] }
+                - { op: In, operands: [ { field: [ asyncState ] }, { literal: [ n/a, async ] } ] }
+                - op: Any
+                  operands:
+                    - { op: All, operands: [ { field: [ established ] }, { op: Equals, operands: [ { field: [ newnessRes ] }, { literal: undecided } ] } ] }
+                    - { op: All, operands: [ { op: Not, operands: [ { field: [ established ] } ] }, { field: [ hasCandidates ] }, { op: Equals, operands: [ { field: [ newnessCand ] }, { literal: undecided } ] } ] }
+  - id: needJev
+    type: filter
+    onError: route
+    config:
+      where: { op: Any, operands: [ { field: [ d, askResource ] }, { field: [ d, askCap ] }, { field: [ d, askChange ] } ] }
+
+  # --- judgment ---------------------------------------------------------------------
+  # Complete selected site and call spans; the byte budget routes oversized
+  # packets to unjudged instead of silently omitting changed arguments.
+  - id: jevStates
+    type: compose
+    onError: route
+    config:
+      fields:
+        siteKey: { field: [ siteKey ] }
+        rule: { literal: "Bound concurrent fan-out whenever each operation consumes a scarce external resource — DB connections, API rate limits. Cap at or below the most constrained downstream limit and share one limiter per batch." }
+        profile: { map: { over: { array: [ { input: profile } ] }, to: { object: { id: { elem: [ id ] }, repo: { elem: [ appliesTo, repo ] } } } } }
+        asked: { object: { resource: { field: [ d, askResource ] }, cap: { field: [ d, askCap ] }, change: { field: [ d, askChange ] } } }
+        site:
+          object:
+            file: { field: [ d, ev, headPath ] }
+            line: { field: [ d, ev, siteLine ] }
+            kind: { field: [ d, ev, kind ] }
+            code: { field: [ d, ev, siteCode ] }
+            owner: { field: [ d, ev, ownerFullName ] }
+        perItemRoots: { map: { over: { field: [ d, ev, rootSummaries ] }, to: { object: { via: { elem: [ via ] }, method: { elem: [ rootFullName ] }, limiter: { elem: [ rootLimiterStatus ] }, reached: { map: { over: { op: Take, operands: [ { elem: [ members ] }, { literal: 15 } ] }, to: { elem: [ fullName ] } } } } } } }
+        listedResourceCalls: { map: { over: { op: Take, operands: [ { field: [ d, ev, unlimitedResource ] }, { literal: 15 } ] }, to: { object: { call: { elem: [ qualified ] }, resolvedAs: { elem: [ methodFullName ] }, at: { op: Join, operands: [ { array: [ { elem: [ file ] }, { elem: [ line ] } ] }, { literal: ":" } ] } } } } }
+        unlistedCalls: { map: { over: { field: [ d, ev, unlimitedCandidates ] }, to: { object: { call: { elem: [ qualified ] }, resolvedAs: { elem: [ methodFullName ] }, at: { op: Join, operands: [ { array: [ { elem: [ file ] }, { elem: [ line ] } ] }, { literal: ":" } ] }, code: { elem: [ code ] } } } } }
+        listedResources: { map: { over: { field: [ d, ev, resourceIndex ] }, to: { object: { resource: { elem: [ resource ] }, pattern: { elem: [ glob ] } } } } }
+        capEvidence:
+          object:
+            collection: { field: [ d, ev, capEvidence, collection ] }
+            boundTo: { field: [ d, ev, capEvidence, boundTo ] }
+            schemaCaps: { field: [ d, schemaCaps ] }
+        change:
+          object:
+            pairState: { field: [ d, pairState ] }
+            ownerAnnotatedSource: { op: If, operands: [ { field: [ d, askChange ] }, { field: [ d, ev, annotatedOwner ] }, { literal: null } ] }
+            baseSites: { map: { over: { field: [ d, baseMatches ] }, to: { object: { line: { elem: [ line ] }, code: { elem: [ code ] }, unboundedCalls: { elem: [ unlimitedWorkQ ] }, boundedCalls: { elem: [ sharedQ ] } } } } }
+  - id: judge
+    type: jev
+    onError: route
+    retry: { maxAttempts: 3 }
+    config:
+      model: "@cf/cloudflare/clef-flash"
+      maxStateBytes: 45000
+
+      questions:
+        callsLlmOrAi:
+          type: "choice"
+          instructions: "Only when asked.resource is true: inspect unlistedCalls. Decide whether at least one entry invokes an LLM or AI model API call (for example generateObject, generateText, embeddings, or a call passing model/prompt parameters to an AI SDK), even if other entries in unlistedCalls are local helpers. When asked.resource is false answer not_applicable."
+          criteria:
+            yes: "At least one entry in unlistedCalls is an LLM or AI model generation/embedding call (observable from resolvedAs like ai:generateObject/ai:generateText or code passing model/prompt)."
+            no: "No entry in unlistedCalls invokes an LLM or AI model API."
+            unclear: "Cannot tell from unlistedCalls."
+            not_applicable: "asked.resource is false."
+        callsHttpOrExternalApi:
+          type: "choice"
+          instructions: "Only when asked.resource is true: inspect unlistedCalls. Decide whether at least one entry sends an HTTP/network request or calls an external API/cloud service (for example fetchFn(url, { headers, signal }), an HTTP client request, or cloud URL signing/storage API), even if other entries are local helpers like encodeURIComponent or setTimeout. When asked.resource is false answer not_applicable."
+          criteria:
+            yes: "At least one entry in unlistedCalls sends an HTTP/network request or external API/signing call (observable from url/headers/signal arguments, fetchFn/request call, or external service method)."
+            no: "No entry in unlistedCalls sends an HTTP or external API request."
+            unclear: "Cannot tell from unlistedCalls in isolation (e.g. an opaque injected callback with no visible URL/headers/client)."
+            not_applicable: "asked.resource is false."
+        callsDbOrStore:
+          type: "choice"
+          instructions: "Only when asked.resource is true: inspect unlistedCalls. Decide whether at least one entry reads or writes a database, cache, or persistent store (for example Prisma/SQL/Redis/repository save, update, delete, or query). When asked.resource is false answer not_applicable."
+          criteria:
+            yes: "At least one entry in unlistedCalls performs a database, cache, or persistent store read/write."
+            no: "No entry in unlistedCalls performs a database or persistent store operation."
+            unclear: "Cannot tell from unlistedCalls (e.g. an opaque helper method whose implementation is not shown)."
+            not_applicable: "asked.resource is false."
+        cap:
+          type: "choice"
+          instructions: "Only when asked.cap is true: the fan-out's per-item work reaches a scarce resource without a shared limiter, and capEvidence shows the collection being fanned out (collection) and the expression it is bound to (boundTo), e.g. `.slice(0, n)` or a query with `take: n`; capEvidence.schemaCaps lists schema bounds in the same file (`.max(n)`/`.length(n)` with a literal n on an object property `key` whose name matches the collection or a member read in boundTo) - a name-linked candidate, not a proof: first decide whether that schema actually validates the input this collection is built from (e.g. the tool/handler input parsed by that schema), and treat it as no cap when it does not. Decide whether the number of items is provably capped at or below the most constrained downstream limit of the reached resources (listedResourceCalls / unlistedCalls; a Prisma pool is typically 5-10 connections, external APIs have per-second rate limits). When asked.cap is false answer not_applicable."
+          criteria:
+            within_limit: "capEvidence proves a constant upper bound on the items that is at or below the downstream limit — observable as a literal slice/take bound, or a schemaCaps bound on the schema that validates this collection's input, no larger than the pool or rate limit."
+            exceeds_or_unbounded: "The visible bound does not cap this fan-out or is larger than the downstream limit — observable as a slice/take or schemaCaps bound on a different collection/schema, a bound from a variable or config, or a literal above the limit."
+            unclear: "The bound or the downstream limit cannot be read from capEvidence."
+            not_applicable: "asked.cap is false."
+        change:
+          type: "choice"
+          instructions: "Only when asked.change is true: decide whether this pull request introduces the unbounded fan-out at site (or removes/breaks the limiter it had, or moves limiter creation per item), versus the same unbounded fan-out already existing before. change.ownerAnnotatedSource is the head method containing the site: lines prefixed '+ N| ' were changed by this PR, '  N| ' are unchanged. change.baseSites are base-revision fan-out sites near the same place with their unbounded and limiter-bounded calls (empty = none found). When asked.change is false answer not_applicable."
+          criteria:
+            new_or_worsened: "The fan-out or the unbounded per-item call is on '+ N| ' changed lines and baseSites show no equivalent unbounded fan-out (none, or the same calls were limiter-bounded)."
+            existing: "An equivalent unbounded fan-out over the same calls already exists in baseSites or sits on unchanged '  N| ' lines."
+            unclear: "The annotated source and baseSites do not show whether the unbounded fan-out predates this change."
+            not_applicable: "asked.change is false."
+
+  # Judgments back to their site keys, then to the decision facts.
+  - { id: judgedPairs, type: join, onError: route, config: { leftKey: { meta: [ id ] }, rightKey: { meta: [ parents, 0 ] } } }
+  - { id: judgedAnswers, type: compose, onError: route, config: { fields: { siteKey: { field: [ left, siteKey ] }, answers: { field: [ right, answers ] }, usage: { op: If, operands: [ { op: Exists, operands: [ { field: [ right, usage ] } ] }, { field: [ right, usage ] }, { literal: null } ] } } } }
+  - { id: judgedJoin, type: join, onError: route, config: { leftKey: { field: [ siteKey ] }, rightKey: { field: [ siteKey ] } } }
+  - { id: verdictJudged, type: compose, onError: route, config: { fields: { d: { field: [ left, d ] }, answers: { field: [ right, answers ] }, usage: { field: [ right, usage ] }, jevStatus: { literal: judged } } } }
+  - { id: verdictFailed, type: compose, onError: route, config: { fields: { d: { field: [ d ] }, answers: { literal: null }, usage: { literal: null }, jevStatus: { literal: failed } } } }
+  - { id: verdictNoJev, type: compose, onError: route, config: { fields: { d: { field: [ d ] }, answers: { literal: null }, usage: { literal: null }, jevStatus: { literal: notAsked } } } }
+  - { id: verdictIn, type: union, onError: route, config: { inputs: [ judged, failed, notAsked ] } }
+
+  # --- deterministic interpretation ----------------------------------------------------
+  # P(q=c) reads the verbatim answer probability (0 when absent/failed).
+  - id: verdict1
+    type: compose
+    onError: route
+    config:
+      inputs: { profile: single }
+      fields:
+        d: { field: [ d ] }
+        answers: { field: [ answers ] }
+        usage: { field: [ usage ] }
+        jevStatus: { field: [ jevStatus ] }
+        profile: { input: profile }
+        findingThreshold: { op: Coalesce, operands: [ { input: [ profile, judgment, thresholds, finding ] }, { literal: 0.7 } ] }
+        cleanThreshold: { op: Coalesce, operands: [ { input: [ profile, judgment, thresholds, clean ] }, { literal: 0.7 } ] }
+        # Literal nonnegative integer bounds are compared as equal-width decimal
+        # strings; this avoids lexical errors such as treating 10 as below 2.
+        schemaCapExceedsProfileLimit:
+          op: All
+          operands:
+            - { op: Exists, operands: [ { input: [ profile, judgment, maxUnboundedCap ] } ] }
+            - op: In
+              operands:
+                - { literal: true }
+                - map:
+                    over: { op: Coalesce, operands: [ { field: [ d, schemaCaps ] }, { literal: [] } ] }
+                    to:
+                      op: All
+                      operands:
+                        - { op: NotEquals, operands: [ { op: Join, operands: [ { array: [ { elem: [ bound ] } ] }, { literal: "" } ] }, { literal: "" } ] }
+                        - { op: Equals, operands: [ { op: RegexReplace, operands: [ { op: Join, operands: [ { array: [ { elem: [ bound ] } ] }, { literal: "" } ] }, { literal: '^\s*[0-9]{1,16}\s*$' }, { literal: "" } ] }, { literal: "" } ] }
+                        - op: Greater
+                          operands:
+                            - { op: RegexReplace, operands: [ { op: Join, operands: [ { array: [ { literal: "0000000000000000" }, { op: RegexReplace, operands: [ { op: Join, operands: [ { array: [ { elem: [ bound ] } ] }, { literal: "" } ] }, { literal: '^\s*([0-9]+)\s*$' }, { literal: "$1" } ] } ] }, { literal: "" } ] }, { literal: '^.*([0-9]{16})$' }, { literal: "$1" } ] }
+                            - { op: RegexReplace, operands: [ { op: Join, operands: [ { array: [ { literal: "0000000000000000" }, { input: [ profile, judgment, maxUnboundedCap ] } ] }, { literal: "" } ] }, { literal: '^.*([0-9]{16})$' }, { literal: "$1" } ] }
+        explicitCapWithinProfileLimit:
+          op: All
+          operands:
+            - { op: Exists, operands: [ { input: [ profile, judgment, maxUnboundedCap ] } ] }
+            - op: In
+              operands:
+                - { literal: true }
+                - map:
+                    over:
+                      array:
+                        - object:
+                            bound: { op: RegexReplace, operands: [ { op: Coalesce, operands: [ { field: [ d, ev, capEvidence, boundTo ] }, { literal: "" } ] }, { literal: '^[\s\S]*?\.slice\s*\(\s*[0-9]+\s*,\s*([0-9]{1,16})\s*\)[\s\S]*$' }, { literal: "$1" } ] }
+                        - object:
+                            bound: { op: RegexReplace, operands: [ { op: Coalesce, operands: [ { field: [ d, ev, capEvidence, boundTo ] }, { literal: "" } ] }, { literal: '^[\s\S]*?\btake\s*:\s*([0-9]{1,16})\s*(?=[,}])[\s\S]*$' }, { literal: "$1" } ] }
+                    to:
+                      op: All
+                      operands:
+                        - { op: NotEquals, operands: [ { elem: [ bound ] }, { literal: "" } ] }
+                        - { op: Equals, operands: [ { op: RegexReplace, operands: [ { elem: [ bound ] }, { literal: '^[0-9]{1,16}$' }, { literal: "" } ] }, { literal: "" } ] }
+                        - op: LessOrEqual
+                          operands:
+                            - { op: RegexReplace, operands: [ { op: Join, operands: [ { array: [ { literal: "0000000000000000" }, { elem: [ bound ] } ] }, { literal: "" } ] }, { literal: '^.*([0-9]{16})$' }, { literal: "$1" } ] }
+                            - { op: RegexReplace, operands: [ { op: Join, operands: [ { array: [ { literal: "0000000000000000" }, { input: [ profile, judgment, maxUnboundedCap ] } ] }, { literal: "" } ] }, { literal: '^.*([0-9]{16})$' }, { literal: "$1" } ] }
+        pResYes: { op: WeightedScore, operands: [ { array: [ { object: { score: { op: If, operands: [ { op: IsNull, operands: [ { field: [ answers ] } ] }, { literal: 0 }, { op: Coalesce, operands: [ { field: [ answers, callsLlmOrAi, probabilities, yes ] }, { literal: 0 } ] } ] }, weight: { op: Coalesce, operands: [ { input: [ profile, judgment, checks, callsLlmOrAi, weight ] }, { literal: 1 } ] }, enabled: { op: Coalesce, operands: [ { input: [ profile, judgment, checks, callsLlmOrAi, enabled ] }, { literal: true } ] } } }, { object: { score: { op: If, operands: [ { op: IsNull, operands: [ { field: [ answers ] } ] }, { literal: 0 }, { op: Coalesce, operands: [ { field: [ answers, callsHttpOrExternalApi, probabilities, yes ] }, { literal: 0 } ] } ] }, weight: { op: Coalesce, operands: [ { input: [ profile, judgment, checks, callsHttpOrExternalApi, weight ] }, { literal: 1 } ] }, enabled: { op: Coalesce, operands: [ { input: [ profile, judgment, checks, callsHttpOrExternalApi, enabled ] }, { literal: true } ] } } }, { object: { score: { op: If, operands: [ { op: IsNull, operands: [ { field: [ answers ] } ] }, { literal: 0 }, { op: Coalesce, operands: [ { field: [ answers, callsDbOrStore, probabilities, yes ] }, { literal: 0 } ] } ] }, weight: { op: Coalesce, operands: [ { input: [ profile, judgment, checks, callsDbOrStore, weight ] }, { literal: 1 } ] }, enabled: { op: Coalesce, operands: [ { input: [ profile, judgment, checks, callsDbOrStore, enabled ] }, { literal: true } ] } } } ] }, { op: Coalesce, operands: [ { input: [ profile, judgment, combineMode ] }, { literal: max } ] } ] }
+        pResNo: { op: WeightedScore, operands: [ { array: [ { object: { score: { op: If, operands: [ { op: IsNull, operands: [ { field: [ answers ] } ] }, { literal: 0 }, { op: Coalesce, operands: [ { field: [ answers, callsLlmOrAi, probabilities, no ] }, { literal: 0 } ] } ] }, weight: { literal: 1 }, enabled: { op: Coalesce, operands: [ { input: [ profile, judgment, checks, callsLlmOrAi, enabled ] }, { literal: true } ] } } }, { object: { score: { op: If, operands: [ { op: IsNull, operands: [ { field: [ answers ] } ] }, { literal: 0 }, { op: Coalesce, operands: [ { field: [ answers, callsHttpOrExternalApi, probabilities, no ] }, { literal: 0 } ] } ] }, weight: { literal: 1 }, enabled: { op: Coalesce, operands: [ { input: [ profile, judgment, checks, callsHttpOrExternalApi, enabled ] }, { literal: true } ] } } }, { object: { score: { op: If, operands: [ { op: IsNull, operands: [ { field: [ answers ] } ] }, { literal: 0 }, { op: Coalesce, operands: [ { field: [ answers, callsDbOrStore, probabilities, no ] }, { literal: 0 } ] } ] }, weight: { literal: 1 }, enabled: { op: Coalesce, operands: [ { input: [ profile, judgment, checks, callsDbOrStore, enabled ] }, { literal: true } ] } } } ] }, { literal: min } ] }
+        pCapOk: { op: WeightedScore, operands: [ { array: [ { object: { score: { op: If, operands: [ { op: IsNull, operands: [ { field: [ answers ] } ] }, { literal: 0 }, { op: Coalesce, operands: [ { field: [ answers, cap, probabilities, within_limit ] }, { literal: 0 } ] } ] }, weight: { op: Coalesce, operands: [ { input: [ profile, judgment, checks, cap, weight ] }, { literal: 1 } ] }, enabled: { op: Coalesce, operands: [ { input: [ profile, judgment, checks, cap, enabled ] }, { literal: true } ] } } } ] }, { op: Coalesce, operands: [ { input: [ profile, judgment, combineMode ] }, { literal: max } ] } ] }
+        pCapBad: { op: WeightedScore, operands: [ { array: [ { object: { score: { op: If, operands: [ { op: IsNull, operands: [ { field: [ answers ] } ] }, { literal: 0 }, { op: Coalesce, operands: [ { field: [ answers, cap, probabilities, exceeds_or_unbounded ] }, { literal: 0 } ] } ] }, weight: { op: Coalesce, operands: [ { input: [ profile, judgment, checks, cap, weight ] }, { literal: 1 } ] }, enabled: { op: Coalesce, operands: [ { input: [ profile, judgment, checks, cap, enabled ] }, { literal: true } ] } } } ] }, { op: Coalesce, operands: [ { input: [ profile, judgment, combineMode ] }, { literal: max } ] } ] }
+        pNew: { op: WeightedScore, operands: [ { array: [ { object: { score: { op: If, operands: [ { op: IsNull, operands: [ { field: [ answers ] } ] }, { literal: 0 }, { op: Coalesce, operands: [ { field: [ answers, change, probabilities, new_or_worsened ] }, { literal: 0 } ] } ] }, weight: { op: Coalesce, operands: [ { input: [ profile, judgment, checks, change, weight ] }, { literal: 1 } ] }, enabled: { op: Coalesce, operands: [ { input: [ profile, judgment, checks, change, enabled ] }, { literal: true } ] } } } ] }, { op: Coalesce, operands: [ { input: [ profile, judgment, combineMode ] }, { literal: max } ] } ] }
+        pExisting: { op: WeightedScore, operands: [ { array: [ { object: { score: { op: If, operands: [ { op: IsNull, operands: [ { field: [ answers ] } ] }, { literal: 0 }, { op: Coalesce, operands: [ { field: [ answers, change, probabilities, existing ] }, { literal: 0 } ] } ] }, weight: { op: Coalesce, operands: [ { input: [ profile, judgment, checks, change, weight ] }, { literal: 1 } ] }, enabled: { op: Coalesce, operands: [ { input: [ profile, judgment, checks, change, enabled ] }, { literal: true } ] } } } ] }, { op: Coalesce, operands: [ { input: [ profile, judgment, combineMode ] }, { literal: max } ] } ] }
+        resChoice: { op: If, operands: [ { op: IsNull, operands: [ { field: [ answers ] } ] }, { literal: "응답 없음" }, { op: If, operands: [ { op: GreaterOrEqual, operands: [ { op: WeightedScore, operands: [ { array: [ { object: { score: { op: Coalesce, operands: [ { field: [ answers, callsLlmOrAi, probabilities, yes ] }, { literal: 0 } ] }, weight: { op: Coalesce, operands: [ { input: [ profile, judgment, checks, callsLlmOrAi, weight ] }, { literal: 1 } ] }, enabled: { op: Coalesce, operands: [ { input: [ profile, judgment, checks, callsLlmOrAi, enabled ] }, { literal: true } ] } } }, { object: { score: { op: Coalesce, operands: [ { field: [ answers, callsHttpOrExternalApi, probabilities, yes ] }, { literal: 0 } ] }, weight: { op: Coalesce, operands: [ { input: [ profile, judgment, checks, callsHttpOrExternalApi, weight ] }, { literal: 1 } ] }, enabled: { op: Coalesce, operands: [ { input: [ profile, judgment, checks, callsHttpOrExternalApi, enabled ] }, { literal: true } ] } } }, { object: { score: { op: Coalesce, operands: [ { field: [ answers, callsDbOrStore, probabilities, yes ] }, { literal: 0 } ] }, weight: { op: Coalesce, operands: [ { input: [ profile, judgment, checks, callsDbOrStore, weight ] }, { literal: 1 } ] }, enabled: { op: Coalesce, operands: [ { input: [ profile, judgment, checks, callsDbOrStore, enabled ] }, { literal: true } ] } } } ] }, { op: Coalesce, operands: [ { input: [ profile, judgment, combineMode ] }, { literal: max } ] } ] }, { op: Coalesce, operands: [ { input: [ profile, judgment, thresholds, finding ] }, { literal: 0.7 } ] } ] }, { literal: "consumes_scarce" }, { op: If, operands: [ { op: GreaterOrEqual, operands: [ { op: WeightedScore, operands: [ { array: [ { object: { score: { op: Coalesce, operands: [ { field: [ answers, callsLlmOrAi, probabilities, no ] }, { literal: 0 } ] }, weight: { literal: 1 }, enabled: { op: Coalesce, operands: [ { input: [ profile, judgment, checks, callsLlmOrAi, enabled ] }, { literal: true } ] } } }, { object: { score: { op: Coalesce, operands: [ { field: [ answers, callsHttpOrExternalApi, probabilities, no ] }, { literal: 0 } ] }, weight: { literal: 1 }, enabled: { op: Coalesce, operands: [ { input: [ profile, judgment, checks, callsHttpOrExternalApi, enabled ] }, { literal: true } ] } } }, { object: { score: { op: Coalesce, operands: [ { field: [ answers, callsDbOrStore, probabilities, no ] }, { literal: 0 } ] }, weight: { literal: 1 }, enabled: { op: Coalesce, operands: [ { input: [ profile, judgment, checks, callsDbOrStore, enabled ] }, { literal: true } ] } } } ] }, { literal: min } ] }, { op: Coalesce, operands: [ { input: [ profile, judgment, thresholds, clean ] }, { literal: 0.7 } ] } ] }, { literal: "none_scarce" }, { literal: "unclear" } ] } ] } ] }
+        capChoice: { op: If, operands: [ { op: All, operands: [ { op: Not, operands: [ { op: IsNull, operands: [ { field: [ answers ] } ] } ] }, { op: Exists, operands: [ { field: [ answers, cap, choice ] } ] } ] }, { field: [ answers, cap, choice ] }, { literal: "응답 없음" } ] }
+        changeChoice: { op: If, operands: [ { op: All, operands: [ { op: Not, operands: [ { op: IsNull, operands: [ { field: [ answers ] } ] } ] }, { op: Exists, operands: [ { field: [ answers, change, choice ] } ] } ] }, { field: [ answers, change, choice ] }, { literal: "응답 없음" } ] }
+  - id: verdict2
+    type: compose
+    onError: route
+    config:
+      fields:
+        d: { field: [ d ] }
+        answers: { field: [ answers ] }
+        usage: { field: [ usage ] }
+        jevStatus: { field: [ jevStatus ] }
+        findingThreshold: { field: [ findingThreshold ] }
+        cleanThreshold: { field: [ cleanThreshold ] }
+        pResYes: { field: [ pResYes ] }
+        pResNo: { field: [ pResNo ] }
+        pCapOk: { field: [ pCapOk ] }
+        pCapBad: { field: [ pCapBad ] }
+        pNew: { field: [ pNew ] }
+        pExisting: { field: [ pExisting ] }
+        resChoice: { field: [ resChoice ] }
+        capChoice: { field: [ capChoice ] }
+        changeChoice: { field: [ changeChoice ] }
+        schemaCapExceedsProfileLimit: { field: [ schemaCapExceedsProfileLimit ] }
+        explicitCapWithinProfileLimit: { field: [ explicitCapWithinProfileLimit ] }
+        resYes: { op: Any, operands: [ { field: [ d, established ] }, { op: All, operands: [ { field: [ d, askResource ] }, { op: GreaterOrEqual, operands: [ { field: [ pResYes ] }, { field: [ findingThreshold ] } ] } ] } ] }
+        resNo:
+          op: All
+          operands:
+            - { op: Not, operands: [ { field: [ d, established ] } ] }
+            - { op: Any, operands: [ { op: Not, operands: [ { field: [ d, hasCandidates ] } ] }, { op: All, operands: [ { field: [ d, askResource ] }, { op: GreaterOrEqual, operands: [ { field: [ pResNo ] }, { field: [ cleanThreshold ] } ] } ] } ] }
+        capOk:
+          op: All
+          operands:
+            - { op: Not, operands: [ { op: All, operands: [ { field: [ schemaCapExceedsProfileLimit ] }, { op: Not, operands: [ { field: [ explicitCapWithinProfileLimit ] } ] } ] } ] }
+            - { field: [ d, askCap ] }
+            - { op: GreaterOrEqual, operands: [ { field: [ pCapOk ] }, { field: [ cleanThreshold ] } ] }
+        capBad:
+          op: Any
+          operands:
+            - { op: All, operands: [ { field: [ schemaCapExceedsProfileLimit ] }, { op: Not, operands: [ { field: [ explicitCapWithinProfileLimit ] } ] } ] }
+            - { op: Not, operands: [ { field: [ d, askCap ] } ] }
+            - { op: GreaterOrEqual, operands: [ { field: [ pCapBad ] }, { field: [ findingThreshold ] } ] }
+        newRaw: { op: If, operands: [ { field: [ d, established ] }, { field: [ d, newnessRes ] }, { field: [ d, newnessCand ] } ] }
+  - id: verdict3
+    type: compose
+    onError: route
+    config:
+      fields:
+        d: { field: [ d ] }
+        answers: { field: [ answers ] }
+        usage: { field: [ usage ] }
+        jevStatus: { field: [ jevStatus ] }
+        findingThreshold: { field: [ findingThreshold ] }
+        cleanThreshold: { field: [ cleanThreshold ] }
+        pResYes: { field: [ pResYes ] }
+        pCapOk: { field: [ pCapOk ] }
+        pNew: { field: [ pNew ] }
+        pExisting: { field: [ pExisting ] }
+        resChoice: { field: [ resChoice ] }
+        pResNo: { field: [ pResNo ] }
+        capChoice: { field: [ capChoice ] }
+        changeChoice: { field: [ changeChoice ] }
+        resYes: { field: [ resYes ] }
+        resNo: { field: [ resNo ] }
+        capOk: { field: [ capOk ] }
+        capBad: { field: [ capBad ] }
+        newState:
+          op: If
+          operands:
+            - { op: Equals, operands: [ { field: [ newRaw ] }, { literal: undecided } ] }
+            - op: If
+              operands:
+                - { op: All, operands: [ { field: [ d, askChange ] }, { op: GreaterOrEqual, operands: [ { field: [ pNew ] }, { field: [ findingThreshold ] } ] } ] }
+                - { literal: new }
+                - { op: If, operands: [ { op: All, operands: [ { field: [ d, askChange ] }, { op: GreaterOrEqual, operands: [ { field: [ pExisting ] }, { field: [ cleanThreshold ] } ] } ] }, { literal: existing }, { literal: undecided } ] }
+            - op: If
+              operands:
+                - { op: All, operands: [ { op: Equals, operands: [ { field: [ newRaw ] }, { literal: worsened } ] }, { op: NotEquals, operands: [ { field: [ d, newnessRes ] }, { literal: worsened } ] } ] }
+                - op: If
+                  operands:
+                    - { op: GreaterOrEqual, operands: [ { field: [ pResYes ] }, { field: [ findingThreshold ] } ] }
+                    - { literal: worsened }
+                    - { op: If, operands: [ { op: GreaterOrEqual, operands: [ { field: [ pResNo ] }, { field: [ cleanThreshold ] } ] }, { literal: existing }, { literal: undecided } ] }
+                - { field: [ newRaw ] }
+        newVia: { op: If, operands: [ { op: Equals, operands: [ { field: [ newRaw ] }, { literal: undecided } ] }, { literal: jev }, { literal: facts } ] }
+  - id: verdict4
+    type: compose
+    onError: route
+    config:
+      fields:
+        d: { field: [ d ] }
+        answers: { field: [ answers ] }
+        usage: { field: [ usage ] }
+        jevStatus: { field: [ jevStatus ] }
+        pResYes: { field: [ pResYes ] }
+        pCapOk: { field: [ pCapOk ] }
+        pNew: { field: [ pNew ] }
+        pExisting: { field: [ pExisting ] }
+        resChoice: { field: [ resChoice ] }
+        capChoice: { field: [ capChoice ] }
+        changeChoice: { field: [ changeChoice ] }
+        resYes: { field: [ resYes ] }
+        resNo: { field: [ resNo ] }
+        capOk: { field: [ capOk ] }
+        capBad: { field: [ capBad ] }
+        newState: { field: [ newState ] }
+        newVia: { field: [ newVia ] }
+        bucket:
+          op: If
+          operands:
+            - { op: Equals, operands: [ { field: [ d, asyncState ] }, { literal: sync } ] }
+            - { literal: excluded }
+            - op: If
+              operands:
+                - { op: Any, operands: [ { op: Equals, operands: [ { field: [ d, ev, kind ] }, { literal: unresolved } ] }, { op: Equals, operands: [ { field: [ d, asyncState ] }, { literal: unknown } ] } ] }
+                - { literal: uncertain }
+                - op: If
+                  operands:
+                    # Identical unbounded calls already unbounded on the paired base site: not new.
+                    - { op: All, operands: [ { op: Any, operands: [ { field: [ d, established ] }, { field: [ d, hasCandidates ] } ] }, { op: Equals, operands: [ { field: [ newState ] }, { literal: existing } ] }, { op: Equals, operands: [ { field: [ newVia ] }, { literal: facts } ] } ] }
+                    - { literal: clean }
+                    - op: If
+                      operands:
+                        - { field: [ resYes ] }
+                        - op: If
+                          operands:
+                            - { field: [ capOk ] }
+                            - { literal: clean }
+                            - op: If
+                              operands:
+                                - { op: Not, operands: [ { field: [ capBad ] } ] }
+                                - { literal: uncertain }
+                                - op: If
+                                  operands:
+                                    - { op: All, operands: [ { op: In, operands: [ { field: [ newState ] }, { literal: [ new, worsened ] } ] }, { op: Any, operands: [ { op: Not, operands: [ { field: [ d, incomplete ] } ] }, { field: [ d, established ] } ] } ] }
+                                    - { literal: finding }
+                                    - { op: If, operands: [ { op: Equals, operands: [ { field: [ newState ] }, { literal: existing } ] }, { literal: clean }, { literal: uncertain } ] }
+                        - op: If
+                          operands:
+                            - { field: [ resNo ] }
+                            - { op: If, operands: [ { op: Any, operands: [ { field: [ d, incomplete ] }, { field: [ d, hasWrapped ] } ] }, { literal: uncertain }, { literal: clean } ] }
+                            - { literal: uncertain }
+
+  # Report contract (README "bounded-fan-out"): deterministic Korean reasons built
+  # from facts and verbatim answers.
+  - id: verdict
+    type: compose
+    onError: route
+    config:
+      fields:
+        jev: { object: { status: { field: [ jevStatus ] }, usage: { field: [ usage ] } } }
+        facts: { field: [ d ] }
+        report:
+          object:
+            ruleId: { literal: bounded-fan-out }
+            publicReasonCode: { literal: bounded-fan-out }
+            publicParams: { object: { callName: { field: [ d, ev, callName ] } } }
+            bucket:
+              op: If
+              operands:
+                - { op: All, operands: [ { op: Equals, operands: [ { field: [ jevStatus ] }, { literal: failed } ] }, { op: NotEquals, operands: [ { field: [ bucket ] }, { literal: finding } ] } ] }
+                - { literal: unjudged }
+                - { field: [ bucket ] }
+            file: { field: [ d, ev, headPath ] }
+            lineStart: { field: [ d, ev, siteLine ] }
+            lineEnd: { field: [ d, ev, siteLineEnd ] }
+            subject: { field: [ d, ev, ownerFullName ] }
+            siteCode: { field: [ d, ev, siteCode ] }
+            clause: { literal: A }
+            reasons:
+              op: Flatten
+              operands:
+                - array:
+                    - array:
+                        - op: Join
+                          operands:
+                            - array:
+                                - { literal: "fan-out 형태: " }
+                                - op: If
+                                  operands:
+                                    - { op: Equals, operands: [ { field: [ d, ev, kind ] }, { literal: map } ] }
+                                    - { literal: "Promise 결합자가 컬렉션.map/flatMap(콜백)의 결과를 동시에 실행" }
+                                    - op: If
+                                      operands:
+                                        - { op: Equals, operands: [ { field: [ d, ev, kind ] }, { literal: accum } ] }
+                                        - { literal: "루프 안에서 push한 promise 배열을 Promise 결합자로 동시에 실행" }
+                                        - op: If
+                                          operands:
+                                            - { op: Equals, operands: [ { field: [ d, ev, kind ] }, { literal: forEach } ] }
+                                            - { literal: "컬렉션.forEach(콜백)" }
+                                            - { literal: "Promise 결합자 인자 배열의 출처를 정적으로 확인할 수 없음" }
+                            - { literal: "" }
+                    - { op: If, operands: [ { op: Equals, operands: [ { field: [ d, asyncState ] }, { literal: sync } ] }, { literal: [ "forEach 콜백이 async가 아니므로 동시 fan-out이 아님" ] }, { literal: [] } ] }
+                    - { op: If, operands: [ { op: Equals, operands: [ { field: [ d, asyncState ] }, { literal: unknown } ] }, { literal: [ "forEach 콜백의 async 여부를 확인할 수 없음" ] }, { literal: [] } ] }
+                    - map:
+                        over: { op: Take, operands: [ { field: [ d, ev, unlimitedResource ] }, { literal: 6 } ] }
+                        to:
+                          op: Join
+                          operands:
+                            - array:
+                                - { literal: "콜백이 " }
+                                - { elem: [ qualified ] }
+                                - { literal: " 에 도달 (자원: " }
+                                - { op: If, operands: [ { op: IsNull, operands: [ { elem: [ matcher ] } ] }, { literal: "?" }, { elem: [ matcher, resource ] } ] }
+                                - { op: If, operands: [ { elem: [ perItemLimited ] }, { literal: ", limiter가 항목/반복마다 생성되어 공유되지 않음)" }, { literal: ", limiter 없음)" } ] }
+                            - { literal: "" }
+                    - { op: If, operands: [ { op: Exists, operands: [ { field: [ d, ev, sharedResource, 0 ] } ] }, { array: [ { op: Join, operands: [ { array: [ { literal: "공유 limiter 경유(제한됨): " }, { op: Join, operands: [ { map: { over: { op: Take, operands: [ { field: [ d, ev, sharedResource ] }, { literal: 6 } ] }, to: { elem: [ qualified ] } } }, { literal: ", " } ] } ] }, { literal: "" } ] } ] }, { literal: [] } ] }
+                    - { op: If, operands: [ { field: [ d, hasWrapped ] }, { array: [ { op: Join, operands: [ { array: [ { literal: "limiter로 보이지만 공유 여부를 증명할 수 없는 래퍼 경유: " }, { op: Join, operands: [ { map: { over: { op: Take, operands: [ { op: Concat, operands: [ { field: [ d, ev, wrappedResource ] }, { field: [ d, ev, wrappedCandidates ] } ] }, { literal: 6 } ] }, to: { elem: [ qualified ] } } }, { literal: ", " } ] } ] }, { literal: "" } ] } ] }, { literal: [] } ] }
+                    - { op: If, operands: [ { op: All, operands: [ { field: [ d, hasCandidates ] }, { op: NotEquals, operands: [ { field: [ d, asyncState ] }, { literal: sync } ] } ] }, { array: [ { op: Join, operands: [ { array: [ { literal: "자원 목록에 없는 무제한 호출: " }, { op: Join, operands: [ { map: { over: { op: Take, operands: [ { field: [ d, ev, unlimitedCandidates ] }, { literal: 6 } ] }, to: { elem: [ qualified ] } } }, { literal: ", " } ] } ] }, { literal: "" } ] } ] }, { literal: [] } ] }
+                    - { op: If, operands: [ { field: [ d, askResource ] }, { array: [ { op: Join, operands: [ { array: [ { literal: "Jev resource 판정: " }, { field: [ resChoice ] }, { literal: " (consumes_scarce=" }, { field: [ pResYes ] }, { literal: ")" } ] }, { literal: "" } ] } ] }, { literal: [] } ] }
+                    - { op: If, operands: [ { field: [ d, ev, capVisible ] }, { array: [ { op: Join, operands: [ { array: [ { literal: "대상 수 상한 증거: " }, { field: [ d, ev, capEvidence, collection ] }, { literal: " / " }, { field: [ d, ev, capEvidence, boundTo ] } ] }, { literal: "" } ] } ] }, { literal: [] } ] }
+                    - map:
+                        over: { op: Take, operands: [ { field: [ d, schemaCaps ] }, { literal: 4 } ] }
+                        to: { op: Join, operands: [ { array: [ { literal: "스키마 상한 후보: " }, { elem: [ key ] }, { literal: " ." }, { elem: [ call ] }, { literal: "(" }, { elem: [ bound ] }, { literal: ") @ " }, { field: [ d, ev, headPath ] }, { literal: ":" }, { elem: [ line ] } ] }, { literal: "" } ] }
+                    - { op: If, operands: [ { field: [ d, askCap ] }, { array: [ { op: Join, operands: [ { array: [ { literal: "Jev cap 판정: " }, { field: [ capChoice ] }, { literal: " (within_limit=" }, { field: [ pCapOk ] }, { literal: ")" } ] }, { literal: "" } ] } ] }, { literal: [] } ] }
+                    - { op: If, operands: [ { field: [ resNo ] }, { literal: [ "per-item 작업에서 공유 limiter 없이 희소 자원에 도달하는 호출이 없음" ] }, { literal: [] } ] }
+                    - op: If
+                      operands:
+                        - { op: All, operands: [ { op: NotEquals, operands: [ { field: [ d, asyncState ] }, { literal: sync } ] }, { op: Any, operands: [ { field: [ resYes ] }, { field: [ d, askChange ] }, { op: All, operands: [ { op: Any, operands: [ { field: [ d, established ] }, { field: [ d, hasCandidates ] } ] }, { op: Equals, operands: [ { field: [ newState ] }, { literal: existing } ] } ] } ] } ] }
+                        - array:
+                            - op: If
+                              operands:
+                                - { field: [ d, fileAdded ] }
+                                - { literal: "신규: 파일이 이 PR에서 추가됨" }
+                                - op: If
+                                  operands:
+                                    - { field: [ d, ownerPureAdded ] }
+                                    - { literal: "신규: 소유 메서드 전체가 추가 hunk 안에 있음" }
+                                    - op: If
+                                      operands:
+                                        - { op: Equals, operands: [ { field: [ newState ] }, { literal: existing } ] }
+                                        - { op: If, operands: [ { op: Equals, operands: [ { field: [ newVia ] }, { literal: jev } ] }, { literal: "기존 위반: Jev change 판정이 기존(existing)" }, { literal: "기존 위반: base 대응 site에서도 같은 호출이 limiter 없이 실행됨" } ] }
+                                        - op: If
+                                          operands:
+                                            - { op: Equals, operands: [ { field: [ newState ] }, { literal: worsened } ] }
+                                            - { op: Join, operands: [ { array: [ { literal: "base에서 이미 무제한이던 fan-out에 이 변경이 새 무제한 호출 추가: " }, { op: Join, operands: [ { op: Take, operands: [ { field: [ d, addedQ ] }, { literal: 6 } ] }, { literal: ", " } ] } ] }, { literal: "" } ] }
+                                            - op: If
+                                              operands:
+                                                - { op: Equals, operands: [ { field: [ newState ] }, { literal: new } ] }
+                                                - op: If
+                                                  operands:
+                                                    - { op: Equals, operands: [ { field: [ newVia ] }, { literal: jev } ] }
+                                                    - { literal: "신규: Jev change 판정이 new_or_worsened" }
+                                                    - { op: If, operands: [ { field: [ d, hasBase ] }, { literal: "신규: base 대응 site에서는 해당 호출이 limiter를 거치거나 없었음 (limiter 제거/변경)" }, { literal: "신규: base에 대응 site가 없고 site 코드가 변경됨" } ] }
+                                                - { op: Join, operands: [ { array: [ { literal: "신규 여부 판단 불가 (Jev change: " }, { field: [ changeChoice ] }, { literal: ")" } ] }, { literal: "" } ] }
+                        - { literal: [] }
+                    - { op: If, operands: [ { field: [ d, incomplete ] }, { array: [ { op: Join, operands: [ { array: [ { literal: "근거 불완전: " }, { op: Join, operands: [ { field: [ d, ev, incompleteReasons ] }, { literal: ", " } ] } ] }, { literal: "" } ] } ] }, { literal: [] } ] }
+                    - { op: If, operands: [ { op: Equals, operands: [ { field: [ jevStatus ] }, { literal: failed } ] }, { literal: [ "Jev 판정 실패: 의미 질문에 답이 없어 검토 필요" ] }, { literal: [] } ] }
+            evidence:
+              array:
+                - { object: { label: { literal: "fan-out site" }, text: { op: Join, operands: [ { array: [ { field: [ d, ev, headPath ] }, { literal: ":" }, { field: [ d, ev, siteLine ] }, { literal: " kind=" }, { field: [ d, ev, kind ] } ] }, { literal: "" } ] } } }
+                - { object: { label: { literal: "per-item 루트" }, text: { op: Join, operands: [ { map: { over: { field: [ d, ev, rootSummaries ] }, to: { op: Join, operands: [ { array: [ { elem: [ via ] }, { literal: " → " }, { elem: [ rootFullName ] }, { literal: " (limiter: " }, { elem: [ rootLimiterStatus ] }, { literal: ")" } ] }, { literal: "" } ] } } }, { literal: "\n" } ] } } }
+                - { object: { label: { literal: "무제한 자원 호출" }, text: { op: Join, operands: [ { map: { over: { op: Take, operands: [ { field: [ d, ev, unlimitedResource ] }, { literal: 12 } ] }, to: { op: Join, operands: [ { array: [ { elem: [ qualified ] }, { literal: " @ " }, { elem: [ file ] }, { literal: ":" }, { elem: [ line ] } ] }, { literal: "" } ] } } }, { literal: "\n" } ] } } }
+                - { object: { label: { literal: "공유 limiter 경유 자원 호출" }, text: { op: Join, operands: [ { map: { over: { op: Take, operands: [ { field: [ d, ev, sharedResource ] }, { literal: 12 } ] }, to: { op: Join, operands: [ { array: [ { elem: [ qualified ] }, { literal: " @ " }, { elem: [ file ] }, { literal: ":" }, { elem: [ line ] } ] }, { literal: "" } ] } } }, { literal: "\n" } ] } } }
+                - { object: { label: { literal: "자원 목록 밖 무제한 호출" }, text: { op: Join, operands: [ { map: { over: { op: Take, operands: [ { field: [ d, ev, unlimitedCandidates ] }, { literal: 12 } ] }, to: { op: Join, operands: [ { array: [ { elem: [ qualified ] }, { literal: " @ " }, { elem: [ file ] }, { literal: ":" }, { elem: [ line ] } ] }, { literal: "" } ] } } }, { literal: "\n" } ] } } }
+                - { object: { label: { literal: "cap" }, text: { op: Join, operands: [ { array: [ { literal: "visible=" }, { field: [ d, ev, capVisible ] }, { literal: " collection=" }, { field: [ d, ev, capEvidence, collection ] }, { literal: " boundTo=" }, { field: [ d, ev, capEvidence, boundTo ] }, { literal: " schemaCaps=" }, { op: Join, operands: [ { map: { over: { field: [ d, schemaCaps ] }, to: { op: Join, operands: [ { array: [ { elem: [ key ] }, { literal: "." }, { elem: [ call ] }, { literal: "(" }, { elem: [ bound ] }, { literal: ")@" }, { elem: [ line ] } ] }, { literal: "" } ] } } }, { literal: ", " } ] } ] }, { literal: "" } ] } } }
+                - { object: { label: { literal: "coverage" }, text: { op: If, operands: [ { field: [ d, incomplete ] }, { op: Join, operands: [ { field: [ d, ev, incompleteReasons ] }, { literal: ", " } ] }, { literal: "완전" } ] } } }
+                - { object: { label: { literal: "diff" }, text: { op: Join, operands: [ { array: [ { literal: "pairState=" }, { field: [ d, pairState ] }, { literal: " newnessRes=" }, { field: [ d, newnessRes ] }, { literal: " newnessCand=" }, { field: [ d, newnessCand ] }, { literal: " fileAdded=" }, { field: [ d, fileAdded ] }, { literal: " ownerPureAdded=" }, { field: [ d, ownerPureAdded ] }, { literal: " siteChanged=" }, { field: [ d, siteChanged ] }, { literal: " newState=" }, { field: [ newState ] }, { literal: " via=" }, { field: [ newVia ] } ] }, { literal: "" } ] } } }
+                - { object: { label: { literal: "base 대응 site" }, text: { op: Join, operands: [ { map: { over: { field: [ d, baseMatches ] }, to: { op: Join, operands: [ { array: [ { elem: [ line ] }, { literal: ": " }, { elem: [ code ] } ] }, { literal: "" } ] } } }, { literal: "\n" } ] } } }
+            answers: { field: [ answers ] }
+            headLink: { object: { file: { field: [ d, ev, headPath ] }, line: { field: [ d, ev, siteLine ] } } }
+
+  # Head sites that are path-excluded or not a fan-out shape.
+  - id: excludedReports
+    type: compose
+    onError: route
+    config:
+      fields:
+        jev: { object: { status: { literal: notAsked }, usage: { literal: null } } }
+        facts: { object: { kind: { field: [ kind ] }, excludedIds: { field: [ excludedIds ] }, callName: { field: [ callName ] } } }
+        report:
+          object:
+            ruleId: { literal: bounded-fan-out }
+            publicReasonCode: { literal: bounded-fan-out }
+            bucket: { literal: excluded }
+            file: { field: [ headPath ] }
+            lineStart: { field: [ siteLine ] }
+            lineEnd: { field: [ siteLineEnd ] }
+            subject: { field: [ ownerFullName ] }
+            siteCode: { field: [ siteCode ] }
+            clause: { literal: A }
+            reasons:
+              op: If
+              operands:
+                - { op: Exists, operands: [ { field: [ excludedIds, 0 ] } ] }
+                - { array: [ { op: Join, operands: [ { array: [ { literal: "범위 밖 경로 (테스트/생성 코드 matcher: " }, { op: Join, operands: [ { field: [ excludedIds ] }, { literal: ", " } ] }, { literal: ")" } ] }, { literal: "" } ] } ] }
+                - { literal: [ "fan-out 형태가 아님: Promise 결합자의 인자가 map/flatMap 호출이나 루프에서 누적한 배열이 아님" ] }
+            evidence: { array: [ { object: { label: { literal: "site" }, text: { op: Join, operands: [ { array: [ { field: [ headPath ] }, { literal: ":" }, { field: [ siteLine ] }, { literal: " kind=" }, { field: [ kind ] } ] }, { literal: "" } ] } } } ] }
+            answers: { literal: null }
+            headLink: { object: { file: { field: [ headPath ] }, line: { field: [ siteLine ] } } }
+
+  # --- review buckets --------------------------------------------------------------------
+  - { id: reports, type: union, onError: route, config: { inputs: [ judged, excluded ] } }
+  - { id: findings, type: filter, onError: route, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: finding } ] } } }
+  - { id: uncertain, type: filter, onError: route, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: uncertain } ] } } }
+  - { id: clean, type: filter, onError: route, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: clean } ] } } }
+  - { id: excluded, type: filter, onError: route, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: excluded } ] } } }
+  - { id: unjudged, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: unjudged } ] } } }
+
+  - id: itemErrors
+    type: union
+    config:
+      inputs:
+        - headMethods
+        - baseMethods
+        - headSiteCalls
+        - baseSiteCalls
+        - headSiteOwners
+        - baseSiteOwners
+        - headSiteSeed
+        - baseSiteSeed
+        - siteSeed
+        - siteFile
+        - siteScope
+        - siteScope2
+        - siteInScope
+        - siteShape1
+        - siteShape2
+        - siteShape3
+        - siteShape4
+        - siteShape5
+        - siteShape6
+        - siteRoute
+        - headExcludedSites
+        - slot1
+        - slot2
+        - slot3
+        - slot4
+        - slot5
+        - slot6
+        - slot7
+        - slot8
+        - slotUnion
+        - slotPresent
+        - headSlots
+        - headRootJoin
+        - baseRootJoin
+        - headRootItems
+        - baseRootItems
+        - headWork
+        - baseWork
+        - headWorkTagged
+        - baseWorkTagged
+        - workNodes
+        - memberRows
+        - headRootCov
+        - baseRootCov
+        - headRootHeads
+        - baseRootHeads
+        - rootParts
+        - rootGroups
+        - rootEval0
+        - rootEval1
+        - rootEval2
+        - rootEval3
+        - rootEval4
+        - siteParts
+        - siteGroups
+        - siteEval0
+        - siteEval1
+        - siteEval2
+        - siteEval3
+        - siteEval4
+        - headEvals
+        - sitePairs
+        - pairMarks
+        - headSiteMarks
+        - pairParts
+        - pairGroups
+        - headPaired
+        - headCapMethods
+        - headCapFacts
+        - headCapPresent
+        - headCapGroups
+        - headCapFiles
+        - headCapJoin
+        - headPairedCaps
+        - headPairedNoCaps
+        - headPairedAll
+        - newness1
+        - newness2
+        - decide1
+        - decide2
+        - needJev
+        - jevStates
+        - judge
+        - judgedPairs
+        - judgedAnswers
+        - judgedJoin
+        - verdictJudged
+        - verdictFailed
+        - verdictNoJev
+        - verdictIn
+        - verdict1
+        - verdict2
+        - verdict3
+        - verdict4
+        - verdict
+        - excludedReports
+        - reports
+        - findings
+        - uncertain
+        - clean
+        - excluded
+
+  # --- outputs -----------------------------------------------------------------------------
+  - id: review
+    type: output
+    config:
+      name: review
+      inputs:
+        records: items
+        findings: items
+        uncertain: items
+        excluded: items
+        clean: items
+        unjudged: items
+        deletionCoverage: items
+  - id: diagnostics
+    type: output
+    config:
+      name: diagnostics
+      inputs:
+        itemErrors: items
+
+edges:
+  - { from: repo.value, to: baseTree.repo }
+  - { from: base.value, to: baseTree.revision }
+  - { from: repo.value, to: headTree.repo }
+  - { from: head.value, to: headTree.revision }
+  - { from: repo.value, to: diff.repo }
+  - { from: base.value, to: diff.base }
+  - { from: head.value, to: diff.head }
+  - { from: baseTree.dir, to: baseGraph.dir }
+  - { from: headTree.dir, to: headGraph.dir }
+
+  - { from: headGraph.graph, to: headMethods.graph }
+  - { from: baseGraph.graph, to: baseMethods.graph }
+  - { from: headGraph.graph, to: headSiteCalls.graph }
+  - { from: baseGraph.graph, to: baseSiteCalls.graph }
+  - { from: headSiteCalls.nodes, to: headSiteOwners.left }
+  - { from: headMethods.nodes, to: headSiteOwners.right }
+  - { from: baseSiteCalls.nodes, to: baseSiteOwners.left }
+  - { from: baseMethods.nodes, to: baseSiteOwners.right }
+  - { from: headSiteOwners.joined, to: headSiteSeed.items }
+  - { from: baseSiteOwners.joined, to: baseSiteSeed.items }
+  - { from: headSiteSeed.states, to: siteSeed.head }
+  - { from: baseSiteSeed.states, to: siteSeed.base }
+  - { from: siteSeed.items, to: siteFile.items }
+  - { from: diff.diff, to: siteFile.diff }
+  - { from: matchers.value, to: siteFile.matchers }
+  - { from: siteFile.states, to: siteScope.items }
+  - { from: siteScope.states, to: siteScope2.items }
+  - { from: siteScope2.states, to: siteInScope.items }
+  - { from: siteInScope.matched, to: siteShape1.items }
+  - { from: siteShape1.states, to: siteShape2.items }
+  - { from: siteShape2.states, to: siteShape3.items }
+  - { from: siteShape3.states, to: siteShape4.items }
+  - { from: siteShape4.states, to: siteShape5.items }
+  - { from: siteShape5.states, to: siteShape6.items }
+  - { from: siteShape6.states, to: siteRoute.items }
+  - { from: siteRoute.unmatched, to: headExcludedSites.items }
+
+  - { from: siteRoute.matched, to: slot1.items }
+  - { from: siteRoute.matched, to: slot2.items }
+  - { from: siteRoute.matched, to: slot3.items }
+  - { from: siteRoute.matched, to: slot4.items }
+  - { from: siteRoute.matched, to: slot5.items }
+  - { from: siteRoute.matched, to: slot6.items }
+  - { from: siteRoute.matched, to: slot7.items }
+  - { from: siteRoute.matched, to: slot8.items }
+  - { from: slot1.states, to: slotUnion.s1 }
+  - { from: slot2.states, to: slotUnion.s2 }
+  - { from: slot3.states, to: slotUnion.s3 }
+  - { from: slot4.states, to: slotUnion.s4 }
+  - { from: slot5.states, to: slotUnion.s5 }
+  - { from: slot6.states, to: slotUnion.s6 }
+  - { from: slot7.states, to: slotUnion.s7 }
+  - { from: slot8.states, to: slotUnion.s8 }
+  - { from: slotUnion.items, to: slotPresent.items }
+  - { from: slotPresent.matched, to: headSlots.items }
+  - { from: headSlots.matched, to: headRootJoin.left }
+  - { from: headMethods.nodes, to: headRootJoin.right }
+  - { from: headSlots.unmatched, to: baseRootJoin.left }
+  - { from: baseMethods.nodes, to: baseRootJoin.right }
+  - { from: headRootJoin.joined, to: headRootItems.items }
+  - { from: baseRootJoin.joined, to: baseRootItems.items }
+
+  - { from: headGraph.graph, to: headWork.graph }
+  - { from: headRootItems.states, to: headWork.roots }
+  - { from: baseGraph.graph, to: baseWork.graph }
+  - { from: baseRootItems.states, to: baseWork.roots }
+  - { from: headWork.nodes, to: headWorkTagged.items }
+  - { from: baseWork.nodes, to: baseWorkTagged.items }
+  - { from: headWorkTagged.states, to: workNodes.head }
+  - { from: baseWorkTagged.states, to: workNodes.base }
+  - { from: workNodes.items, to: memberRows.items }
+  - { from: headRootItems.states, to: headRootCov.left }
+  - { from: headWork.coverage, to: headRootCov.right }
+  - { from: baseRootItems.states, to: baseRootCov.left }
+  - { from: baseWork.coverage, to: baseRootCov.right }
+  - { from: headRootCov.joined, to: headRootHeads.items }
+  - { from: baseRootCov.joined, to: baseRootHeads.items }
+  - { from: headRootHeads.states, to: rootParts.head }
+  - { from: baseRootHeads.states, to: rootParts.base }
+  - { from: memberRows.states, to: rootParts.members }
+  - { from: rootParts.items, to: rootGroups.items }
+  - { from: rootGroups.groups, to: rootEval0.items }
+  - { from: rootEval0.states, to: rootEval1.items }
+  - { from: rootEval1.states, to: rootEval2.items }
+  - { from: rootEval2.states, to: rootEval3.items }
+  - { from: rootEval3.states, to: rootEval4.items }
+
+  - { from: siteRoute.matched, to: siteParts.sites }
+  - { from: rootEval4.states, to: siteParts.roots }
+  - { from: siteParts.items, to: siteGroups.items }
+  - { from: siteGroups.groups, to: siteEval0.items }
+  - { from: siteEval0.states, to: siteEval1.items }
+  - { from: siteEval1.states, to: siteEval2.items }
+  - { from: siteEval2.states, to: siteEval3.items }
+  - { from: siteEval3.states, to: siteEval4.items }
+
+  - { from: siteEval4.states, to: headEvals.items }
+  - { from: headEvals.matched, to: sitePairs.left }
+  - { from: headEvals.unmatched, to: sitePairs.right }
+  - { from: sitePairs.joined, to: pairMarks.items }
+  - { from: headEvals.matched, to: headSiteMarks.items }
+  - { from: headSiteMarks.states, to: pairParts.heads }
+  - { from: pairMarks.states, to: pairParts.bases }
+  - { from: pairParts.items, to: pairGroups.items }
+  - { from: pairGroups.groups, to: headPaired.items }
+  - { from: headGraph.graph, to: headCapMethods.graph }
+  - { from: headCapMethods.nodes, to: headCapFacts.items }
+  - { from: headCapFacts.states, to: headCapPresent.items }
+  - { from: headCapPresent.matched, to: headCapGroups.items }
+  - { from: headCapGroups.groups, to: headCapFiles.items }
+  - { from: headPaired.states, to: headCapJoin.left }
+  - { from: headCapFiles.states, to: headCapJoin.right }
+  - { from: headCapJoin.joined, to: headPairedCaps.items }
+  - { from: headCapJoin.leftUnmatched, to: headPairedNoCaps.items }
+  - { from: headPairedCaps.states, to: headPairedAll.withCaps }
+  - { from: headPairedNoCaps.states, to: headPairedAll.noCaps }
+  - { from: headPairedAll.items, to: newness1.items }
+  - { from: newness1.states, to: newness2.items }
+  - { from: newness2.states, to: decide1.items }
+  - { from: decide1.states, to: decide2.items }
+  - { from: decide2.states, to: needJev.items }
+
+  - { from: needJev.matched, to: jevStates.items }
+  - { from: profile.value, to: jevStates.profile }
+  - { from: jevStates.states, to: judge.states }
+  - { from: jevStates.states, to: judgedPairs.left }
+  - { from: judge.judgments, to: judgedPairs.right }
+  - { from: judgedPairs.joined, to: judgedAnswers.items }
+  - { from: needJev.matched, to: judgedJoin.left }
+  - { from: judgedAnswers.states, to: judgedJoin.right }
+  - { from: judgedJoin.joined, to: verdictJudged.items }
+  - { from: judgedJoin.leftUnmatched, to: verdictFailed.items }
+  - { from: needJev.unmatched, to: verdictNoJev.items }
+  - { from: verdictJudged.states, to: verdictIn.judged }
+  - { from: verdictFailed.states, to: verdictIn.failed }
+  - { from: verdictNoJev.states, to: verdictIn.notAsked }
+  - { from: profile.value, to: verdict1.profile }
+  - { from: verdictIn.items, to: verdict1.items }
+  - { from: verdict1.states, to: verdict2.items }
+  - { from: verdict2.states, to: verdict3.items }
+  - { from: verdict3.states, to: verdict4.items }
+  - { from: verdict4.states, to: verdict.items }
+  - { from: headExcludedSites.matched, to: excludedReports.items }
+  - { from: verdict.states, to: reports.judged }
+  - { from: excludedReports.states, to: reports.excluded }
+  - { from: reports.items, to: findings.items }
+  - { from: reports.items, to: uncertain.items }
+  - { from: reports.items, to: clean.items }
+  - { from: reports.items, to: excluded.items }
+  - { from: reports.items, to: unjudged.items }
+  - { from: reports.items, to: review.records }
+  - { from: findings.matched, to: review.findings }
+  - { from: uncertain.matched, to: review.uncertain }
+  - { from: clean.matched, to: review.clean }
+  - { from: excluded.matched, to: review.excluded }
+  - { from: unjudged.matched, to: review.unjudged }
+  - { from: diff.files, to: review.deletionCoverage }
+
+  - { from: headMethods.errors, to: itemErrors.headMethods }
+  - { from: baseMethods.errors, to: itemErrors.baseMethods }
+  - { from: headSiteCalls.errors, to: itemErrors.headSiteCalls }
+  - { from: baseSiteCalls.errors, to: itemErrors.baseSiteCalls }
+  - { from: headSiteOwners.errors, to: itemErrors.headSiteOwners }
+  - { from: baseSiteOwners.errors, to: itemErrors.baseSiteOwners }
+  - { from: headSiteSeed.errors, to: itemErrors.headSiteSeed }
+  - { from: baseSiteSeed.errors, to: itemErrors.baseSiteSeed }
+  - { from: siteSeed.errors, to: itemErrors.siteSeed }
+  - { from: siteFile.errors, to: itemErrors.siteFile }
+  - { from: siteScope.errors, to: itemErrors.siteScope }
+  - { from: siteScope2.errors, to: itemErrors.siteScope2 }
+  - { from: siteInScope.errors, to: itemErrors.siteInScope }
+  - { from: siteShape1.errors, to: itemErrors.siteShape1 }
+  - { from: siteShape2.errors, to: itemErrors.siteShape2 }
+  - { from: siteShape3.errors, to: itemErrors.siteShape3 }
+  - { from: siteShape4.errors, to: itemErrors.siteShape4 }
+  - { from: siteShape5.errors, to: itemErrors.siteShape5 }
+  - { from: siteShape6.errors, to: itemErrors.siteShape6 }
+  - { from: siteRoute.errors, to: itemErrors.siteRoute }
+  - { from: headExcludedSites.errors, to: itemErrors.headExcludedSites }
+  - { from: slot1.errors, to: itemErrors.slot1 }
+  - { from: slot2.errors, to: itemErrors.slot2 }
+  - { from: slot3.errors, to: itemErrors.slot3 }
+  - { from: slot4.errors, to: itemErrors.slot4 }
+  - { from: slot5.errors, to: itemErrors.slot5 }
+  - { from: slot6.errors, to: itemErrors.slot6 }
+  - { from: slot7.errors, to: itemErrors.slot7 }
+  - { from: slot8.errors, to: itemErrors.slot8 }
+  - { from: slotUnion.errors, to: itemErrors.slotUnion }
+  - { from: slotPresent.errors, to: itemErrors.slotPresent }
+  - { from: headSlots.errors, to: itemErrors.headSlots }
+  - { from: headRootJoin.errors, to: itemErrors.headRootJoin }
+  - { from: baseRootJoin.errors, to: itemErrors.baseRootJoin }
+  - { from: headRootItems.errors, to: itemErrors.headRootItems }
+  - { from: baseRootItems.errors, to: itemErrors.baseRootItems }
+  - { from: headWork.errors, to: itemErrors.headWork }
+  - { from: baseWork.errors, to: itemErrors.baseWork }
+  - { from: headWorkTagged.errors, to: itemErrors.headWorkTagged }
+  - { from: baseWorkTagged.errors, to: itemErrors.baseWorkTagged }
+  - { from: workNodes.errors, to: itemErrors.workNodes }
+  - { from: memberRows.errors, to: itemErrors.memberRows }
+  - { from: headRootCov.errors, to: itemErrors.headRootCov }
+  - { from: baseRootCov.errors, to: itemErrors.baseRootCov }
+  - { from: headRootHeads.errors, to: itemErrors.headRootHeads }
+  - { from: baseRootHeads.errors, to: itemErrors.baseRootHeads }
+  - { from: rootParts.errors, to: itemErrors.rootParts }
+  - { from: rootGroups.errors, to: itemErrors.rootGroups }
+  - { from: rootEval0.errors, to: itemErrors.rootEval0 }
+  - { from: rootEval1.errors, to: itemErrors.rootEval1 }
+  - { from: rootEval2.errors, to: itemErrors.rootEval2 }
+  - { from: rootEval3.errors, to: itemErrors.rootEval3 }
+  - { from: rootEval4.errors, to: itemErrors.rootEval4 }
+  - { from: siteParts.errors, to: itemErrors.siteParts }
+  - { from: siteGroups.errors, to: itemErrors.siteGroups }
+  - { from: siteEval0.errors, to: itemErrors.siteEval0 }
+  - { from: siteEval1.errors, to: itemErrors.siteEval1 }
+  - { from: siteEval2.errors, to: itemErrors.siteEval2 }
+  - { from: siteEval3.errors, to: itemErrors.siteEval3 }
+  - { from: siteEval4.errors, to: itemErrors.siteEval4 }
+  - { from: headEvals.errors, to: itemErrors.headEvals }
+  - { from: sitePairs.errors, to: itemErrors.sitePairs }
+  - { from: pairMarks.errors, to: itemErrors.pairMarks }
+  - { from: headSiteMarks.errors, to: itemErrors.headSiteMarks }
+  - { from: pairParts.errors, to: itemErrors.pairParts }
+  - { from: pairGroups.errors, to: itemErrors.pairGroups }
+  - { from: headPaired.errors, to: itemErrors.headPaired }
+  - { from: headCapMethods.errors, to: itemErrors.headCapMethods }
+  - { from: headCapFacts.errors, to: itemErrors.headCapFacts }
+  - { from: headCapPresent.errors, to: itemErrors.headCapPresent }
+  - { from: headCapGroups.errors, to: itemErrors.headCapGroups }
+  - { from: headCapFiles.errors, to: itemErrors.headCapFiles }
+  - { from: headCapJoin.errors, to: itemErrors.headCapJoin }
+  - { from: headPairedCaps.errors, to: itemErrors.headPairedCaps }
+  - { from: headPairedNoCaps.errors, to: itemErrors.headPairedNoCaps }
+  - { from: headPairedAll.errors, to: itemErrors.headPairedAll }
+  - { from: newness1.errors, to: itemErrors.newness1 }
+  - { from: newness2.errors, to: itemErrors.newness2 }
+  - { from: decide1.errors, to: itemErrors.decide1 }
+  - { from: decide2.errors, to: itemErrors.decide2 }
+  - { from: needJev.errors, to: itemErrors.needJev }
+  - { from: jevStates.errors, to: itemErrors.jevStates }
+  - { from: judge.errors, to: itemErrors.judge }
+  - { from: judgedPairs.errors, to: itemErrors.judgedPairs }
+  - { from: judgedAnswers.errors, to: itemErrors.judgedAnswers }
+  - { from: judgedJoin.errors, to: itemErrors.judgedJoin }
+  - { from: verdictJudged.errors, to: itemErrors.verdictJudged }
+  - { from: verdictFailed.errors, to: itemErrors.verdictFailed }
+  - { from: verdictNoJev.errors, to: itemErrors.verdictNoJev }
+  - { from: verdictIn.errors, to: itemErrors.verdictIn }
+  - { from: verdict1.errors, to: itemErrors.verdict1 }
+  - { from: verdict2.errors, to: itemErrors.verdict2 }
+  - { from: verdict3.errors, to: itemErrors.verdict3 }
+  - { from: verdict4.errors, to: itemErrors.verdict4 }
+  - { from: verdict.errors, to: itemErrors.verdict }
+  - { from: excludedReports.errors, to: itemErrors.excludedReports }
+  - { from: reports.errors, to: itemErrors.reports }
+  - { from: findings.errors, to: itemErrors.findings }
+  - { from: uncertain.errors, to: itemErrors.uncertain }
+  - { from: clean.errors, to: itemErrors.clean }
+  - { from: excluded.errors, to: itemErrors.excluded }
+  - { from: itemErrors.items, to: diagnostics.itemErrors }

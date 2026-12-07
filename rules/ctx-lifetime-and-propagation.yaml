@@ -1,0 +1,280 @@
+# Generic context lifetime and propagation rule.
+# Repository paths, context tokens, and ambient-handle calls are supplied by
+# the profile; this graph evaluates only structural analyzer source facts.
+schemaVersion: "1"
+name: ctx-lifetime-and-propagation
+
+inputs:
+  repo: { mode: single, type: string }
+  base: { mode: single, type: string }
+  head: { mode: single, type: string }
+  profile:
+    mode: single
+    type:
+      object:
+        required:
+          id: string
+          profileVersion: number
+          unmatchedMeaning: string
+          appliesTo:
+            object:
+              required: { repo: string }
+              optional: { pinnedHead: string, pinnedBase: string }
+          sources:
+            array:
+              object:
+                required: { id: string, kind: string, path: string, claims: { array: string } }
+                optional: { revision: string }
+          matchers:
+            array:
+              object:
+                required: { id: string, kind: string, certainty: string, evidence: { array: string } }
+                optional: { prefix: string, contains: string, suffix: string, pattern: string }
+  matchers:
+    mode: single
+    type:
+      array:
+        object:
+          required: { id: string, kind: string, certainty: string, evidence: { array: string } }
+          optional: { prefix: string, contains: string, suffix: string, pattern: string }
+
+nodes:
+  - { id: repo, type: input, config: { input: repo } }
+  - { id: base, type: input, config: { input: base } }
+  - { id: head, type: input, config: { input: head } }
+  - { id: profile, type: input, config: { input: profile } }
+  - { id: matchers, type: input, config: { input: matchers } }
+  - { id: headTree, type: git.materialize, config: {} }
+  - { id: diff, type: git.diff, config: {} }
+  - { id: headGraph, type: analyzer.build, config: { provider: joern } }
+
+  - id: headMethods
+    type: query
+    onError: route
+    config:
+      op: select
+      label: METHOD
+      intersectsDiff: true
+      diffSide: head
+      where:
+        op: All
+        operands:
+          - { op: Exists, operands: [ { node: [ source, file ] } ] }
+          - { op: Exists, operands: [ { node: [ fields, isExternal ] } ] }
+          - { op: Equals, operands: [ { node: [ fields, isExternal ] }, { literal: false } ] }
+          - { op: Exists, operands: [ { node: [ fields, name ] } ] }
+          - { op: NotEquals, operands: [ { node: [ fields, name ] }, { literal: ":program" } ] }
+
+  - id: headRows
+    type: compose
+    onError: route
+    config:
+      fields:
+        file: { field: [ source, file ] }
+        methodName: { field: [ fields, name ] }
+        sourceCode: { op: Coalesce, operands: [ { field: [ fields, sourceCode ] }, { field: [ fields, ownedSourceCode ] }, { field: [ fields, code ] }, { literal: "" } ] }
+        profile: { input: profile }
+
+  - id: headGroups
+    type: group
+    onError: route
+    config:
+      key: { field: [ file ] }
+
+  - id: headFacts0
+    type: compose
+    onError: route
+    config:
+      inputs: { matchers: single }
+      fields:
+        file: { field: [ key ] }
+        methods: { map: { over: { field: [ members ] }, to: { elem: [ value ] } } }
+        fileSource:
+          op: Join
+          operands:
+            - map:
+                over: { field: [ members ] }
+                to: { elem: [ value, sourceCode ] }
+            - { literal: "\n" }
+        pf:
+          object:
+            ctxScopePatterns:
+              map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where:
+                      op: All
+                      operands:
+                        - { op: Equals, operands: [ { elem: [ kind ] }, { literal: ctxAwareScopePattern } ] }
+                        - { op: Exists, operands: [ { elem: [ pattern ] } ] }
+                to: { elem: [ pattern ] }
+            forbiddenStoragePatterns:
+              map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where:
+                      op: All
+                      operands:
+                        - { op: Equals, operands: [ { elem: [ kind ] }, { literal: forbiddenCtxStoragePattern } ] }
+                        - { op: Exists, operands: [ { elem: [ pattern ] } ] }
+                to: { elem: [ pattern ] }
+            forbiddenAmbientPatterns:
+              map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where:
+                      op: All
+                      operands:
+                        - { op: Equals, operands: [ { elem: [ kind ] }, { literal: forbiddenAmbientHandlePattern } ] }
+                        - { op: Exists, operands: [ { elem: [ pattern ] } ] }
+                to: { elem: [ pattern ] }
+            excludedPatterns:
+              filter:
+                over: { input: matchers }
+                where:
+                  op: Equals
+                  operands: [ { elem: [ kind ] }, { literal: excluded } ]
+
+  - id: headFacts
+    type: compose
+    onError: route
+    config:
+      fields:
+        file: { field: [ file ] }
+        methods: { field: [ methods ] }
+        fileSource: { field: [ fileSource ] }
+        pf: { field: [ pf ] }
+        excluded:
+          op: In
+          operands:
+            - { literal: true }
+            - map:
+                over: { field: [ pf, excludedPatterns ] }
+                to:
+                  op: All
+                  operands:
+                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ suffix ] } ] }, { op: EndsWith, operands: [ { field: [ file ] }, { elem: [ suffix ] } ] }, { literal: true } ] }
+                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ contains ] } ] }, { op: Contains, operands: [ { field: [ file ] }, { elem: [ contains ] } ] }, { literal: true } ] }
+        candidate:
+          op: Any
+          operands:
+            - { op: ContainsAny, operands: [ { field: [ fileSource ] }, { field: [ pf, ctxScopePatterns ] } ] }
+            - { op: ContainsAny, operands: [ { field: [ fileSource ] }, { field: [ pf, forbiddenStoragePatterns ] } ] }
+            - { op: ContainsAny, operands: [ { field: [ fileSource ] }, { field: [ pf, forbiddenAmbientPatterns ] } ] }
+
+  - id: headCandidates
+    type: filter
+    onError: route
+    config:
+      where: { op: Equals, operands: [ { field: [ candidate ] }, { literal: true } ] }
+
+  - id: evaluated
+    type: compose
+    onError: route
+    config:
+      fields:
+        file: { field: [ file ] }
+        fileSource: { field: [ fileSource ] }
+        pf: { field: [ pf ] }
+        excluded: { field: [ excluded ] }
+        candidate: { field: [ candidate ] }
+        methodNames:
+          map:
+            over:
+              filter:
+                over: { field: [ methods ] }
+                where:
+                  op: Any
+                  operands:
+                    - { op: ContainsAny, operands: [ { elem: [ sourceCode ] }, { field: [ pf, forbiddenStoragePatterns ] } ] }
+                    - { op: ContainsAny, operands: [ { elem: [ sourceCode ] }, { field: [ pf, forbiddenAmbientPatterns ] } ] }
+            to: { elem: [ methodName ] }
+        ctxLifetimeOrAmbientViolation:
+          op: Any
+          operands:
+            - { op: ContainsAny, operands: [ { field: [ fileSource ] }, { field: [ pf, forbiddenStoragePatterns ] } ] }
+            - { op: ContainsAny, operands: [ { field: [ fileSource ] }, { field: [ pf, forbiddenAmbientPatterns ] } ] }
+
+  - id: reports
+    type: compose
+    onError: route
+    config:
+      fields:
+        facts:
+          object:
+            file: { field: [ file ] }
+            fileSource: { field: [ fileSource ] }
+        report:
+          object:
+            ruleId: { literal: ctx-lifetime-and-propagation }
+            publicReasonCode: { literal: ctx-lifetime-and-propagation }
+            publicParams: { object: { methodNames: { field: [ methodNames ] } } }
+            file: { field: [ file ] }
+            lineStart: { literal: 0 }
+            lineEnd: { literal: 0 }
+            subject: { field: [ file ] }
+            bucket:
+              op: If
+              operands:
+                - { field: [ excluded ] }
+                - { literal: excluded }
+                - op: If
+                  operands:
+                    - { field: [ ctxLifetimeOrAmbientViolation ] }
+                    - { literal: finding }
+                    - { literal: clean }
+            ctxLifetimeOrAmbientViolation: { field: [ ctxLifetimeOrAmbientViolation ] }
+            evidence:
+              array:
+                - object:
+                    label: { literal: source }
+                    text: { field: [ fileSource ] }
+
+  - { id: findings, type: filter, onError: route, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: finding } ] } } }
+  - { id: uncertain, type: filter, onError: route, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: uncertain } ] } } }
+  - { id: excluded, type: filter, onError: route, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: excluded } ] } } }
+  - { id: clean, type: filter, onError: route, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: clean } ] } } }
+
+  - id: review
+    type: output
+    config:
+      name: review
+      inputs:
+        records: items
+        findings: items
+        uncertain: items
+        excluded: items
+        clean: items
+        deletionCoverage: items
+
+edges:
+  - { from: repo.value, to: headTree.repo }
+  - { from: head.value, to: headTree.revision }
+  - { from: repo.value, to: diff.repo }
+  - { from: base.value, to: diff.base }
+  - { from: head.value, to: diff.head }
+  - { from: headTree.dir, to: headGraph.dir }
+  - { from: headGraph.graph, to: headMethods.graph }
+  - { from: diff.diff, to: headMethods.diff }
+  - { from: profile.value, to: headRows.profile }
+  - { from: headMethods.nodes, to: headRows.items }
+  - { from: headRows.states, to: headGroups.items }
+  - { from: headGroups.groups, to: headFacts0.items }
+  - { from: matchers.value, to: headFacts0.matchers }
+  - { from: headFacts0.states, to: headFacts.items }
+  - { from: headFacts.states, to: headCandidates.items }
+  - { from: headCandidates.matched, to: evaluated.items }
+  - { from: evaluated.states, to: reports.items }
+  - { from: reports.states, to: findings.items }
+  - { from: reports.states, to: uncertain.items }
+  - { from: reports.states, to: excluded.items }
+  - { from: reports.states, to: clean.items }
+  - { from: reports.states, to: review.records }
+  - { from: findings.matched, to: review.findings }
+  - { from: uncertain.matched, to: review.uncertain }
+  - { from: excluded.matched, to: review.excluded }
+  - { from: clean.matched, to: review.clean }
+  - { from: diff.files, to: review.deletionCoverage }

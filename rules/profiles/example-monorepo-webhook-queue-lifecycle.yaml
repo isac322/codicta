@@ -1,0 +1,40 @@
+# Example monorepo profile for webhook-and-queue-idempotency-lifecycle.
+id: example-monorepo-webhook-queue-lifecycle-profile
+profileVersion: 1
+appliesTo:
+  repo: example/monorepo
+unmatchedMeaning: "Unmatched files remain in scope; only explicitly excluded paths are omitted."
+sources:
+  - id: repository-tree
+    kind: repository-tree
+    path: "."
+    claims:
+      - "Webhook and queue handlers are reviewed for idempotency and resource lifecycle safety."
+  - id: lifecycle-guidance
+    kind: authored-doc
+    path: "docs/review-patterns.md"
+    claims:
+      - "Queue deduplication is atomic and manually ended spans use a finally or catch guard."
+judgment:
+  model: "@cf/cloudflare/clef-flash"
+  combineMode: max
+  thresholds:
+    finding: 0.7
+    clean: 0.7
+matchers:
+  - { id: excluded-test-ts, kind: excluded, certainty: structural, evidence: [repository-tree], suffix: ".test.ts" }
+  - { id: excluded-spec-ts, kind: excluded, certainty: structural, evidence: [repository-tree], suffix: ".spec.ts" }
+  - { id: excluded-tests-directory, kind: excluded, certainty: structural, evidence: [repository-tree], contains: "/__tests__/" }
+  - { id: excluded-fixtures-directory, kind: excluded, certainty: structural, evidence: [repository-tree], contains: "/fixtures/" }
+  - { id: excluded-declaration, kind: excluded, certainty: structural, evidence: [repository-tree], suffix: ".d.ts" }
+  - { id: ex-context, kind: excluded, certainty: structural, evidence: [repository-tree], contains: "context.ts" }
+
+  - { id: queue-get-job, kind: queueGetJobPattern, certainty: structural, evidence: [lifecycle-guidance], pattern: ".getJob(" }
+  - { id: queue-add, kind: queueAddPattern, certainty: structural, evidence: [lifecycle-guidance], pattern: ".add(" }
+  - { id: atomic-job-id, kind: atomicJobIdPattern, certainty: structural, evidence: [lifecycle-guidance], pattern: "jobId:" }
+  - { id: dedup-delete-job, kind: dedupDeletePattern, certainty: structural, evidence: [lifecycle-guidance], pattern: "removeJob(" }
+  - { id: dedup-clear-key, kind: dedupDeletePattern, certainty: structural, evidence: [lifecycle-guidance], pattern: "clearIdempotencyKey(" }
+  - { id: manual-start-span, kind: manualStartSpanPattern, certainty: structural, evidence: [lifecycle-guidance], pattern: ".startSpan(" }
+  - { id: span-end, kind: spanEndPattern, certainty: structural, evidence: [lifecycle-guidance], pattern: ".end()" }
+  - { id: finally-guard, kind: finallyGuardPattern, certainty: structural, evidence: [lifecycle-guidance], pattern: "finally" }
+  - { id: catch-guard, kind: catchGuardPattern, certainty: structural, evidence: [lifecycle-guidance], pattern: "catch" }

@@ -1,0 +1,13 @@
+# Example cloud backend profile for go-and-cloud-service-guard.
+id: example-cloud-backend-service-guard-profile
+profileVersion: 1
+appliesTo:
+  repo: example/cloud-backend
+unmatchedMeaning: "Unmatched Go and Terraform deployment files remain in scope."
+sources:
+  - id: cloud-backend-main
+    kind: authored-doc
+    path: "cmd/server/main.go"
+    claims: []
+matchers:
+  - { id: ex-test-go, kind: excluded, certainty: structural, evidence: [cloud-backend-main], suffix: "_test.go" }

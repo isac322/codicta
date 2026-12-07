@@ -1,0 +1,44 @@
+# Example monorepo project profile for rules/prisma-one-to-one-cascade-preclear.yaml.
+id: example-monorepo-one-to-one-preclear-profile
+profileVersion: 1
+appliesTo:
+  repo: example/monorepo
+unmatchedMeaning: "Unmatched files remain in scope; only explicitly excluded paths are omitted."
+sources:
+  - id: tree
+    kind: repository-tree
+    path: "."
+    claims:
+      - "Prisma one-to-one parent deletes preclear emulated cascade children."
+  - id: database-guidance
+    kind: authored-doc
+    path: packages/database/AGENTS.md
+    claims:
+      - "Emulated referential actions break on one-to-one relations unless relations are precleared."
+judgment:
+  model: "@cf/cloudflare/clef-flash"
+  combineMode: "max"
+  thresholds:
+    finding: 0.7
+    clean: 0.7
+
+matchers:
+  # Tests, fixtures, declarations, and dedicated preclear implementations are outside scope.
+  - { id: ex-test-ts, kind: excluded, certainty: structural, evidence: [tree], suffix: ".test.ts" }
+  - { id: ex-spec-ts, kind: excluded, certainty: structural, evidence: [tree], suffix: ".spec.ts" }
+  - { id: ex-tests-dir, kind: excluded, certainty: structural, evidence: [tree], contains: "/__tests__/" }
+  - { id: ex-fixtures-dir, kind: excluded, certainty: structural, evidence: [tree], contains: "/fixtures/" }
+  - { id: ex-dts, kind: excluded, certainty: structural, evidence: [tree], suffix: ".d.ts" }
+  - { id: ex-preclear-module, kind: excluded, certainty: structural, evidence: [tree], contains: "packages/db/src/preclear.ts" }
+  - { id: ex-cleanup-module, kind: excluded, certainty: structural, evidence: [tree], contains: "packages/db/src/cleanup.ts" }
+  - { id: ex-installation-repo, kind: excluded, certainty: structural, evidence: [database-guidance], contains: "repositories/installation.ts" }
+
+  - { id: parent-record-delete, kind: oneToOneParentDeletePattern, certainty: structural, evidence: [tree], pattern: ".parentRecord.delete(" }
+  - { id: parent-record-delete-many, kind: oneToOneParentDeletePattern, certainty: structural, evidence: [tree], pattern: ".parentRecord.deleteMany(" }
+  - { id: doc-source-delete, kind: oneToOneParentDeletePattern, certainty: structural, evidence: [tree], pattern: ".documentSource.delete(" }
+  - { id: workspace-install-delete, kind: oneToOneParentDeletePattern, certainty: structural, evidence: [tree], pattern: ".workspaceInstallation.delete(" }
+  - { id: child-profile-delete-many, kind: oneToOneParentDeletePattern, certainty: structural, evidence: [tree], pattern: ".childProfile.deleteMany(" }
+
+  - { id: preclear-relations, kind: preclearHelperPattern, certainty: structural, evidence: [tree], pattern: "preclearChildRelations(" }
+  - { id: preclear-cascade-children, kind: preclearHelperPattern, certainty: structural, evidence: [tree], pattern: "preclearCascadeChildren(" }
+  - { id: delete-installation, kind: preclearHelperPattern, certainty: structural, evidence: [tree], pattern: "deleteInstallation(" }

@@ -1,0 +1,39 @@
+# Project profile for fire-and-forget-error-containment.
+# Excluded paths and source patterns are supplied to the generic rule graph.
+id: example-monorepo-fire-and-forget-profile
+profileVersion: 1
+appliesTo:
+  repo: example/monorepo
+sources:
+  - id: repository-tree
+    kind: repository-tree
+    path: "."
+    claims:
+      - "Application source files may intentionally launch asynchronous work without awaiting it."
+  - id: source-conventions
+    kind: source-observation
+    path: "."
+    claims:
+      - "Fire-and-forget work requires a terminal rejection handler and diagnostics should use a safe wrapper."
+unmatchedMeaning: "Unmatched files remain in scope; only explicitly excluded paths are omitted."
+judgment:
+  model: "@cf/cloudflare/clef-flash"
+  combineMode: max
+  thresholds: { finding: 0.7, clean: 0.7 }
+matchers:
+  - { id: excluded-test-ts, kind: excluded, certainty: structural, evidence: [repository-tree], suffix: ".test.ts" }
+  - { id: excluded-spec-ts, kind: excluded, certainty: structural, evidence: [repository-tree], suffix: ".spec.ts" }
+  - { id: excluded-tests-directory, kind: excluded, certainty: structural, evidence: [repository-tree], contains: "/__tests__/" }
+  - { id: excluded-e2e-directory, kind: excluded, certainty: structural, evidence: [repository-tree], contains: "/e2e/" }
+  - { id: excluded-fixtures-directory, kind: excluded, certainty: structural, evidence: [repository-tree], contains: "/fixtures/" }
+  - { id: excluded-declaration, kind: excluded, certainty: structural, evidence: [repository-tree], suffix: ".d.ts" }
+  - { id: excluded-frontend-app, kind: excluded, certainty: structural, evidence: [repository-tree], prefix: "apps/web/" }
+
+  - { id: void-fire-and-forget, kind: voidFireAndForgetPattern, certainty: structural, evidence: [source-conventions], pattern: "void " }
+  - { id: catch-attach, kind: catchAttachPattern, certainty: structural, evidence: [source-conventions], pattern: ".catch(" }
+  - { id: catch-sentry-capture, kind: catchAttachPattern, certainty: structural, evidence: [source-conventions], pattern: "sentry.captureException(" }
+  - { id: catch-then-two-arg, kind: catchAttachPattern, certainty: structural, evidence: [source-conventions], pattern: ".then(release, release)" }
+  - { id: console-error, kind: unsafeDiagnosticCall, certainty: structural, evidence: [source-conventions], pattern: "console.error(" }
+  - { id: console-log, kind: unsafeDiagnosticCall, certainty: structural, evidence: [source-conventions], pattern: "console.log(" }
+  - { id: console-warn, kind: unsafeDiagnosticCall, certainty: structural, evidence: [source-conventions], pattern: "console.warn(" }
+  - { id: safe-diagnostic-wrapper, kind: safeDiagnosticWrapper, certainty: structural, evidence: [source-conventions], pattern: "runDetached(" }

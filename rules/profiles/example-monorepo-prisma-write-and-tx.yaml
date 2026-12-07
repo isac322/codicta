@@ -1,0 +1,47 @@
+# Example monorepo profile for prisma-write-retry-and-nested-transaction.
+id: example-monorepo-prisma-write-and-tx-profile
+profileVersion: 1
+appliesTo:
+  repo: example/monorepo
+unmatchedMeaning: "Unmatched files remain in scope; only explicitly excluded paths are omitted."
+sources:
+  - id: repository-tree
+    kind: repository-tree
+    path: "."
+    claims:
+      - "Prisma application code is reviewed for retry and transaction lifecycle rules."
+  - id: query-rules
+    kind: authored-doc
+    path: "packages/db/AGENTS.md"
+    claims:
+      - "withDbRetry callbacks contain reads only; writes are not retried by this wrapper."
+  - id: error-codes
+    kind: authored-doc
+    path: "packages/db/AGENTS.md"
+    claims:
+      - "Prisma transaction failures are handled without nesting transactions."
+judgment:
+  model: "@cf/cloudflare/clef-flash"
+  combineMode: max
+  thresholds:
+    finding: 0.7
+    clean: 0.7
+matchers:
+  - { id: excluded-test-ts, kind: excluded, certainty: structural, evidence: [repository-tree], suffix: ".test.ts" }
+  - { id: excluded-spec-ts, kind: excluded, certainty: structural, evidence: [repository-tree], suffix: ".spec.ts" }
+  - { id: excluded-tests-directory, kind: excluded, certainty: structural, evidence: [repository-tree], contains: "/__tests__/" }
+  - { id: excluded-fixtures-directory, kind: excluded, certainty: structural, evidence: [repository-tree], contains: "/fixtures/" }
+  - { id: excluded-declaration, kind: excluded, certainty: structural, evidence: [repository-tree], suffix: ".d.ts" }
+
+  - { id: retry-wrapper, kind: retryWrapperCall, certainty: structural, evidence: [query-rules], callName: "withDbRetry" }
+  - { id: tx-call, kind: transactionCall, certainty: structural, evidence: [query-rules], callName: "$transaction" }
+  - { id: write-create, kind: prismaWritePattern, certainty: structural, evidence: [query-rules], pattern: ".create({" }
+  - { id: write-update, kind: prismaWritePattern, certainty: structural, evidence: [query-rules], pattern: ".update({" }
+  - { id: write-delete, kind: prismaWritePattern, certainty: structural, evidence: [query-rules], pattern: ".delete({" }
+  - { id: write-upsert, kind: prismaWritePattern, certainty: structural, evidence: [query-rules], pattern: ".upsert({" }
+  - { id: write-create-many, kind: prismaWritePattern, certainty: structural, evidence: [query-rules], pattern: ".createMany({" }
+  - { id: write-update-many, kind: prismaWritePattern, certainty: structural, evidence: [query-rules], pattern: ".updateMany({" }
+  - { id: write-delete-many, kind: prismaWritePattern, certainty: structural, evidence: [query-rules], pattern: ".deleteMany({" }
+  - { id: write-execute-raw, kind: prismaWritePattern, certainty: structural, evidence: [query-rules], pattern: ".$executeRaw" }
+  - { id: nested-this-tx, kind: nestedTransactionPattern, certainty: structural, evidence: [query-rules], pattern: "this.prisma.$transaction(" }
+  - { id: nested-prisma-tx, kind: nestedTransactionPattern, certainty: structural, evidence: [query-rules], pattern: "prisma.$transaction(" }

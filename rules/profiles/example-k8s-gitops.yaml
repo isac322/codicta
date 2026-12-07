@@ -1,0 +1,29 @@
+# Example Kubernetes GitOps profile for k8s-gitops-and-workload-guard.
+id: example-k8s-gitops-profile
+profileVersion: 1
+appliesTo:
+  repo: example/k8s-gitops
+unmatchedMeaning: "Unmatched chart manifests and workload files remain in scope."
+sources:
+  - id: k8s-agents-md
+    kind: authored-doc
+    path: "AGENTS.md"
+    claims:
+      - "Stateless and bursty Kubernetes workloads should set memory requests based on observed utilization and avoid artificial CPU limits."
+      - "Stateful Go services and cache components must reserve memory matching their configured buffer and runtime GOMEMLIMIT bounds."
+      - "Redis and cache deployments must keep maxmemory below the container memory limit and configure an explicit eviction policy."
+      - "Workload resource changes must preserve documented buffer ceilings and avoid silently dropping existing safety guards."
+matchers:
+  - { id: ex-test, kind: excluded, certainty: structural, evidence: [k8s-agents-md], suffix: ".test.mjs" }
+  - { id: ex-py-test, kind: excluded, certainty: structural, evidence: [k8s-agents-md], contains: "/tests/" }
+  - { id: manifest-scope, kind: manifestScope, certainty: structural, evidence: [k8s-agents-md], prefix: "apps/" }
+  - { id: standalone-manifest-scope, kind: manifestScope, certainty: structural, evidence: [k8s-agents-md], prefix: "manifests/" }
+  - { id: sem-no-cpu-limits-1, kind: semanticReviewPattern, certainty: structural, evidence: [k8s-agents-md], pattern: "prod-cluster" }
+  - { id: sem-no-cpu-limits-2, kind: semanticReviewPattern, certainty: structural, evidence: [k8s-agents-md], pattern: "cpu:" }
+  - { id: sem-stateful-resources-1, kind: semanticReviewPattern, certainty: structural, evidence: [k8s-agents-md], pattern: "StatefulSet" }
+  - { id: sem-redis-memory-1, kind: semanticReviewPattern, certainty: structural, evidence: [k8s-agents-md], pattern: "maxmemory" }
+  - { id: sem-redis-memory-2, kind: semanticReviewPattern, certainty: structural, evidence: [k8s-agents-md], pattern: "allkeys-lru" }
+  - { id: sem-daemonset-resources-1, kind: semanticReviewPattern, certainty: structural, evidence: [k8s-agents-md], pattern: "DaemonSet" }
+  - { id: sem-oom-recovery-1, kind: semanticReviewPattern, certainty: structural, evidence: [k8s-agents-md], pattern: "OOMKilled" }
+  - { id: sem-go-memory-runtime-1, kind: semanticReviewPattern, certainty: structural, evidence: [k8s-agents-md], pattern: "GOMEMLIMIT" }
+  - { id: sem-config-bound-memory, kind: semanticReviewPattern, certainty: structural, evidence: [k8s-agents-md], pattern: "max_size" }

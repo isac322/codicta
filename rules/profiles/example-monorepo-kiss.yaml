@@ -1,0 +1,26 @@
+# Project profile for rules/unnecessary-abstraction-kiss.yaml.
+id: example-monorepo-kiss-profile
+profileVersion: 1
+appliesTo:
+  repo: example/monorepo
+unmatchedMeaning: "Only profiled application port and command scopes are candidates; explicit exclusions take precedence."
+sources:
+  - id: tree
+    kind: repository-tree
+    path: "."
+    claims:
+      - "Application ports and commands must not expose cache implementation details."
+  - id: cache-boundary-review
+    kind: authored-doc
+    path: "AGENTS.md"
+    claims: []
+matchers:
+  - { id: ex-test-ts, kind: excluded, certainty: structural, evidence: [tree], suffix: ".test.ts" }
+  - { id: ex-spec-ts, kind: excluded, certainty: structural, evidence: [tree], suffix: ".spec.ts" }
+  - { id: ex-tests-dir, kind: excluded, certainty: structural, evidence: [tree], contains: "/__tests__/" }
+  - { id: ex-e2e-dir, kind: excluded, certainty: structural, evidence: [tree], contains: "/e2e/" }
+  - { id: ex-fixtures-dir, kind: excluded, certainty: structural, evidence: [tree], contains: "/fixtures/" }
+  - { id: ex-dts, kind: excluded, certainty: structural, evidence: [tree], suffix: ".d.ts" }
+  - { id: application-ports, kind: applicationPortScope, certainty: structural, evidence: [tree], contains: "/application/ports/" }
+  - { id: application-commands, kind: applicationPortScope, certainty: structural, evidence: [tree], contains: "/application/commands/" }
+  - { id: infra-cache, kind: infraDetailLeakPattern, certainty: structural, evidence: [cache-boundary-review], pattern: "Cache" }

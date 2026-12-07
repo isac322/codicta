@@ -1,0 +1,17 @@
+# Example cloud backend profile for github-actions-and-helm-workflow-guard.
+id: example-cloud-backend-github-workflows-profile
+profileVersion: 1
+appliesTo:
+  repo: example/cloud-backend
+unmatchedMeaning: "Unmatched workflow files remain in scope."
+sources:
+  - id: cloud-backend-workflows
+    kind: authored-doc
+    path: ".github/workflows/ci.yml"
+    claims:
+      - "GitHub Actions workflows in example/cloud-backend must not interpolate untrusted event fields directly into shell blocks."
+matchers:
+  - { id: workflow-scope, kind: workflowScope, certainty: structural, evidence: [cloud-backend-workflows], prefix: ".github/workflows/" }
+  - { id: event-issue-title, kind: untrustedEventPattern, certainty: structural, evidence: [cloud-backend-workflows], pattern: "github.event.issue.title" }
+  - { id: event-pull-title, kind: untrustedEventPattern, certainty: structural, evidence: [cloud-backend-workflows], pattern: "github.event.pull_request.title" }
+  - { id: event-comment-body, kind: untrustedEventPattern, certainty: structural, evidence: [cloud-backend-workflows], pattern: "github.event.comment.body" }

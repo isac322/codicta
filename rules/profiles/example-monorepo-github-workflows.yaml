@@ -1,0 +1,43 @@
+# Example monorepo profile for github-actions-and-helm-workflow-guard.
+id: example-monorepo-github-workflows-profile
+profileVersion: 1
+appliesTo:
+  repo: example/monorepo
+unmatchedMeaning: "Unmatched workflow and chart files remain in scope; a chart counts as registered only when every registry source at head names its directory."
+sources:
+  - id: security-review-dimensions
+    kind: authored-doc
+    path: "docs/security-guidelines.md#workflows"
+    claims:
+      - "GitHub Actions expressions must not place attacker-controlled event content into shell commands."
+  - id: security-review-guidance
+    kind: authored-doc
+    path: "docs/security-guidelines.md"
+    claims:
+      - "Workflow and deployment configuration is reviewed for untrusted input interpolation and supply-chain risk."
+  - id: helm-chart-guidance
+    kind: authored-doc
+    path: "docs/helm-charts.md"
+    claims:
+      - "New Helm charts are registered in the publish action, both deploy workflows, and the chart CI check."
+matchers:
+  - { id: workflow-scope, kind: workflowScope, certainty: structural, evidence: [security-review-dimensions], prefix: ".github/workflows/" }
+  - { id: action-scope, kind: workflowScope, certainty: structural, evidence: [security-review-dimensions], prefix: ".github/actions/" }
+  - { id: helm-chart-scope, kind: helmChartScope, certainty: structural, evidence: [helm-chart-guidance], prefix: "deploy/charts/" }
+  - { id: event-issue-title, kind: untrustedEventPattern, certainty: structural, evidence: [security-review-dimensions], pattern: "github.event.issue.title" }
+  - { id: event-issue-body, kind: untrustedEventPattern, certainty: structural, evidence: [security-review-dimensions], pattern: "github.event.issue.body" }
+  - { id: event-pull-title, kind: untrustedEventPattern, certainty: structural, evidence: [security-review-dimensions], pattern: "github.event.pull_request.title" }
+  - { id: event-pull-body, kind: untrustedEventPattern, certainty: structural, evidence: [security-review-dimensions], pattern: "github.event.pull_request.body" }
+  - { id: event-comment-body, kind: untrustedEventPattern, certainty: structural, evidence: [security-review-dimensions], pattern: "github.event.comment.body" }
+  - { id: event-review-body, kind: untrustedEventPattern, certainty: structural, evidence: [security-review-dimensions], pattern: "github.event.review.body" }
+  - { id: event-discussion-title, kind: untrustedEventPattern, certainty: structural, evidence: [security-review-dimensions], pattern: "github.event.discussion.title" }
+  - { id: event-discussion-body, kind: untrustedEventPattern, certainty: structural, evidence: [security-review-dimensions], pattern: "github.event.discussion.body" }
+  - { id: event-pages, kind: untrustedEventPattern, certainty: structural, evidence: [security-review-dimensions], pattern: "github.event.pages." }
+  - { id: event-commit-message, kind: untrustedEventPattern, certainty: structural, evidence: [security-review-dimensions], pattern: "github.event.commits[0].message" }
+  - { id: event-head-commit-message, kind: untrustedEventPattern, certainty: structural, evidence: [security-review-dimensions], pattern: "github.event.head_commit.message" }
+  - { id: event-head-author, kind: untrustedEventPattern, certainty: structural, evidence: [security-review-dimensions], pattern: "github.event.head_commit.author.name" }
+  - { id: registry-publish-action, kind: helmChartRegistrySource, certainty: structural, evidence: [helm-chart-guidance], exact: ".github/actions/publish-charts/action.yml" }
+  - { id: registry-deploy-release, kind: helmChartRegistrySource, certainty: structural, evidence: [helm-chart-guidance], exact: ".github/workflows/release.yml" }
+  - { id: registry-deploy-manual, kind: helmChartRegistrySource, certainty: structural, evidence: [helm-chart-guidance], exact: ".github/workflows/deploy.yml" }
+  - { id: registry-chart-check, kind: helmChartRegistrySource, certainty: structural, evidence: [helm-chart-guidance], exact: ".github/workflows/helm-check.yml" }
+  - { id: chart-example-api, kind: registeredHelmChartPath, certainty: structural, evidence: [helm-chart-guidance], exact: "deploy/charts/example-api/Chart.yaml" }

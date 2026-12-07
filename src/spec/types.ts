@@ -1,0 +1,370 @@
+/**
+ * Shared contract types for the declarative DAG engine (RFC §2–§4, §6, §7, §9).
+ * Pure declarations: no runtime behavior lives here.
+ */
+
+export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
+
+// ---------------------------------------------------------------------------
+// GraphSpec (RFC §2)
+// ---------------------------------------------------------------------------
+
+/** RFC §3.1 */
+export type PortMode = "single" | "items";
+
+export type PrimitiveTypeName = "string" | "number" | "boolean" | "null";
+
+/** RFC §2.4. `ref` is only meaningful for catalog ports; graph inputs reject it. */
+export type TypeSpec =
+  | PrimitiveTypeName
+  | { array: TypeSpec }
+  | { object: { required?: Record<string, TypeSpec>; optional?: Record<string, TypeSpec> } }
+  | { ref: string };
+
+export interface PortSpec {
+  mode: PortMode;
+  type: TypeSpec;
+}
+
+export type OnError = "abort" | "route";
+
+export interface GraphNode {
+  id: string;
+  type: string;
+  config: Record<string, unknown>;
+  onError?: OnError;
+  retry?: { maxAttempts: number };
+}
+
+export interface GraphEdge {
+  from: string;
+  to: string;
+}
+
+export interface GraphSpec {
+  schemaVersion: string;
+  name?: string;
+  inputs: Record<string, PortSpec>;
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+}
+
+// ---------------------------------------------------------------------------
+// Item envelope (RFC §3.2)
+// ---------------------------------------------------------------------------
+
+export interface ItemSource {
+  file?: string;
+  lineStart?: number;
+  lineEnd?: number;
+  revision?: string;
+  analyzerNodeId?: string;
+}
+
+export interface Incomplete {
+  reason: string;
+  detail?: string;
+}
+
+export interface ItemMeta {
+  /** Direct parent item ids. */
+  parents: string[];
+  /** Non-empty root item ids. */
+  roots: string[];
+  source?: ItemSource;
+  incomplete?: Incomplete;
+}
+
+export interface Item<T = unknown> {
+  /** `<nodeId>.<port>#<index>` */
+  id: string;
+  value: T;
+  meta: ItemMeta;
+}
+
+/** `{ id, value, meta }` snapshot kept by `group` members and `compare` pairs. */
+export type ItemSnapshot<T = unknown> = Item<T>;
+
+/** `errors` port item value (RFC §9.2). */
+export interface ErrorItemValue {
+  error: { kind: ErrorKind; message: string };
+  input?: ItemSnapshot;
+}
+
+/** RFC §9.1 */
+export type ErrorKind = "validation" | "config" | "provider" | "unsupported" | "item" | "budget";
+
+// ---------------------------------------------------------------------------
+// Catalog value shapes (RFC §6)
+// ---------------------------------------------------------------------------
+
+/** `git.materialize` output: read-only snapshot directory owned by the run. */
+export interface WorktreeDir {
+  path: string;
+  revision: string;
+}
+
+export type DiffFileStatus = "added" | "modified" | "deleted" | "renamed";
+
+export interface DiffHunk {
+  oldStart: number;
+  oldLines: number;
+  /** Half-open exclusive end: `oldStart + oldLines`. */
+  oldEnd: number;
+  newStart: number;
+  newLines: number;
+  /** Half-open exclusive end: `newStart + newLines`. */
+  newEnd: number;
+}
+
+/** RFC §6.3; hunk ranges are half-open. */
+export interface Diff {
+  base: string;
+  head: string;
+  files: Array<{
+    path: string;
+    oldPath?: string;
+    status: DiffFileStatus;
+    binary?: boolean;
+    hunks: DiffHunk[];
+  }>;
+}
+
+/** RFC §6.5 */
+export interface AnalyzerRecord {
+  nodeId: string;
+  label: string;
+  fields: Record<string, unknown>;
+  source?: { file: string; lineStart: number; lineEnd: number };
+}
+
+/** RFC §6.6: `path` is root→node analyzer node ids along one BFS path. */
+export interface TraverseRecord extends AnalyzerRecord {
+  depth: number;
+  path: string[];
+}
+
+export const TRAVERSE_RELATIONS = [
+  "dataFlowIn",
+  "dataFlowOut",
+  "caller",
+  "callee",
+  "controlDependence",
+  "astParent",
+  "astChild",
+  "references",
+] as const;
+export type TraverseRelation = (typeof TRAVERSE_RELATIONS)[number];
+
+export const QUERY_OPS = ["select", "enclosing"] as const;
+export type QueryOpName = (typeof QUERY_OPS)[number];
+
+export type DiffSide = "head" | "base";
+
+/** `join.joined` value: raw left/right item values. */
+export interface JoinedValue<L = unknown, R = unknown> {
+  left: L;
+  right: R;
+}
+
+/** `compare.paired` value: both sides preserved as snapshots. */
+export interface PairedValue<B = unknown, H = unknown> {
+  base: ItemSnapshot<B>;
+  head: ItemSnapshot<H>;
+}
+
+/** `group.groups` value. */
+export interface GroupValue<T = unknown> {
+  key: JsonValue;
+  members: Array<ItemSnapshot<T>>;
+}
+
+// ---------------------------------------------------------------------------
+// Providers (RFC §7)
+// ---------------------------------------------------------------------------
+
+export interface ExecutionContext {
+  signal: AbortSignal;
+}
+
+/** Opaque, provider-owned graph handle; valid only within one run. */
+export interface AnalyzerGraph {
+  id: string;
+}
+
+export interface QueryOp {
+  op: QueryOpName;
+  label: string | string[];
+  roots?: AnalyzerRecord[];
+  /** Opt-in: METHOD records' `calls`/`ownedCalls` rows carry resolved `rpcPath` (null without it). */
+  rpc?: TraverseRpcSpec;
+}
+
+export const TRAVERSE_BUDGET_MODES = ["allNodes", "excludeExternalLeafStubs"] as const;
+export type TraverseBudgetMode = (typeof TRAVERSE_BUDGET_MODES)[number];
+
+export const TRAVERSE_RPC_KINDS = ["trpc"] as const;
+export type TraverseRpcKind = (typeof TRAVERSE_RPC_KINDS)[number];
+
+/**
+ * Opt-in client→server RPC link resolution, valid only for relation `callee`.
+ * `clientFactories`: call names whose result is the client object root
+ * (e.g. `useTRPC` for `const trpc = useTRPC()`). `routerFactories`: call names
+ * that build a router from an object-literal argument mapping keys to
+ * procedures or nested routers (e.g. `router` for `root.router({...})`).
+ * Every name match is a candidate, not a proof: resolution emits all
+ * compatible handler METHODs.
+ */
+export interface TraverseRpcSpec {
+  kind: TraverseRpcKind;
+  clientFactories: string[];
+  routerFactories: string[];
+}
+
+/**
+ * `excludeIntrinsicOperatorStubs` and `budgetMode` are opt-in and valid only for
+ * relation `callee`; omitted they mean `false` / `"allNodes"` (unchanged BFS).
+ * `rpc` is likewise `callee`-only; omitted it adds no edges and no evidence.
+ * `followNestedMethods` and `resolveReceiverBindings` are `callee`-only too; omitted they mean `false`.
+ */
+export interface TraverseSpec {
+  relation: TraverseRelation;
+  maxDepth: number;
+  maxNodesPerRoot: number;
+  /** Skip (never emit/expand/budget) proven intrinsic `<operator>.*` METHOD stubs; tallied in coverage. */
+  excludeIntrinsicOperatorStubs?: boolean;
+  /** `excludeExternalLeafStubs`: proven external bodyless leaf METHODs are emitted but do not consume `maxNodesPerRoot`. */
+  budgetMode?: TraverseBudgetMode;
+  /** Opt-in client→server RPC edge resolution; only valid for relation `callee`. */
+  rpc?: TraverseRpcSpec;
+  /** Opt-in: an expanded METHOD's directly nested METHODs (`nestedMethods` relation "nested") are neighbors too; only valid for relation `callee`. */
+  followNestedMethods?: boolean;
+  /** Opt-in: calls with no non-external CALL-edge target also reach `…:X:<callName>` when their receiver is bound to `new X(…)` (name-based candidates); only valid for relation `callee`. */
+  resolveReceiverBindings?: boolean;
+}
+
+/** A neighbor that was discovered but withheld (not emitted) when a root's traversal stopped. */
+export interface TraverseUnexplored {
+  /** Budget reasons stop expansion; `rpcUnresolved` marks an RPC client call no server handler was proven for. */
+  reason: "maxDepth" | "maxNodesPerRoot" | "rpcUnresolved";
+  fromNodeId: string;
+  nodeId: string;
+  /** Depth the withheld node would have had; for `rpcUnresolved`, the depth the unresolved CALL's target would have had. */
+  depth: number;
+}
+
+/** Per-root exploration ledger; one per input root, in input order, even when no record was emitted. */
+export interface TraverseRootCoverage {
+  rootNodeId: string;
+  emittedNodes: number;
+  budgetedNodes: number;
+  /** Sorted, distinct. Lossless skips: never an incompleteness reason. */
+  skippedIntrinsicOperatorIds: string[];
+  /** Sorted, distinct. Emitted without consuming `maxNodesPerRoot`. */
+  unbudgetedExternalLeafIds: string[];
+  /** Withheld neighbors at the stop point (first withheld plus the remaining frontier), not an exhaustive descendant list. Also `rpcUnresolved` rows for RPC client calls whose server handler could not be proven. */
+  unexplored: TraverseUnexplored[];
+  incomplete: Incomplete | null;
+}
+
+export interface TraverseResult {
+  records: TraverseRecord[];
+  incomplete?: Incomplete;
+  coverage: TraverseRootCoverage[];
+}
+
+/**
+ * `query` filtering by `where`/`intersectsDiff` is the runtime's job; the provider
+ * only resolves label selection / enclosing lookup. Unsupported op/relation must
+ * throw `ProviderError` with kind `unsupported`, never return empty.
+ */
+export interface AnalyzerProvider {
+  build(ctx: ExecutionContext, dir: string, options?: unknown): Promise<AnalyzerGraph>;
+  query(ctx: ExecutionContext, graph: AnalyzerGraph, op: QueryOp): Promise<AnalyzerRecord[]>;
+  traverse(ctx: ExecutionContext, graph: AnalyzerGraph, roots: string[], spec: TraverseSpec): Promise<TraverseResult>;
+  dispose(ctx: ExecutionContext, graph: AnalyzerGraph): Promise<void>;
+}
+
+export interface JevQuestion {
+  type: "choice";
+  instructions: string;
+  /** optionId -> description, at least two entries. */
+  criteria: Record<string, string>;
+}
+
+export interface JevAnswer {
+  type: "choice";
+  choice: string;
+  probabilities: Record<string, number>;
+  confidence: number;
+}
+
+export interface JevUsage {
+  input_tokens: number | null;
+  output_tokens: number | null;
+}
+
+export interface JevRequest {
+  model: string;
+  state: unknown;
+  questions: Record<string, JevQuestion>;
+}
+
+/** `jev.judgments` item value: the provider-validated response, unnormalized. */
+export interface JevJudgment {
+  model: string;
+  answers: Record<string, JevAnswer>;
+  usage?: JevUsage;
+}
+
+export interface JevProvider {
+  judge(ctx: ExecutionContext, req: JevRequest): Promise<JevJudgment>;
+  /** Throws `ProviderError` kind `config` when base URL / API key are missing. No side effects. */
+  assertConfigured(): void;
+}
+
+// ---------------------------------------------------------------------------
+// RunResult (RFC §9.4)
+// ---------------------------------------------------------------------------
+
+export type NodeStatus = "ok" | "failed" | "skipped";
+
+export interface NodeRuntime {
+  status: NodeStatus;
+  skippedBecause?: string[];
+  durationMs: number;
+  inputCount?: number;
+  outputCount?: number;
+  errorCount?: number;
+  retries: number;
+}
+
+export interface RuntimeError {
+  nodeId: string;
+  kind: ErrorKind;
+  message: string;
+  itemId?: string;
+  itemRoots?: readonly string[];
+  source?: ItemSource;
+  routed: boolean;
+}
+
+export interface RuntimeIncomplete {
+  nodeId: string;
+  reason: string;
+  rootItemId?: string;
+  source?: ItemSource;
+  itemIds: string[];
+  detail?: string;
+}
+
+export interface RunResult {
+  outputs: Record<string, Record<string, unknown>>;
+  runtime: {
+    schemaVersion: string;
+    status: "completed" | "aborted";
+    nodes: Record<string, NodeRuntime>;
+    errors: RuntimeError[];
+    incomplete: RuntimeIncomplete[];
+  };
+}

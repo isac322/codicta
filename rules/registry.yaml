@@ -1,0 +1,203 @@
+# Declarative repository-to-rule-and-profile registry.
+# Each repository loads ONLY its registered rules whose filePatterns match the PR diff.
+schemaVersion: "1"
+bindings:
+  # ===========================================================================
+  # 1. example/monorepo (28 rules scoped by domain and artifact path)
+  # ===========================================================================
+  - id: monorepo:domain-logic-leakage
+    repo: example/monorepo
+    rule: rules/domain-logic-leakage.yaml
+    profile: rules/profiles/example-monorepo.yaml
+    filePatterns: ["apps/**/*.ts", "apps/**/*.tsx", "services/**/*.ts", "packages/**/*.ts"]
+  - id: monorepo:bounded-fan-out
+    repo: example/monorepo
+    rule: rules/bounded-fan-out.yaml
+    profile: rules/profiles/example-monorepo-fan-out.yaml
+    filePatterns: ["apps/**/*.ts", "apps/**/*.tsx", "services/**/*.ts", "packages/**/*.ts"]
+  - id: monorepo:prisma-error-handling
+    repo: example/monorepo
+    rule: rules/prisma-error-handling.yaml
+    profile: rules/profiles/example-monorepo-errors.yaml
+    filePatterns: ["apps/**/*.ts", "apps/**/*.tsx", "services/**/*.ts", "packages/**/*.ts"]
+  - id: monorepo:tell-dont-ask-aggregate
+    repo: example/monorepo
+    rule: rules/tell-dont-ask-aggregate.yaml
+    profile: rules/profiles/example-monorepo-tell-dont-ask.yaml
+    filePatterns: ["apps/**/*.ts", "services/**/*.ts", "packages/**/*.ts"]
+  - id: monorepo:unnecessary-abstraction-kiss
+    repo: example/monorepo
+    rule: rules/unnecessary-abstraction-kiss.yaml
+    profile: rules/profiles/example-monorepo-kiss.yaml
+    filePatterns: ["apps/**/*.ts", "apps/**/*.tsx", "services/**/*.ts", "packages/**/*.ts"]
+  - id: monorepo:ctx-lifetime-and-propagation
+    repo: example/monorepo
+    rule: rules/ctx-lifetime-and-propagation.yaml
+    profile: rules/profiles/example-monorepo-ctx-lifetime.yaml
+    filePatterns: ["apps/**/*.ts", "services/**/*.ts", "packages/**/*.ts"]
+  - id: monorepo:fire-and-forget-error-containment
+    repo: example/monorepo
+    rule: rules/fire-and-forget-error-containment.yaml
+    profile: rules/profiles/example-monorepo-fire-and-forget.yaml
+    filePatterns: ["apps/**/*.ts", "services/**/*.ts", "packages/**/*.ts"]
+  - id: monorepo:prisma-json-rmw-for-update-lock
+    repo: example/monorepo
+    rule: rules/prisma-json-rmw-for-update-lock.yaml
+    profile: rules/profiles/example-monorepo-json-rmw-lock.yaml
+    filePatterns: ["apps/**/*.ts", "services/**/*.ts", "packages/**/*.ts"]
+  - id: monorepo:prisma-read-only-connection-retry
+    repo: example/monorepo
+    rule: rules/prisma-read-only-connection-retry.yaml
+    profile: rules/profiles/example-monorepo-prisma-retry.yaml
+    filePatterns: ["apps/worker/**/*.ts", "services/worker/**/*.ts"]
+  - id: monorepo:parallel-adapter-failure-isolation
+    repo: example/monorepo
+    rule: rules/parallel-adapter-failure-isolation.yaml
+    profile: rules/profiles/example-monorepo-adapter-isolation.yaml
+    filePatterns: ["apps/**/*.ts", "services/**/*.ts", "packages/**/*.ts"]
+  - id: monorepo:prisma-tenant-isolation-and-upsert
+    repo: example/monorepo
+    rule: rules/prisma-tenant-isolation-and-upsert.yaml
+    profile: rules/profiles/example-monorepo-prisma-tenancy.yaml
+    filePatterns: ["apps/**/*.ts", "services/**/*.ts", "packages/**/*.ts"]
+  - id: monorepo:api-input-output-schema-separation
+    repo: example/monorepo
+    rule: rules/api-input-output-schema-separation.yaml
+    profile: rules/profiles/example-monorepo-schema-separation.yaml
+    filePatterns: ["apps/api/**/*.ts", "packages/**/*.ts"]
+  - id: monorepo:llm-structured-output-and-tool-schema
+    repo: example/monorepo
+    rule: rules/llm-structured-output-and-tool-schema.yaml
+    profile: rules/profiles/example-monorepo-llm-contracts.yaml
+    filePatterns: ["apps/**/*.ts", "services/**/*.ts", "packages/**/*.ts"]
+  - id: monorepo:ddd-layer-and-hexagonal-boundary
+    repo: example/monorepo
+    rule: rules/ddd-layer-and-hexagonal-boundary.yaml
+    profile: rules/profiles/example-monorepo-ddd-layer-boundary.yaml
+    filePatterns: ["packages/modules/**/*.ts", "packages/**/*.ts"]
+  - id: monorepo:monorepo-logging-and-env-guard
+    repo: example/monorepo
+    rule: rules/monorepo-logging-and-env-guard.yaml
+    profile: rules/profiles/example-monorepo-logging-and-env.yaml
+    filePatterns: ["apps/**/*.ts", "services/**/*.ts", "packages/**/*.ts"]
+  - id: monorepo:non-fk-teardown-and-orphan-cleanup
+    repo: example/monorepo
+    rule: rules/non-fk-teardown-and-orphan-cleanup.yaml
+    profile: rules/profiles/example-monorepo-non-fk-cleanup.yaml
+    filePatterns: ["apps/api/**/*.ts", "services/**/*.ts", "packages/db/**/*.ts"]
+  - id: monorepo:prisma-one-to-one-cascade-preclear
+    repo: example/monorepo
+    rule: rules/prisma-one-to-one-cascade-preclear.yaml
+    profile: rules/profiles/example-monorepo-one-to-one-preclear.yaml
+    filePatterns: ["apps/api/**/*.ts", "services/**/*.ts", "packages/db/**/*.ts"]
+  - id: monorepo:prisma-write-retry-and-nested-transaction
+    repo: example/monorepo
+    rule: rules/prisma-write-retry-and-nested-transaction.yaml
+    profile: rules/profiles/example-monorepo-prisma-write-and-tx.yaml
+    filePatterns: ["apps/**/*.ts", "services/**/*.ts", "packages/db/**/*.ts"]
+  - id: monorepo:webhook-and-queue-idempotency-lifecycle
+    repo: example/monorepo
+    rule: rules/webhook-and-queue-idempotency-lifecycle.yaml
+    profile: rules/profiles/example-monorepo-webhook-queue-lifecycle.yaml
+    filePatterns: ["apps/**/*.ts", "services/**/*.ts", "packages/**/*.ts"]
+  - id: monorepo:security-raw-sql-and-webhook-signature
+    repo: example/monorepo
+    rule: rules/security-raw-sql-and-webhook-signature.yaml
+    profile: rules/profiles/example-monorepo-security-guard.yaml
+    filePatterns: ["apps/**/*.ts", "services/**/*.ts", "packages/**/*.ts"]
+  - id: monorepo:access-ownership-and-delegated-token-guard
+    repo: example/monorepo
+    rule: rules/access-ownership-and-delegated-token-guard.yaml
+    profile: rules/profiles/example-monorepo-access-ownership.yaml
+    filePatterns: ["apps/api/**/*.ts", "apps/web/**/*.ts", "apps/web/**/*.tsx", "services/**/*.ts"]
+  - id: monorepo:posthog-org-group-evaluation
+    repo: example/monorepo
+    rule: rules/posthog-org-group-evaluation.yaml
+    profile: rules/profiles/example-monorepo-posthog-group-eval.yaml
+    filePatterns: ["apps/**/*.ts", "services/**/*.ts", "packages/**/*.ts"]
+  - id: monorepo:trpc-client-router-boundary-guard
+    repo: example/monorepo
+    rule: rules/trpc-client-router-boundary-guard.yaml
+    profile: rules/profiles/example-monorepo-trpc-boundary.yaml
+    filePatterns: ["apps/web/**/*.ts", "apps/web/**/*.tsx", "apps/api/**/*.ts"]
+  - id: monorepo:prisma-schema-conventions
+    repo: example/monorepo
+    rule: rules/prisma-schema-conventions.yaml
+    profile: rules/profiles/example-monorepo-prisma-schema.yaml
+    filePatterns: ["**/*.prisma"]
+  - id: monorepo:prisma-sql-migration-safety
+    repo: example/monorepo
+    rule: rules/prisma-sql-migration-safety.yaml
+    profile: rules/profiles/example-monorepo-sql-migration.yaml
+    filePatterns: ["**/migrations/**/*.sql", "**/*.sql"]
+  - id: monorepo:workspace-package-and-bunfig-invariants
+    repo: example/monorepo
+    rule: rules/workspace-package-and-bunfig-invariants.yaml
+    profile: rules/profiles/example-monorepo-workspace-config.yaml
+    filePatterns: ["**/package.json", "**/bunfig.toml"]
+  - id: monorepo:mdx-docs-authoring-invariants
+    repo: example/monorepo
+    rule: rules/mdx-docs-authoring-invariants.yaml
+    profile: rules/profiles/example-monorepo-mdx-docs.yaml
+    filePatterns: ["**/*.mdx"]
+  - id: monorepo:github-actions-and-helm-workflow-guard
+    repo: example/monorepo
+    rule: rules/github-actions-and-helm-workflow-guard.yaml
+    profile: rules/profiles/example-monorepo-github-workflows.yaml
+    filePatterns: [".github/workflows/*.yml", ".github/workflows/*.yaml", ".github/actions/**/*.yml", ".github/actions/**/*.yaml", "**/Chart.yaml"]
+
+  # ===========================================================================
+  # 2. example/k8s-gitops (Kubernetes / Helm / GitOps manifests & workflows)
+  # ===========================================================================
+  - id: k8s-gitops:k8s-gitops-and-workload-guard
+    repo: example/k8s-gitops
+    rule: rules/k8s-gitops-and-workload-guard.yaml
+    profile: rules/profiles/example-k8s-gitops.yaml
+    filePatterns: ["apps/**", "manifests/**"]
+  - id: k8s-gitops:github-actions-and-helm-workflow-guard
+    repo: example/k8s-gitops
+    rule: rules/github-actions-and-helm-workflow-guard.yaml
+    profile: rules/profiles/example-k8s-github-workflows.yaml
+    filePatterns: [".github/workflows/*.yml", ".github/workflows/*.yaml", ".github/actions/**/*.yml", ".github/actions/**/*.yaml"]
+
+  # ===========================================================================
+  # 3. example/terraform (Terraform IAM, Secret Manager, cloud resources)
+  # ===========================================================================
+  - id: terraform:iam-and-secret-guard
+    repo: example/terraform
+    rule: rules/terraform-iam-and-secret-guard.yaml
+    profile: rules/profiles/example-terraform-iam-and-secrets.yaml
+    filePatterns: ["**/*.tf", "**/*.hcl"]
+  - id: terraform:github-actions-and-helm-workflow-guard
+    repo: example/terraform
+    rule: rules/github-actions-and-helm-workflow-guard.yaml
+    profile: rules/profiles/example-terraform-github-workflows.yaml
+    filePatterns: [".github/workflows/*.yml", ".github/workflows/*.yaml", ".github/actions/**/*.yml", ".github/actions/**/*.yaml"]
+
+  # ===========================================================================
+  # 4. example/go-service (Go service + frontend)
+  # ===========================================================================
+  - id: go-service:go-and-cloud-service-guard
+    repo: example/go-service
+    rule: rules/go-and-cloud-service-guard.yaml
+    profile: rules/profiles/example-go-service-guard.yaml
+    filePatterns: ["cmd/**/*.go", "internal/**/*.go", "apps/web/src/**/*.ts", "apps/web/src/**/*.tsx"]
+  - id: go-service:github-actions-and-helm-workflow-guard
+    repo: example/go-service
+    rule: rules/github-actions-and-helm-workflow-guard.yaml
+    profile: rules/profiles/example-go-service-github-workflows.yaml
+    filePatterns: [".github/workflows/*.yml", ".github/workflows/*.yaml"]
+
+  # ===========================================================================
+  # 5. example/cloud-backend (Go cloud backend + Terraform deploy)
+  # ===========================================================================
+  - id: cloud-backend:go-and-cloud-service-guard
+    repo: example/cloud-backend
+    rule: rules/go-and-cloud-service-guard.yaml
+    profile: rules/profiles/example-cloud-backend-service-guard.yaml
+    filePatterns: ["cmd/**/*.go", "internal/**/*.go", "deploy/**/*.tf"]
+  - id: cloud-backend:github-actions-and-helm-workflow-guard
+    repo: example/cloud-backend
+    rule: rules/github-actions-and-helm-workflow-guard.yaml
+    profile: rules/profiles/example-cloud-backend-github-workflows.yaml
+    filePatterns: [".github/workflows/*.yml", ".github/workflows/*.yaml"]

@@ -1,0 +1,239 @@
+# Generic Tell, Don't Ask rule. Repository scopes and source patterns are supplied by the profile.
+# Non-external methods are grouped by file so each caller file is evaluated once.
+schemaVersion: "1"
+name: tell-dont-ask-aggregate
+
+inputs:
+  repo: { mode: single, type: string }
+  base: { mode: single, type: string }
+  head: { mode: single, type: string }
+  profile:
+    mode: single
+    type:
+      object:
+        required:
+          id: string
+          profileVersion: number
+          unmatchedMeaning: string
+          appliesTo:
+            object:
+              required: { repo: string }
+              optional: { pinnedHead: string, pinnedBase: string }
+          sources:
+            array:
+              object:
+                required: { id: string, kind: string, path: string, claims: { array: string } }
+                optional: { revision: string }
+          matchers:
+            array:
+              object:
+                required: { id: string, kind: string, certainty: string, evidence: { array: string } }
+                optional: { prefix: string, contains: string, suffix: string, callName: string, pattern: string }
+        optional:
+          judgment:
+            object:
+              optional:
+                model: string
+                combineMode: string
+                thresholds:
+                  object:
+                    optional: { finding: number, clean: number }
+  matchers:
+    mode: single
+    type:
+      array:
+        object:
+          required: { id: string, kind: string, certainty: string, evidence: { array: string } }
+          optional: { prefix: string, contains: string, suffix: string, callName: string, pattern: string }
+nodes:
+  - { id: repo, type: input, config: { input: repo } }
+  - { id: base, type: input, config: { input: base } }
+  - { id: head, type: input, config: { input: head } }
+  - { id: profile, type: input, config: { input: profile } }
+  - { id: matchers, type: input, config: { input: matchers } }
+  - { id: headTree, type: git.materialize, config: {} }
+  - { id: diff, type: git.diff, config: {} }
+  - { id: headGraph, type: analyzer.build, config: { provider: joern } }
+
+  - id: headMethods
+    type: query
+    config:
+      intersectsDiff: true
+      diffSide: head
+      op: select
+      label: METHOD
+      where:
+        op: All
+        operands:
+          - { op: Exists, operands: [ { node: [ source, file ] } ] }
+          - { op: Exists, operands: [ { node: [ fields, isExternal ] } ] }
+          - { op: Equals, operands: [ { node: [ fields, isExternal ] }, { literal: false } ] }
+          - { op: Exists, operands: [ { node: [ fields, name ] } ] }
+          - { op: NotEquals, operands: [ { node: [ fields, name ] }, { literal: ":program" } ] }
+  - id: headRows
+    type: compose
+    config:
+      fields:
+        file: { field: [ source, file ] }
+        method: { field: [ fields ] }
+        sourceCode: { op: Coalesce, operands: [ { field: [ fields, sourceCode ] }, { field: [ fields, ownedSourceCode ] }, { field: [ fields, code ] }, { literal: "" } ] }
+  - { id: headGroups, type: group, config: { key: { field: [ file ] } } }
+
+  - id: headFacts0
+    type: compose
+    config:
+      inputs: { matchers: single }
+      fields:
+        file: { field: [ key ] }
+        fileSource:
+          op: Join
+          operands:
+            - map:
+                over: { field: [ members ] }
+                to: { elem: [ value, sourceCode ] }
+            - { literal: "\n" }
+        pf:
+          object:
+            aggregateScopes:
+              map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: domainAggregateScope } ] }, { op: Exists, operands: [ { elem: [ contains ] } ] } ] }
+                to: { elem: [ contains ] }
+            callerScopes:
+              map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: externalCallerScope } ] }, { op: Exists, operands: [ { elem: [ contains ] } ] } ] }
+                to: { elem: [ contains ] }
+            stateBranchPatterns:
+              map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: externalStateBranchPattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] }
+                to: { elem: [ pattern ] }
+            delegationPatterns:
+              map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: domainMethodDelegationPattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] }
+                to: { elem: [ pattern ] }
+        excludedIds:
+          map:
+            over:
+              filter:
+                over: { input: matchers }
+                where:
+                  op: All
+                  operands:
+                    - { op: Equals, operands: [ { elem: [ kind ] }, { literal: excluded } ] }
+                    - { op: Any, operands: [ { op: Exists, operands: [ { elem: [ prefix ] } ] }, { op: Exists, operands: [ { elem: [ contains ] } ] }, { op: Exists, operands: [ { elem: [ suffix ] } ] } ] }
+                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ prefix ] } ] }, { op: StartsWith, operands: [ { field: [ key ] }, { elem: [ prefix ] } ] }, { literal: true } ] }
+                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ contains ] } ] }, { op: Contains, operands: [ { field: [ key ] }, { elem: [ contains ] } ] }, { literal: true } ] }
+                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ suffix ] } ] }, { op: EndsWith, operands: [ { field: [ key ] }, { elem: [ suffix ] } ] }, { literal: true } ] }
+            to: { elem: [ id ] }
+
+  - id: headFacts
+    type: compose
+    config:
+      fields:
+        file: { field: [ file ] }
+        fileSource: { field: [ fileSource ] }
+        pf: { field: [ pf ] }
+        excludedIds: { field: [ excludedIds ] }
+        inCallerScope: { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ pf, callerScopes ] } ] }
+  - id: headCandidates
+    type: filter
+    config:
+      where: { field: [ inCallerScope ] }
+
+  - id: evaluated
+    type: compose
+    config:
+      fields:
+        file: { field: [ file ] }
+        fileSource: { field: [ fileSource ] }
+        pf: { field: [ pf ] }
+        excludedIds: { field: [ excludedIds ] }
+        externalAggregateStateBranch:
+          op: All
+          operands:
+            - { field: [ inCallerScope ] }
+            - { op: ContainsAny, operands: [ { field: [ fileSource ] }, { field: [ pf, stateBranchPatterns ] } ] }
+            - { op: Not, operands: [ { op: ContainsAny, operands: [ { field: [ fileSource ] }, { field: [ pf, delegationPatterns ] } ] } ] }
+
+  - id: reports
+    type: compose
+    config:
+      fields:
+        facts:
+          object:
+            file: { field: [ file ] }
+            fileSource: { field: [ fileSource ] }
+            externalAggregateStateBranch: { field: [ externalAggregateStateBranch ] }
+        report:
+          object:
+            ruleId: { literal: tell-dont-ask-aggregate }
+            publicReasonCode: { literal: tell-dont-ask-aggregate }
+            file: { field: [ file ] }
+            lineStart: { literal: 0 }
+            lineEnd: { literal: 0 }
+            subject: { field: [ file ] }
+            externalAggregateStateBranch: { field: [ externalAggregateStateBranch ] }
+            bucket:
+              op: If
+              operands:
+                - { op: Exists, operands: [ { field: [ excludedIds, 0 ] } ] }
+                - { literal: excluded }
+                - { op: If, operands: [ { field: [ externalAggregateStateBranch ] }, { literal: finding }, { literal: clean } ] }
+            reasons:
+              array:
+                - op: If
+                  operands:
+                    - { field: [ externalAggregateStateBranch ] }
+                    - { literal: "An external caller branches on aggregate state instead of asking the aggregate to decide." }
+                    - { literal: "The caller does not branch on profiled aggregate state without delegating to a domain method." }
+            evidence:
+              array:
+                - object:
+                    label: { literal: source }
+                    text: { field: [ fileSource ] }
+        headLink: { object: { file: { field: [ file ] }, line: { literal: 0 } } }
+
+  - { id: findings, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: finding } ] } } }
+  - { id: uncertain, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: uncertain } ] } } }
+  - { id: excluded, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: excluded } ] } } }
+  - { id: clean, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: clean } ] } } }
+  - { id: review, type: output, config: { name: review, inputs: { records: items, findings: items, uncertain: items, excluded: items, clean: items, deletionCoverage: items } } }
+
+edges:
+  - { from: repo.value, to: headTree.repo }
+  - { from: repo.value, to: diff.repo }
+  - { from: base.value, to: diff.base }
+  - { from: head.value, to: diff.head }
+  - { from: head.value, to: headTree.revision }
+  - { from: headTree.dir, to: headGraph.dir }
+  - { from: headGraph.graph, to: headMethods.graph }
+  - { from: diff.diff, to: headMethods.diff }
+  - { from: headMethods.nodes, to: headRows.items }
+  - { from: headRows.states, to: headGroups.items }
+  - { from: headGroups.groups, to: headFacts0.items }
+  - { from: matchers.value, to: headFacts0.matchers }
+  - { from: headFacts0.states, to: headFacts.items }
+  - { from: headFacts.states, to: headCandidates.items }
+  - { from: headCandidates.matched, to: evaluated.items }
+  - { from: evaluated.states, to: reports.items }
+  - { from: reports.states, to: findings.items }
+  - { from: reports.states, to: uncertain.items }
+  - { from: reports.states, to: excluded.items }
+  - { from: reports.states, to: clean.items }
+  - { from: reports.states, to: review.records }
+  - { from: findings.matched, to: review.findings }
+  - { from: uncertain.matched, to: review.uncertain }
+  - { from: excluded.matched, to: review.excluded }
+  - { from: clean.matched, to: review.clean }
+  - { from: diff.files, to: review.deletionCoverage }

@@ -1,0 +1,72 @@
+# Example monorepo project profile for prisma-tenant-isolation-and-upsert.
+# Project paths, tenant fields, call names, and model exemptions are caller data.
+
+id: example-monorepo-prisma-tenancy-profile
+profileVersion: 1
+appliesTo:
+  repo: example/monorepo
+unmatchedMeaning: "Unmatched files remain in scope; only explicitly excluded paths are omitted."
+sources:
+  - id: tree
+    kind: repository-tree
+    path: "."
+    claims:
+      - "Tenant-aware Prisma access is reviewed in application source files."
+  - id: database-guidance
+    kind: authored-doc
+    path: packages/database/AGENTS.md
+    claims:
+      - "Database lookups and writes must preserve tenant isolation."
+judgment:
+  model: "@cf/cloudflare/clef-flash"
+  combineMode: "max"
+  thresholds:
+    finding: 0.7
+    clean: 0.7
+
+matchers:
+  # Excluded paths.
+  - { id: ex-test-ts, kind: excluded, certainty: structural, evidence: [tree], suffix: ".test.ts" }
+  - { id: ex-test-tsx, kind: excluded, certainty: structural, evidence: [tree], suffix: ".test.tsx" }
+  - { id: ex-spec-ts, kind: excluded, certainty: structural, evidence: [tree], suffix: ".spec.ts" }
+  - { id: ex-spec-tsx, kind: excluded, certainty: structural, evidence: [tree], suffix: ".spec.tsx" }
+  - { id: ex-tests-dir, kind: excluded, certainty: structural, evidence: [tree], contains: "/__tests__/" }
+  - { id: ex-e2e-dir, kind: excluded, certainty: structural, evidence: [tree], contains: "/e2e/" }
+  - { id: ex-e2e-root, kind: excluded, certainty: structural, evidence: [tree], prefix: "e2e/" }
+  - { id: ex-fixtures, kind: excluded, certainty: structural, evidence: [tree], contains: "/fixtures/" }
+  - { id: ex-dts, kind: excluded, certainty: structural, evidence: [tree], suffix: ".d.ts" }
+
+  # Prisma operation names.
+  - { id: call-find-unique, kind: uniqueLookupCall, certainty: structural, evidence: [tree], callName: "findUnique" }
+  - { id: call-find-unique-throw, kind: uniqueLookupCall, certainty: structural, evidence: [tree], callName: "findUniqueOrThrow" }
+  - { id: call-upsert, kind: upsertCall, certainty: structural, evidence: [tree], callName: "upsert" }
+  - { id: call-delete, kind: singleDeleteCall, certainty: structural, evidence: [tree], callName: "delete" }
+  - { id: call-update, kind: singleDeleteCall, certainty: structural, evidence: [tree], callName: "update" }
+
+  # Tenant scope fields.
+  - { id: tenant-org, kind: tenantScopeField, certainty: documented, evidence: [database-guidance], fieldName: "orgId" }
+  - { id: tenant-id, kind: tenantScopeField, certainty: documented, evidence: [database-guidance], fieldName: "tenantId" }
+  - { id: tenant-user, kind: tenantScopeField, certainty: documented, evidence: [database-guidance], fieldName: "userId" }
+  - { id: tenant-member, kind: tenantScopeField, certainty: documented, evidence: [database-guidance], fieldName: "memberId" }
+  - { id: tenant-organization, kind: tenantScopeField, certainty: documented, evidence: [database-guidance], fieldName: "organizationId" }
+
+  # Helpers which construct a compound where object.
+  - { id: helper-pick, kind: compoundWhereHelper, certainty: structural, evidence: [tree], callName: "pick" }
+  - { id: helper-find-scoped, kind: compoundWhereHelper, certainty: structural, evidence: [tree], callName: "findScopedRecord" }
+  - { id: helper-resolve-shared, kind: compoundWhereHelper, certainty: structural, evidence: [tree], callName: "resolveSharedItem" }
+  - { id: helper-find-owned, kind: compoundWhereHelper, certainty: structural, evidence: [tree], callName: "findOwned" }
+  - { id: helper-get-owned, kind: compoundWhereHelper, certainty: structural, evidence: [tree], callName: "getOwned" }
+
+  # Global/root models whose unique id is not tenant scoped.
+  - { id: exempt-organization-dot, kind: tenantExemptModel, certainty: documented, evidence: [database-guidance], modelGlob: ".organization" }
+  - { id: exempt-user-dot, kind: tenantExemptModel, certainty: documented, evidence: [database-guidance], modelGlob: ".user" }
+  - { id: exempt-organization, kind: tenantExemptModel, certainty: documented, evidence: [database-guidance], modelGlob: "organization" }
+  - { id: exempt-user, kind: tenantExemptModel, certainty: documented, evidence: [database-guidance], modelGlob: "user" }
+
+  # Receivers which identify Prisma clients, transactions, or repositories.
+  - { id: receiver-prisma, kind: prismaReceiverPattern, certainty: structural, evidence: [tree], pattern: "prisma." }
+  - { id: receiver-tx, kind: prismaReceiverPattern, certainty: structural, evidence: [tree], pattern: "tx." }
+  - { id: receiver-txn, kind: prismaReceiverPattern, certainty: structural, evidence: [tree], pattern: "txn." }
+  - { id: receiver-db, kind: prismaReceiverPattern, certainty: structural, evidence: [tree], pattern: "db." }
+  - { id: receiver-repository, kind: prismaReceiverPattern, certainty: structural, evidence: [tree], pattern: "Repository" }
+  - { id: receiver-client, kind: prismaReceiverPattern, certainty: structural, evidence: [tree], pattern: "client." }

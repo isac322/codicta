@@ -1,0 +1,40 @@
+# Example monorepo project profile for prisma-json-rmw-for-update-lock.
+# Paths, call names, and source patterns are profile data.
+
+id: example-monorepo-json-rmw-lock-profile
+profileVersion: 1
+appliesTo:
+  repo: example/monorepo
+unmatchedMeaning: "Unmatched files remain in scope; only explicitly excluded paths are omitted."
+sources:
+  - id: tree
+    kind: repository-tree
+    path: "."
+    claims:
+      - "Application source files are reviewed for JSON read-modify-write updates."
+
+matchers:
+  # Excluded paths.
+  - { id: ex-test-ts, kind: excluded, certainty: structural, evidence: [tree], suffix: ".test.ts" }
+  - { id: ex-spec-ts, kind: excluded, certainty: structural, evidence: [tree], suffix: ".spec.ts" }
+  - { id: ex-tests-dir, kind: excluded, certainty: structural, evidence: [tree], contains: "/__tests__/" }
+  - { id: ex-e2e-dir, kind: excluded, certainty: structural, evidence: [tree], contains: "/e2e/" }
+  - { id: ex-fixtures-dir, kind: excluded, certainty: structural, evidence: [tree], contains: "/fixtures/" }
+  - { id: ex-dts, kind: excluded, certainty: structural, evidence: [tree], suffix: ".d.ts" }
+
+  # Update calls.
+  - { id: method-update, kind: updateMethodCall, certainty: structural, evidence: [tree], callName: "update" }
+
+  # App-side JSON read-modify-write patterns.
+  - { id: spread-record, kind: jsonSpreadMergePattern, certainty: structural, evidence: [tree], pattern: "{ ...record" }
+  - { id: spread-record-paren, kind: jsonSpreadMergePattern, certainty: structural, evidence: [tree], pattern: "{ ...(record" }
+  - { id: spread-current, kind: jsonSpreadMergePattern, certainty: structural, evidence: [tree], pattern: "{ ...current" }
+  - { id: spread-existing, kind: jsonSpreadMergePattern, certainty: structural, evidence: [tree], pattern: "{ ...existing" }
+  - { id: spread-existing-property, kind: jsonSpreadMergePattern, certainty: structural, evidence: [tree], pattern: "...existing." }
+  - { id: spread-record-property, kind: jsonSpreadMergePattern, certainty: structural, evidence: [tree], pattern: "...record." }
+
+  # Database row-lock pattern.
+  - { id: row-lock, kind: rowLockPattern, certainty: structural, evidence: [tree], pattern: "FOR UPDATE" }
+  - { id: row-lock-account, kind: rowLockPattern, certainty: structural, evidence: [tree], pattern: "lockAccountRow(" }
+  - { id: row-lock-workspace, kind: rowLockPattern, certainty: structural, evidence: [tree], pattern: "lockWorkspaceRow(" }
+  - { id: row-lock-generic, kind: rowLockPattern, certainty: structural, evidence: [tree], pattern: "lockRow(" }
