@@ -2,7 +2,7 @@
 
 Codicta is an architectural code review engine built for Bun. It runs declarative YAML DAGs that combine static analysis with narrow, structured AI judgments over pull request diffs.
 
-This repository provides the Bun library runtime ([src/api.ts](src/api.ts)), 31 rule DAGs, 36 example repository profiles, demonstration runners, a read-only review viewer, and a conformance test suite. There is no standalone CLI or hosted server package yet.
+This repository provides the ESM SDK package ([src/api.ts](src/api.ts), targeting Bun and Node.js 22+), 31 rule DAGs, 36 example repository profiles, demonstration runners, a read-only review viewer, and a conformance test suite. There is no standalone CLI or hosted server package yet.
 
 ## How it works
 
@@ -19,7 +19,7 @@ Each rule separates mechanics from project conventions:
 
 | Path | Purpose |
 | --- | --- |
-| [src/api.ts](src/api.ts) | Public Bun library entrypoint exporting `loadGraph`, `validateGraph`, `runGraph`, and providers |
+| [src/api.ts](src/api.ts) | Public ESM SDK entrypoint exporting `loadGraph`, `validateGraph`, `runGraph`, providers, builtin rule helpers, and `checkCodictaEnvironment` |
 | `src/` | YAML graph loader/validator, operand evaluator, DAG runtime, Joern CPG exporter, and Jev providers |
 | `rules/` | 31 declarative rule YAML DAGs covering layering, concurrency fan-out, DB error handling, security, CI, and infrastructure |
 | `rules/profiles/` | 36 synthetic example profiles referenced by [rules/registry.yaml](rules/registry.yaml) |
@@ -33,17 +33,23 @@ Each rule separates mechanics from project conventions:
 
 ### Requirements
 
-- Bun and git
-- Joern CLI (`v4.0.701` or newer for full CPG analysis, with JDK 21) and language toolchains required by the analyzed repo (`go`, `cargo`/`rustc` where applicable)
+- Bun or Node.js 22+ (ESM)
+- `git`
+- Joern CLI (`v4.0.701` or newer, with JDK 21+) and language toolchains required by the analyzed repo (`go`, `cargo`/`rustc`) when running CPG-backed rules; artifact-only rules work with `ArtifactAnalyzerProvider` and require no Joern or JVM
+- On macOS, GNU `greadlink` in `PATH` when running Joern scripts
 - Judge credentials passed explicitly via environment variables (`TYPESAFE_API_KEY` or `CLOUDFLARE_CLEF_CREDENTIAL`); the runtime never searches home directories or config files automatically
 
-### Install and run checks
+### Install, build, and run checks
 
 ```sh
 bun install
+bun run build
 bun test
 bun run typecheck
+bun run typecheck:node
 ```
+
+`bun run build` produces `dist/api.js` (Node/ESM), `dist/api.bun.js` (selected automatically via the `"bun"` export condition), `dist/types/api.d.ts`, and `dist/exporter/export.sc`.
 
 ## Library API
 
@@ -51,14 +57,21 @@ Callers validate rule YAML and execute DAGs through explicit provider instances 
 
 ```ts
 import {
-  loadGraph,
-  validateGraph,
-  runGraph,
-  JoernAnalyzerProvider,
+  ArtifactAnalyzerProvider,
+  checkCodictaEnvironment,
   HttpJevProvider,
+  JoernAnalyzerProvider,
+  loadBuiltinRule,
+  runGraph,
+  validateGraph,
 } from "codicta";
 
-const loaded = loadGraph(yamlText);
+const env = await checkCodictaEnvironment({ joernHome, javaHome, languages: ["JSSRC"] });
+if (!env.ok) {
+  throw new Error(env.missing.map((item) => `${item.tool}: ${item.message}`).join("; "));
+}
+
+const loaded = loadBuiltinRule("domain-logic-leakage");
 if (!loaded.ok) throw new Error("Invalid rule spec");
 
 const checked = validateGraph(loaded.spec);
@@ -66,7 +79,7 @@ if (!checked.ok) throw new Error("Invalid rule DAG");
 
 const result = await runGraph(loaded.spec, inputs, {
   providers: {
-    analyzer: new JoernAnalyzerProvider({ joernHome, javaHome, env }),
+    analyzer: new JoernAnalyzerProvider({ joernHome, javaHome, env: process.env as Record<string, string> }),
     jev: new HttpJevProvider({ baseUrl, apiKey }),
   },
   maxConcurrency: 4,
@@ -74,6 +87,10 @@ const result = await runGraph(loaded.spec, inputs, {
   maxWallMs: 600_000,
 });
 ```
+
+Use `new ArtifactAnalyzerProvider()` in place of `JoernAnalyzerProvider` for rules whose `analyzer.build` nodes use `includeFiles` without a `language` (such as Terraform, Kubernetes, workflow, SQL migration, or Prisma schema rules); `ArtifactAnalyzerProvider` does not spawn Joern or a JVM, and `checkCodictaEnvironment({ requireJoern: false })` verifies that `git` is ready.
+
+Use `listBuiltinRules()` and `getBuiltinRulesDir()` to discover or load rules bundled in `rules/`.
 
 Key runtime behavior:
 

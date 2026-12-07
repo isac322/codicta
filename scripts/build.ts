@@ -1,0 +1,96 @@
+#!/usr/bin/env bun
+import { execFileSync } from "node:child_process";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT = fileURLToPath(new URL("../", import.meta.url));
+const DIST = path.join(ROOT, "dist");
+const TYPES_DIR = path.join(DIST, "types");
+const ENTRYPOINT = path.join(ROOT, "src/api.ts");
+
+function run(cmd: string, args: readonly string[]): void {
+  execFileSync(cmd, [...args], { cwd: ROOT, stdio: "inherit" });
+}
+
+async function buildBundle(target: "node" | "bun", naming: string): Promise<void> {
+  const result = await Bun.build({
+    entrypoints: [ENTRYPOINT],
+    outdir: DIST,
+    naming,
+    target,
+    format: "esm",
+    packages: "external",
+    sourcemap: "linked",
+  });
+  if (!result.success) {
+    const details = result.logs.map((log) => log.message).join("\n");
+    throw new Error(`Bun.build(${target}) failed:\n${details}`);
+  }
+}
+
+function walkDts(dir: string, out: string[] = []): string[] {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) walkDts(full, out);
+    else if (entry.isFile() && entry.name.endsWith(".d.ts")) out.push(full);
+  }
+  return out;
+}
+
+function resolveDtsSpecifier(fileDir: string, spec: string): string {
+  if (!spec.startsWith("./") && !spec.startsWith("../")) return spec;
+  if (/\.(?:[cm]?js|json)$/i.test(spec)) return spec;
+  const resolved = path.resolve(fileDir, spec);
+  if (existsSync(`${resolved}.d.ts`) || existsSync(`${resolved}.d.mts`)) {
+    return `${spec}.js`;
+  }
+  if (existsSync(resolved) && statSync(resolved).isDirectory()) {
+    if (existsSync(path.join(resolved, "index.d.ts")) || existsSync(path.join(resolved, "index.d.mts"))) {
+      return `${spec.replace(/\/+$/, "")}/index.js`;
+    }
+  }
+  return spec;
+}
+
+function rewriteDtsRelativeSpecifiers(dir: string): void {
+  const relImportRe = /((?:from|import)\s+["'])(\.\.?\/[^"']+)(["'])/g;
+  const sideEffectImportRe = /(import\s+["'])(\.\.?\/[^"']+)(["'])/g;
+  for (const file of walkDts(dir)) {
+    const fileDir = path.dirname(file);
+    const original = readFileSync(file, "utf8");
+    const updated = original
+      .replace(relImportRe, (_m, pre: string, spec: string, post: string) => `${pre}${resolveDtsSpecifier(fileDir, spec)}${post}`)
+      .replace(sideEffectImportRe, (_m, pre: string, spec: string, post: string) => `${pre}${resolveDtsSpecifier(fileDir, spec)}${post}`);
+    if (updated !== original) writeFileSync(file, updated, "utf8");
+  }
+}
+
+rmSync(DIST, { recursive: true, force: true });
+mkdirSync(DIST, { recursive: true });
+
+// 1. Node / standard ESM bundle.
+await buildBundle("node", "api.js");
+
+// 2. Bun-optimized ESM bundle selected automatically via the `"bun"` export condition.
+await buildBundle("bun", "api.bun.js");
+
+// 3. Runtime exporter script referenced relative to dist/api*.js via ./exporter/export.sc.
+cpSync(path.join(ROOT, "src/providers/analyzer/exporter/export.sc"), path.join(DIST, "exporter/export.sc"));
+
+// 4. Node-compatible declaration files (.d.ts) with explicit ESM .js extensions.
+const tscBin = path.join(ROOT, "node_modules/.bin/tsc");
+run(tscBin, ["-p", "tsconfig.build.json"]);
+rewriteDtsRelativeSpecifiers(TYPES_DIR);
+
+for (const required of [
+  path.join(DIST, "api.js"),
+  path.join(DIST, "api.bun.js"),
+  path.join(TYPES_DIR, "api.d.ts"),
+  path.join(DIST, "exporter/export.sc"),
+]) {
+  if (!existsSync(required)) {
+    throw new Error(`codicta build failed: missing output ${required}`);
+  }
+}
+console.log("Built codicta ESM SDK (dist/api.js, dist/api.bun.js, dist/types/api.d.ts, dist/exporter/export.sc)");

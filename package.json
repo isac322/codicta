@@ -1,12 +1,33 @@
 {
   "name": "codicta",
-  "private": true,
+  "version": "0.1.0",
+  "description": "Declarative DAG-based code review rule engine combining static analysis and structured AI judgment",
   "type": "module",
-  "exports": {
-    ".": "./src/api.ts"
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22.0.0"
   },
+  "main": "./dist/api.js",
+  "types": "./dist/types/api.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/types/api.d.ts",
+      "bun": "./dist/api.bun.js",
+      "import": "./dist/api.js",
+      "default": "./dist/api.js"
+    },
+    "./rules/*": "./rules/*"
+  },
+  "files": [
+    "dist",
+    "rules",
+    "README.md"
+  ],
   "scripts": {
+    "build": "bun scripts/build.ts",
+    "prepack": "bun run build",
     "typecheck": "bun check",
+    "typecheck:node": "tsc -p tsconfig.build.json --noEmit",
     "test": "bun test",
     "review:domain": "bun examples/run-domain.ts",
     "review:viewer": "bun scripts/review-viewer/server.ts"
@@ -15,6 +36,8 @@
     "yaml": "^2.9.1"
   },
   "devDependencies": {
-    "@types/bun": "^1.4.5"
+    "@types/bun": "^1.4.5",
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
   }
 }

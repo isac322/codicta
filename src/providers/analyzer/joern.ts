@@ -1,12 +1,11 @@
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { mkdtemp, readFile, realpath, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import * as readline from "node:readline";
 import { fileURLToPath } from "node:url";
-import { parseJoernBuildOptions, type JoernBuildOptions, type JoernLanguage } from "../../spec/analyzer-options";
+import type { JoernBuildOptions, JoernLanguage } from "../../spec/analyzer-options";
 import { ProviderError } from "../../spec/errors";
 import type {
   AnalyzerGraph,
@@ -17,7 +16,13 @@ import type {
   TraverseResult,
   TraverseSpec,
 } from "../../spec/types";
+import { CpgIndexStore, createEmptyExport, validateBuildTarget } from "./artifact";
 import { injectArtifactsIntoExport, scanArtifactFiles } from "./artifact-index";
+import {
+  checkCodictaEnvironment,
+  type CheckCodictaEnvironmentOptions,
+  type CodictaEnvironmentReport,
+} from "./environment";
 import { parseCpgExportStream, type CpgExport } from "./export-schema";
 import { CpgIndex, normalizeSourcePath } from "./graph-index";
 
@@ -43,14 +48,6 @@ const EXPORTER_SCRIPT = fileURLToPath(new URL("./exporter/export.sc", import.met
 const OUTPUT_TAIL_BYTES = 4096;
 const KILL_GRACE_MS = 5000;
 
-/** Re-validates `build` options for direct provider calls; graph validation already ran the same parser. */
-function buildOptions(options: unknown): JoernBuildOptions {
-  const errors: string[] = [];
-  const parsed = parseJoernBuildOptions(options, errors);
-  if (errors.length > 0) throw new ProviderError("config", errors[0] ?? "invalid analyzer.build options");
-  return parsed;
-}
-
 interface CommandResult {
   code: number | null;
   signal: NodeJS.Signals | null;
@@ -70,7 +67,7 @@ function runCommand(
   const child = spawn(command, args, { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
   let tail = "";
   const collect = (chunk: Buffer): void => {
-    tail = (tail + chunk.toString("utf8")).slice(-OUTPUT_TAIL_BYTES);
+    tail = (tail + chunk.toString("utf8")).slice(-OUTPUT_LIMIT);
   };
   child.stdout.on("data", collect);
   child.stderr.on("data", collect);
@@ -105,13 +102,7 @@ function runCommand(
   return promise;
 }
 
-async function isDirectory(p: string): Promise<boolean> {
-  try {
-    return (await stat(p)).isDirectory();
-  } catch {
-    return false;
-  }
-}
+const OUTPUT_LIMIT = OUTPUT_TAIL_BYTES;
 
 /**
  * Joern-backed `AnalyzerProvider` (RFC §7.1). `build` runs `joern-parse
@@ -122,8 +113,10 @@ async function isDirectory(p: string): Promise<boolean> {
  */
 export class JoernAnalyzerProvider implements AnalyzerProvider {
   private readonly joernHome: string;
+  private readonly javaHome?: string;
+  private readonly baseEnv: Record<string, string>;
   private readonly env: Record<string, string>;
-  private readonly graphs = new Map<string, CpgIndex>();
+  private readonly store = new CpgIndexStore();
 
   constructor(config: JoernAnalyzerProviderConfig) {
     if (config.joernHome === "") throw new ProviderError("config", "joernHome is required");
@@ -131,9 +124,11 @@ export class JoernAnalyzerProvider implements AnalyzerProvider {
       throw new ProviderError("config", "maxHeap must look like 4g, 3072m or a byte count");
     }
     this.joernHome = path.resolve(config.joernHome);
+    this.baseEnv = { ...config.env };
     const env: Record<string, string> = { ...config.env };
     if (config.javaHome !== undefined) {
       const javaHome = path.resolve(config.javaHome);
+      this.javaHome = javaHome;
       env.JAVA_HOME = javaHome;
       const bin = path.join(javaHome, "bin");
       env.PATH = env.PATH === undefined || env.PATH === "" ? bin : `${bin}${path.delimiter}${env.PATH}`;
@@ -145,17 +140,20 @@ export class JoernAnalyzerProvider implements AnalyzerProvider {
     this.env = env;
   }
 
+  /** Probes whether Joern, JDK 21+, `git`, and optional language toolchains work with this provider's configuration. */
+  check(
+    options?: Omit<CheckCodictaEnvironmentOptions, "joernHome" | "javaHome" | "env">,
+  ): Promise<CodictaEnvironmentReport> {
+    return checkCodictaEnvironment({
+      ...options,
+      joernHome: this.joernHome,
+      javaHome: this.javaHome,
+      env: this.baseEnv,
+    });
+  }
+
   async build(ctx: ExecutionContext, dir: string, options?: unknown): Promise<AnalyzerGraph> {
-    const opts = buildOptions(options);
-    const repoRoot = path.resolve(dir);
-    if (!(await isDirectory(repoRoot))) throw new ProviderError("config", `analyzer.build directory does not exist: ${dir}`);
-    const inputRoot = opts.root === undefined ? repoRoot : path.resolve(repoRoot, opts.root);
-    if (!(await isDirectory(inputRoot))) {
-      throw new ProviderError("config", `analyzer.build option 'root' is not a directory: ${opts.root ?? ""}`);
-    }
-    const repoRoots = [...new Set([repoRoot, await realpath(repoRoot)])];
-    const inputRoots = [...new Set([inputRoot, await realpath(inputRoot)])];
-    ctx.signal.throwIfAborted();
+    const { opts, repoRoot, inputRoot, repoRoots, inputRoots } = await validateBuildTarget(ctx, dir, options);
 
     const artifactOnly = opts.includeFiles !== undefined && opts.language === undefined;
     const language: JoernLanguage = opts.language ?? JOERN_LANGUAGE;
@@ -163,13 +161,7 @@ export class JoernAnalyzerProvider implements AnalyzerProvider {
     try {
       let exported: CpgExport;
       if (artifactOnly || scratch === undefined) {
-        exported = {
-          overlays: [],
-          overlayNames: { dataFlow: "", controlFlow: "", callGraph: "" },
-          nodes: [],
-          edges: { ast: [], call: [], cdg: [], ref: [], reachingDef: [] },
-          droppedEdges: {},
-        };
+        exported = createEmptyExport();
       } else {
         const cpgFile = path.join(scratch, "cpg.bin");
         const exportFile = path.join(scratch, "export.ndjson");
@@ -231,9 +223,10 @@ export class JoernAnalyzerProvider implements AnalyzerProvider {
         artifactFields = injectArtifactsIntoExport(exported, files, artifacts);
       }
       ctx.signal.throwIfAborted();
-      const id = `joern:${randomUUID()}`;
-      this.graphs.set(id, new CpgIndex({ export: exported, files, resolveFile, language, artifactFields }));
-      return { id };
+      return this.store.register(
+        "joern",
+        new CpgIndex({ export: exported, files, resolveFile, language, artifactFields }),
+      );
     } finally {
       if (scratch !== undefined) await rm(scratch, { recursive: true, force: true });
     }
@@ -247,23 +240,15 @@ export class JoernAnalyzerProvider implements AnalyzerProvider {
     }
   }
 
-  private index(graph: AnalyzerGraph): CpgIndex {
-    const index = this.graphs.get(graph.id);
-    if (index === undefined) throw new ProviderError("provider", `unknown or disposed analyzer graph ${graph.id}`);
-    return index;
+  query(ctx: ExecutionContext, graph: AnalyzerGraph, op: QueryOp): Promise<AnalyzerRecord[]> {
+    return this.store.query(ctx, graph, op);
   }
 
-  async query(ctx: ExecutionContext, graph: AnalyzerGraph, op: QueryOp): Promise<AnalyzerRecord[]> {
-    ctx.signal.throwIfAborted();
-    return this.index(graph).query(op);
+  traverse(ctx: ExecutionContext, graph: AnalyzerGraph, roots: string[], spec: TraverseSpec): Promise<TraverseResult> {
+    return this.store.traverse(ctx, graph, roots, spec);
   }
 
-  async traverse(ctx: ExecutionContext, graph: AnalyzerGraph, roots: string[], spec: TraverseSpec): Promise<TraverseResult> {
-    ctx.signal.throwIfAborted();
-    return this.index(graph).traverse(roots, spec);
-  }
-
-  async dispose(_ctx: ExecutionContext, graph: AnalyzerGraph): Promise<void> {
-    this.graphs.delete(graph.id);
+  dispose(ctx: ExecutionContext, graph: AnalyzerGraph): Promise<void> {
+    return this.store.dispose(ctx, graph);
   }
 }

@@ -12,14 +12,23 @@ export {
   type ValidationResult,
 } from "./spec/graph";
 export { validateInputs } from "./spec/inputs";
+export { getBuiltinRulesDir, listBuiltinRules, loadBuiltinRule } from "./spec/builtins";
 export { ProviderError, isRetryable, type ProviderErrorKind, type ValidationError } from "./spec/errors";
 export type * from "./spec/types";
 export { DEFAULT_MAX_CONCURRENCY, runGraph, type RunOptions, type RunProviders } from "./runtime";
 export { HttpJevProvider, type HttpJevProviderConfig } from "./providers/jev";
 export { CloudflareClefProvider, type CloudflareClefProviderConfig, parseCloudflareCredential } from "./providers/jev";
 export {
+  ArtifactAnalyzerProvider,
   JoernAnalyzerProvider,
+  checkCodictaEnvironment,
+  type CheckCodictaEnvironmentOptions,
+  type CodictaEnvironmentReport,
+  type DependencyCheck,
+  type DependencyStatus,
   type JoernAnalyzerProviderConfig,
+  type JoernBuildOptions,
+  type JoernLanguage,
 } from "./providers/analyzer";
 export {
   loadRepoRules,
