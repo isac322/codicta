@@ -1,13 +1,12 @@
 import { spawn } from "node:child_process";
-import { createReadStream } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
-import * as readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import type { JoernBuildOptions, JoernLanguage } from "../../spec/analyzer-options";
 import { ProviderError } from "../../spec/errors";
 import type {
+  AnalyzerBuildMeta,
   AnalyzerGraph,
   AnalyzerProvider,
   AnalyzerRecord,
@@ -16,14 +15,14 @@ import type {
   TraverseResult,
   TraverseSpec,
 } from "../../spec/types";
-import { CpgIndexStore, createEmptyExport, validateBuildTarget } from "./artifact";
+import { CpgIndexStore, createEmptyExport, validateBuildTarget, type ValidatedBuildTarget } from "./artifact";
 import { injectArtifactsIntoExport, scanArtifactFiles } from "./artifact-index";
+import { CpgExportCache, CpgIndexCache, EXPORT_FILE, exportCacheKey, readJoernExport, type CpgSnapshot } from "./cpg-cache";
 import {
   checkCodictaEnvironment,
   type CheckCodictaEnvironmentOptions,
   type CodictaEnvironmentReport,
 } from "./environment";
-import { parseCpgExportStream, type CpgExport } from "./export-schema";
 import { CpgIndex, normalizeSourcePath } from "./graph-index";
 
 export interface JoernAnalyzerProviderConfig {
@@ -38,6 +37,12 @@ export interface JoernAnalyzerProviderConfig {
   env?: Record<string, string>;
   /** JVM max heap such as `4g`, appended to JAVA_OPTS as `-Xmx<maxHeap>`. */
   maxHeap?: string;
+  /** Maximum idle graphs retained in memory (default: 2; 0 disables retention). */
+  keepGraphs?: number;
+  /** Absolute path to an optional on-disk export cache. */
+  cacheDir?: string;
+  /** Maximum disk entries (default: 4). Oldest access time recorded as mtime is evicted first. */
+  cacheMaxEntries?: number;
 }
 
 export type { JoernBuildOptions, JoernLanguage };
@@ -105,11 +110,10 @@ function runCommand(
 const OUTPUT_LIMIT = OUTPUT_TAIL_BYTES;
 
 /**
- * Joern-backed `AnalyzerProvider` (RFC §7.1). `build` runs `joern-parse
- * --language JSSRC` and the fixed `exporter/export.sc`, then serves query and
- * traverse from the validated export in memory. No cache: every build is a
- * fresh subprocess run in a provider-owned scratch directory that is removed
- * before `build` returns; `dispose` drops the in-memory graph.
+ * Joern-backed `AnalyzerProvider` (RFC §7.1). Query and traverse use the
+ * validated export in memory. Builds of a known revision share an index when
+ * their build options match; each build owns a separate handle. Disposed
+ * indexes can be reused, and an optional disk cache reuses raw exports.
  */
 export class JoernAnalyzerProvider implements AnalyzerProvider {
   private readonly joernHome: string;
@@ -117,12 +121,28 @@ export class JoernAnalyzerProvider implements AnalyzerProvider {
   private readonly baseEnv: Record<string, string>;
   private readonly env: Record<string, string>;
   private readonly store = new CpgIndexStore();
+  private readonly indexes: CpgIndexCache;
+  private readonly indexReleases = new Map<string, () => void>();
+  private readonly diskCache?: CpgExportCache;
 
   constructor(config: JoernAnalyzerProviderConfig) {
     if (config.joernHome === "") throw new ProviderError("config", "joernHome is required");
     if (config.maxHeap !== undefined && !/^[1-9][0-9]*[kKmMgG]?$/.test(config.maxHeap)) {
       throw new ProviderError("config", "maxHeap must look like 4g, 3072m or a byte count");
     }
+    const keepGraphs = config.keepGraphs ?? 2;
+    if (!Number.isSafeInteger(keepGraphs) || keepGraphs < 0) {
+      throw new ProviderError("config", "keepGraphs must be a non-negative integer");
+    }
+    const cacheMaxEntries = config.cacheMaxEntries ?? 4;
+    if (!Number.isSafeInteger(cacheMaxEntries) || cacheMaxEntries < 1) {
+      throw new ProviderError("config", "cacheMaxEntries must be a positive integer");
+    }
+    if (config.cacheDir !== undefined) {
+      if (!path.isAbsolute(config.cacheDir)) throw new ProviderError("config", "cacheDir must be an absolute path");
+      this.diskCache = new CpgExportCache(config.cacheDir, cacheMaxEntries);
+    }
+    this.indexes = new CpgIndexCache(keepGraphs);
     this.joernHome = path.resolve(config.joernHome);
     this.baseEnv = { ...config.env };
     const env: Record<string, string> = { ...config.env };
@@ -152,83 +172,118 @@ export class JoernAnalyzerProvider implements AnalyzerProvider {
     });
   }
 
-  async build(ctx: ExecutionContext, dir: string, options?: unknown): Promise<AnalyzerGraph> {
-    const { opts, repoRoot, inputRoot, repoRoots, inputRoots } = await validateBuildTarget(ctx, dir, options);
-
+  async build(ctx: ExecutionContext, dir: string, options?: unknown, meta?: AnalyzerBuildMeta): Promise<AnalyzerGraph> {
+    const target = await validateBuildTarget(ctx, dir, options);
+    const { opts, repoRoot, inputRoot } = target;
     const artifactOnly = opts.includeFiles !== undefined && opts.language === undefined;
-    const language: JoernLanguage = opts.language ?? JOERN_LANGUAGE;
-    const scratch = artifactOnly ? undefined : await mkdtemp(path.join(tmpdir(), "codicta-joern-"));
-    try {
-      let exported: CpgExport;
-      if (artifactOnly || scratch === undefined) {
-        exported = createEmptyExport();
-      } else {
-        const cpgFile = path.join(scratch, "cpg.bin");
-        const exportFile = path.join(scratch, "export.ndjson");
-        await this.run(ctx, "joern-parse", [inputRoot, "--language", language, "--output", cpgFile], scratch);
-        await this.run(
-          ctx,
-          "joern",
-          ["--script", EXPORTER_SCRIPT, "--param", `cpgFile=${cpgFile}`, "--param", `out=${exportFile}`],
-          scratch,
-        );
-        const stream = createReadStream(exportFile, "utf8");
-        const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
-        try {
-          exported = await parseCpgExportStream(lines);
-        } catch (error) {
-          if (error instanceof ProviderError) throw error;
-          const code = (error as NodeJS.ErrnoException).code;
-          const message = code === "ENOENT" ? "Joern exporter produced no output" : "failed to read Joern export";
-          throw new ProviderError("provider", message, { cause: error });
-        } finally {
-          lines.close();
-          stream.destroy();
-        }
-      }
-      const files = new Map<string, string>();
-      const resolved = new Map<string, string | undefined>();
-      const resolveFile = (filename: string): string | undefined => {
-        if (files.has(filename)) return filename;
-        if (!resolved.has(filename)) {
-          let rel: string | undefined;
-          for (const root of [...inputRoots, ...repoRoots]) {
+    const language = opts.language ?? JOERN_LANGUAGE;
+    if (artifactOnly || meta?.revision === undefined) {
+      const index = await this.buildIndex(ctx, target, language, artifactOnly);
+      return this.store.register("joern", index);
+    }
+
+    const snapshot = JSON.stringify([meta.revision, language, path.relative(repoRoot, inputRoot)]);
+    const key = JSON.stringify([snapshot, opts.includeFiles]);
+    const lease = await this.indexes.acquire(ctx, key, (context) => this.buildIndex(context, target, language, false, snapshot));
+    const graph = this.store.register("joern", lease.index);
+    this.indexReleases.set(graph.id, lease.release);
+    return graph;
+  }
+
+  private async buildIndex(
+    ctx: ExecutionContext,
+    target: ValidatedBuildTarget,
+    language: JoernLanguage,
+    artifactOnly: boolean,
+    snapshotKey?: string,
+  ): Promise<CpgIndex> {
+    const { opts, repoRoot, inputRoot, repoRoots, inputRoots } = target;
+    const { exported, repoRoots: exportRoots } = artifactOnly
+      ? { exported: createEmptyExport(), repoRoots }
+      : await this.loadExport(ctx, target, language, snapshotKey);
+    const files = new Map<string, string>();
+    const resolved = new Map<string, string | undefined>();
+    const roots = [...inputRoots, ...repoRoots];
+    const resolveFile = (filename: string): string | undefined => {
+      if (files.has(filename)) return filename;
+      if (!resolved.has(filename)) {
+        let rel: string | undefined;
+        if (path.isAbsolute(filename)) {
+          // A cached export may have been generated in a different worktree.
+          rel = normalizeSourcePath(filename, inputRoot, exportRoots);
+        } else {
+          for (const root of roots) {
             rel = normalizeSourcePath(filename, root, repoRoots);
             if (rel !== undefined && files.has(rel)) break;
           }
           if (rel === undefined) {
-            for (const root of [...inputRoots, ...repoRoots]) {
+            for (const root of roots) {
               rel = normalizeSourcePath(filename, root, repoRoots);
               if (rel !== undefined) break;
             }
           }
-          resolved.set(filename, rel);
         }
-        return resolved.get(filename);
-      };
-      for (const node of exported.nodes) {
-        const filename = node.props.filename;
-        if (node.label !== "METHOD" || typeof filename !== "string") continue;
-        const rel = resolveFile(filename);
-        if (rel === undefined || files.has(rel)) continue;
-        try {
-          files.set(rel, await readFile(path.join(repoRoot, rel), "utf8"));
-        } catch {
-          // Unreadable or non-regular file: records of this file carry no source.
-        }
+        resolved.set(filename, rel);
       }
-      let artifactFields: Map<string, Record<string, unknown>> | undefined;
-      if (opts.includeFiles !== undefined) {
-        const artifacts = await scanArtifactFiles(repoRoots, inputRoot, opts.includeFiles);
-        artifactFields = injectArtifactsIntoExport(exported, files, artifacts);
+      return resolved.get(filename);
+    };
+    for (const node of exported.nodes) {
+      const filename = node.props.filename;
+      if (node.label !== "METHOD" || typeof filename !== "string") continue;
+      const rel = resolveFile(filename);
+      if (rel === undefined || files.has(rel)) continue;
+      try {
+        files.set(rel, await readFile(path.join(repoRoot, rel), { encoding: "utf8", signal: ctx.signal }));
+      } catch {
+        ctx.signal.throwIfAborted();
+        // Unreadable or non-regular file: records of this file carry no source.
       }
-      ctx.signal.throwIfAborted();
-      return this.store.register(
+    }
+    let artifactFields: Map<string, Record<string, unknown>> | undefined;
+    ctx.signal.throwIfAborted();
+    if (opts.includeFiles !== undefined) {
+      const artifacts = await scanArtifactFiles(repoRoots, inputRoot, opts.includeFiles);
+      artifactFields = injectArtifactsIntoExport(exported, files, artifacts);
+    }
+    ctx.signal.throwIfAborted();
+    return new CpgIndex({ export: exported, files, resolveFile, language, artifactFields });
+  }
+
+  private async loadExport(
+    ctx: ExecutionContext,
+    { inputRoot, repoRoots }: ValidatedBuildTarget,
+    language: JoernLanguage,
+    snapshotKey?: string,
+  ): Promise<CpgSnapshot> {
+    const cache = snapshotKey === undefined ? undefined : this.diskCache;
+    const key = cache === undefined || snapshotKey === undefined
+      ? undefined
+      : await exportCacheKey(ctx, this.joernHome, EXPORTER_SCRIPT, snapshotKey);
+    if (cache !== undefined && key !== undefined) {
+      const cached = await cache.load(ctx, key);
+      if (cached !== undefined) return cached;
+    }
+
+    const scratch = cache === undefined
+      ? await mkdtemp(path.join(tmpdir(), "codicta-joern-"))
+      : await cache.createScratch(ctx);
+    try {
+      const exportDir = cache === undefined ? scratch : path.join(scratch, "entry");
+      if (cache !== undefined) await mkdir(exportDir, { mode: 0o700 });
+      const cpgFile = path.join(scratch, "cpg.bin");
+      const exportFile = path.join(exportDir, EXPORT_FILE);
+      await this.run(ctx, "joern-parse", [inputRoot, "--language", language, "--output", cpgFile], scratch);
+      await this.run(
+        ctx,
         "joern",
-        new CpgIndex({ export: exported, files, resolveFile, language, artifactFields }),
+        ["--script", EXPORTER_SCRIPT, "--param", `cpgFile=${cpgFile}`, "--param", `out=${exportFile}`],
+        scratch,
       );
+      const exported = await readJoernExport(ctx, exportFile);
+      if (cache !== undefined && key !== undefined) await cache.publish(ctx, key, exportDir, repoRoots);
+      return { exported, repoRoots };
     } finally {
-      if (scratch !== undefined) await rm(scratch, { recursive: true, force: true });
+      await rm(scratch, { recursive: true, force: true });
     }
   }
 
@@ -249,6 +304,14 @@ export class JoernAnalyzerProvider implements AnalyzerProvider {
   }
 
   dispose(ctx: ExecutionContext, graph: AnalyzerGraph): Promise<void> {
-    return this.store.dispose(ctx, graph);
+    const disposed = this.store.dispose(ctx, graph);
+    this.indexReleases.get(graph.id)?.();
+    this.indexReleases.delete(graph.id);
+    return disposed;
+  }
+
+  /** Drop idle in-memory indexes without invalidating live handles or deleting disk exports. */
+  clear(): void {
+    this.indexes.clear();
   }
 }

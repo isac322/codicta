@@ -398,7 +398,9 @@ export class Run {
                 ...(inherited === undefined ? {} : { includeFiles: inherited }),
                 ...(inputLanguage === undefined ? {} : { language: inputLanguage }),
               };
-        const graph = await this.#attempt(state, () => provider.build(this.#ctx, dir, options));
+        const graph = await this.#attempt(state, () =>
+          provider.build(this.#ctx, dir, options, revision === undefined ? undefined : { revision }),
+        );
         this.#graphs.push({ nodeId: node.id, graph });
         if (revision !== undefined) this.#graphRevisions.set(graph.id, revision);
         state.ports.set("graph", graph);
@@ -594,7 +596,12 @@ export class Run {
     const { labels, where, diffSide } = config;
     const diff = config.intersectsDiff ? requireDiff(inputs.get("diff")) : undefined;
     const records = await this.#attempt(state, () =>
-      provider.query(this.#ctx, graph, { op: "select", label: labels, ...(config.rpc === undefined ? {} : { rpc: config.rpc }) }),
+      provider.query(this.#ctx, graph, {
+        op: "select",
+        label: labels,
+        ...(config.rpc === undefined ? {} : { rpc: config.rpc }),
+        ...(diff === undefined ? {} : { scope: { diff, side: diffSide } }),
+      }),
     );
     for (const record of records) {
       if (keepRecord(record, where, diff, diffSide)) emit(record, []);

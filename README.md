@@ -88,6 +88,10 @@ const result = await runGraph(loaded.spec, inputs, {
 });
 ```
 
+Reuse the same `JoernAnalyzerProvider` across runs to share indexes for a known Git revision and matching build options. `keepGraphs` retains up to two idle indexes by default; set it to `0` to release each index when its last handle is disposed. `provider.clear()` drops idle indexes without invalidating live handles.
+
+Set `cacheDir` to an absolute path to reuse Joern exports across provider instances. The cache stores source data and keeps the four most recently used entries by default (`cacheMaxEntries`). Builds without a known Git revision and artifact-only builds bypass both caches.
+
 Use `new ArtifactAnalyzerProvider()` in place of `JoernAnalyzerProvider` for rules whose `analyzer.build` nodes use `includeFiles` without a `language` (such as Terraform, Kubernetes, workflow, SQL migration, or Prisma schema rules); `ArtifactAnalyzerProvider` does not spawn Joern or a JVM, and `checkCodictaEnvironment({ requireJoern: false })` verifies that `git` is ready.
 
 Use `listBuiltinRules()` and `getBuiltinRulesDir()` to discover or load rules bundled in `rules/`.

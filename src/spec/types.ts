@@ -198,6 +198,18 @@ export interface QueryOp {
   roots?: AnalyzerRecord[];
   /** Opt-in: METHOD records' `calls`/`ownedCalls` rows carry resolved `rpcPath` (null without it). */
   rpc?: TraverseRpcSpec;
+  /**
+   * `select` hint from `intersectsDiff`: the provider may skip building records whose
+   * source cannot intersect this diff side. The runtime still applies `intersectsDiff`,
+   * so a provider that ignores the hint stays correct.
+   */
+  scope?: { diff: Diff; side: DiffSide };
+}
+
+/** Build context the runtime knows and the provider cannot derive from `dir`. */
+export interface AnalyzerBuildMeta {
+  /** Commit the `dir` snapshot was materialized from; providers may key caches on it. */
+  revision?: string;
 }
 
 export const TRAVERSE_BUDGET_MODES = ["allNodes", "excludeExternalLeafStubs"] as const;
@@ -275,11 +287,11 @@ export interface TraverseResult {
 
 /**
  * `query` filtering by `where`/`intersectsDiff` is the runtime's job; the provider
- * only resolves label selection / enclosing lookup. Unsupported op/relation must
- * throw `ProviderError` with kind `unsupported`, never return empty.
+ * only resolves label selection / enclosing lookup (`QueryOp.scope` is a pruning hint).
+ * Unsupported op/relation must throw `ProviderError` with kind `unsupported`, never return empty.
  */
 export interface AnalyzerProvider {
-  build(ctx: ExecutionContext, dir: string, options?: unknown): Promise<AnalyzerGraph>;
+  build(ctx: ExecutionContext, dir: string, options?: unknown, meta?: AnalyzerBuildMeta): Promise<AnalyzerGraph>;
   query(ctx: ExecutionContext, graph: AnalyzerGraph, op: QueryOp): Promise<AnalyzerRecord[]>;
   traverse(ctx: ExecutionContext, graph: AnalyzerGraph, roots: string[], spec: TraverseSpec): Promise<TraverseResult>;
   dispose(ctx: ExecutionContext, graph: AnalyzerGraph): Promise<void>;

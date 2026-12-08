@@ -1,4 +1,5 @@
 import { isPlainObject } from "../operand/json";
+import { sourceIntersectsDiff } from "../spec/diff-scope";
 import type { AnalyzerGraph, AnalyzerRecord, Diff, DiffSide, ItemSource, WorktreeDir } from "../spec/types";
 
 const DIFF_STATUSES: Record<string, true> = { added: true, modified: true, deleted: true, renamed: true };
@@ -53,10 +54,6 @@ export function isDiff(value: unknown): value is Diff {
   });
 }
 
-function normalizePath(path: string): string {
-  return path.replaceAll("\\", "/").replace(/^(\.\/)+/, "");
-}
-
 /**
  * RFC §8: a record intersects when its 1-based half-open line range
  * `[lineStart, lineEnd + 1)` overlaps a hunk range on `side`
@@ -65,24 +62,7 @@ function normalizePath(path: string): string {
  * Records without source location never intersect.
  */
 export function intersectsDiff(record: AnalyzerRecord, diff: Diff, side: DiffSide): boolean {
-  const source = record.source;
-  if (source === undefined) return false;
-  const file = normalizePath(source.file);
-  const start = source.lineStart;
-  const end = source.lineEnd + 1;
-  for (const entry of diff.files) {
-    if (side === "head" && entry.status === "deleted") continue;
-    if (side === "base" && entry.status === "added") continue;
-    const path = side === "head" ? entry.path : (entry.oldPath ?? entry.path);
-    if (normalizePath(path) !== file) continue;
-    for (const hunk of entry.hunks) {
-      const hunkStart = side === "head" ? hunk.newStart : hunk.oldStart;
-      const hunkLines = side === "head" ? hunk.newLines : hunk.oldLines;
-      if (hunkLines <= 0) continue;
-      if (hunkStart < end && start < hunkStart + hunkLines) return true;
-    }
-  }
-  return false;
+  return sourceIntersectsDiff(record.source, diff, side);
 }
 
 /** Minimal honest provenance of an analyzer record (RFC §3.2). */

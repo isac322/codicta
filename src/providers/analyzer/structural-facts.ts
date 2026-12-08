@@ -355,6 +355,8 @@ function forEachKind(code: string): "forOf" | "forIn" | undefined {
 
 export class StructuralFacts {
   private readonly order: (a: string, b: string) => number;
+  private readonly methodHasInitCall = new Map<string, boolean>();
+  private readonly classInitializers = new Map<string, string | null>();
 
   constructor(
     private readonly view: AstView,
@@ -722,10 +724,14 @@ export class StructuralFacts {
     // With no static constructor in this method, bounded name candidates are still useful for member calls.
     if (receiver !== undefined) {
       const owner = this.view.node(callId).methodId;
-      const hasStaticNew = owner !== null && this.view.owned(owner).some((id) => this.isInitCall(id));
+      let hasStaticNew = owner === null ? false : this.methodHasInitCall.get(owner);
+      if (owner !== null && hasStaticNew === undefined) {
+        hasStaticNew = this.view.owned(owner).some((id) => this.isInitCall(id));
+        this.methodHasInitCall.set(owner, hasStaticNew);
+      }
       if (!hasStaticNew) {
-        const candidates = [...this.view.methodsNamed(name)];
-        if (candidates.length >= 1 && candidates.length <= 8) return candidates;
+        const candidates = this.view.methodsNamed(name);
+        if (candidates.length >= 1 && candidates.length <= 8) return [...candidates];
       }
     }
     return [];
@@ -879,8 +885,12 @@ export class StructuralFacts {
     const objNode = this.view.node(this.unwrapRefDeref(rawObj));
     if (objNode.label !== "IDENTIFIER" || objNode.props.name !== recvName) return null;
     const defs: string[] = [];
-    const init = this.classInit(methodId);
-    if (init !== undefined) {
+    let init = this.classInitializers.get(methodId);
+    if (init === undefined) {
+      init = this.classInit(methodId) ?? null;
+      this.classInitializers.set(methodId, init);
+    }
+    if (init !== null) {
       for (const id of this.view.owned(init)) {
         if (!this.isCall(id, ASSIGNMENT)) continue;
         const [lhs, rhs] = this.view.argIds(id);

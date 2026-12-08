@@ -1,5 +1,6 @@
 import * as path from "node:path";
 import type { JoernLanguage } from "../../spec/analyzer-options";
+import { sourceIntersectsDiff } from "../../spec/diff-scope";
 import { ProviderError } from "../../spec/errors";
 import type {
   AnalyzerRecord,
@@ -260,6 +261,17 @@ interface MethodSpanIndex {
 
 type Adjacency = Map<string, string[]>;
 
+interface ConstructorCalls {
+  args: Adjacency;
+  fields: Adjacency;
+  reversedNewCodes: Array<{ id: string; code: string }>;
+}
+
+/** Reverse UTF-16 code units so a prefix lookup preserves String.endsWith semantics. */
+function reverseCode(code: string): string {
+  return code.split("").reverse().join("");
+}
+
 function addEdge(adj: Adjacency, from: string, to: string): void {
   const list = adj.get(from);
   if (list === undefined) adj.set(from, [to]);
@@ -385,6 +397,9 @@ export class CpgIndex {
   private methodsByFullName: Map<string, string> | undefined;
   /** Lazily built: non-external METHOD ids by the last two fullName segments `Class:method`. */
   private methodsByClassMember: Map<string, string[]> | undefined;
+  private methodsByName: Adjacency | undefined;
+  private constructorCalls: ConstructorCalls | undefined;
+  private readonly externalStubKinds = new Map<string, StubKind | null>();
 
   constructor(input: CpgIndexInput) {
     const exp = input.export;
@@ -491,6 +506,46 @@ export class CpgIndex {
     }, this.language);
   }
 
+  private constructorCallSites(): ConstructorCalls {
+    if (this.constructorCalls !== undefined) return this.constructorCalls;
+    const index: ConstructorCalls = { args: new Map(), fields: new Map(), reversedNewCodes: [] };
+    for (const id of this.byLabel.get("CALL") ?? []) {
+      const call = this.node(id);
+      const { name, methodFullName } = call.props;
+      if (name === "<operator>.new") {
+        const ctor = this.astChildren(id)[0];
+        if (ctor !== undefined) {
+          const ctorNode = this.node(ctor);
+          const field =
+            ctorNode.label === "CALL" &&
+            (ctorNode.props.name === "<operator>.fieldAccess" || ctorNode.props.name === "<operator>.indirectFieldAccess")
+              ? this.astChildren(ctor)[1]
+              : undefined;
+          const fieldName = field === undefined ? undefined : this.node(field).props.name;
+          const ctorName = ctorNode.props.name;
+          if (typeof ctorName === "string") addEdge(index.args, ctorName, id);
+          if (typeof fieldName === "string" && fieldName !== ctorName) addEdge(index.args, fieldName, id);
+          const code = ctorNode.code?.trim();
+          if (code !== undefined && code !== "") index.reversedNewCodes.push({ id, code: reverseCode(code) });
+        }
+      }
+      if (typeof methodFullName !== "string") continue;
+      const colonInit = methodFullName.endsWith("::<init>");
+      const dotInit = methodFullName.endsWith(".<init>");
+      const rustNew = this.language === "RUST" && methodFullName.endsWith("::new");
+      const fieldInit = (this.language === "RUST" && (colonInit || name === "<init>")) || (this.language === "GOLANG" && dotInit);
+      const argInit = name !== "<operator>.new" && (colonInit || dotInit || rustNew);
+      if (!argInit && !fieldInit) continue;
+      const pair = extractClassMemberPair(methodFullName, this.language);
+      if (pair === undefined) continue;
+      if (argInit) addEdge(index.args, pair.className, id);
+      if (fieldInit) addEdge(index.fields, pair.className, id);
+    }
+    index.reversedNewCodes.sort((a, b) => (a.code < b.code ? -1 : a.code > b.code ? 1 : 0));
+    this.constructorCalls = index;
+    return index;
+  }
+
   private constructorArgDefs(initMethodId: string, paramName: string): string[] {
     const init = this.node(initMethodId);
     if (init.label !== "METHOD") return [];
@@ -504,69 +559,52 @@ export class CpgIndex {
     if (typeof fullName !== "string") return [];
     const pair = extractClassMemberPair(fullName, this.language);
     if (pair === undefined) return [];
-    const className = pair.className;
-    const defs: string[] = [];
-    for (const id of this.byLabel.get("CALL") ?? []) {
+    const sites = this.constructorCallSites();
+    const candidates = new Set(sites.args.get(pair.className));
+    // The legacy constructor spelling fallback accepts any code suffix, not just a name token.
+    const prefix = reverseCode(pair.className);
+    const reversed = sites.reversedNewCodes;
+    let lo = 0;
+    let hi = reversed.length;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      const entry = reversed[mid];
+      if (entry !== undefined && entry.code < prefix) lo = mid + 1;
+      else hi = mid;
+    }
+    for (let i = lo; i < reversed.length; i++) {
+      const entry = reversed[i];
+      if (entry === undefined || !entry.code.startsWith(prefix)) break;
+      candidates.add(entry.id);
+    }
+
+    const defs = new Set<string>();
+    for (const id of candidates) {
       const call = this.node(id);
       const mfn = call.props.methodFullName;
-      if (call.props.name === "<operator>.new") {
-        const ctor = this.astChildren(id)[0];
-        if (ctor === undefined) continue;
-        const ctorNode = this.node(ctor);
-        const field =
-          ctorNode.label === "CALL" &&
-          (ctorNode.props.name === "<operator>.fieldAccess" || ctorNode.props.name === "<operator>.indirectFieldAccess")
-            ? this.astChildren(ctor)[1]
-            : undefined;
-        const fieldName = field === undefined ? undefined : this.node(field).props.name;
-        const ctorName = ctorNode.props.name;
-        const ctorCode = ctorNode.code;
-        if (
-          ctorName !== className &&
-          fieldName !== className &&
-          (typeof ctorCode !== "string" || !ctorCode.trim().endsWith(className))
-        ) {
-          continue;
-        }
-        const args = this.argIds(id);
-        const arg = args.find((argId) => this.node(argId).props.argumentIndex === index) ?? args[index - 1];
-        if (arg !== undefined) defs.push(arg);
+      const isNewOperator = call.props.name === "<operator>.new";
+      if (!isNewOperator && this.language === "RUST" && typeof mfn === "string" && mfn.endsWith("::new") && !fullName.endsWith("::new")) {
         continue;
       }
-      const isInitMatch =
-        typeof mfn === "string" &&
-        (mfn.endsWith("::<init>") ||
-          mfn.endsWith(".<init>") ||
-          (this.language === "RUST" && fullName.endsWith("::new") && mfn.endsWith("::new")));
-      if (isInitMatch) {
-        const callPair = extractClassMemberPair(mfn, this.language);
-        if (callPair?.className !== className) continue;
-        const args = this.argIds(id);
-        const byName = args.find((argId) => this.node(argId).props.argumentName === paramName);
-        const arg = byName ?? args.find((argId) => this.node(argId).props.argumentIndex === index) ?? args[index - 1];
-        if (arg !== undefined) defs.push(arg);
-      }
+      const args = this.argIds(id);
+      const byName = isNewOperator ? undefined : args.find((argId) => this.node(argId).props.argumentName === paramName);
+      const arg = byName ?? args.find((argId) => this.node(argId).props.argumentIndex === index) ?? args[index - 1];
+      if (arg !== undefined) defs.add(arg);
     }
-    return [...new Set(defs)].sort(compareNodeIds);
+    return [...defs].sort(compareNodeIds);
   }
 
   private constructorFieldDefs(className: string, fieldName: string): string[] {
     const defs: string[] = [];
     const escapedField = fieldName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const fieldPrefixRe = new RegExp(`(?:^|[{,\\s])${escapedField}\\s*:\\s*`);
-    for (const id of this.byLabel.get("CALL") ?? []) {
+    for (const id of this.constructorCallSites().fields.get(className) ?? []) {
       const call = this.node(id);
-      const mfn = call.props.methodFullName;
-      if (typeof mfn !== "string") continue;
-      if (this.language === "RUST" && (mfn.endsWith("::<init>") || call.props.name === "<init>")) {
-        const pair = extractClassMemberPair(mfn, "RUST");
-        if (pair?.className !== className) continue;
+      if (this.language === "RUST") {
         for (const argId of this.argIds(id)) {
           if (this.node(argId).props.argumentName === fieldName) defs.push(argId);
         }
-      } else if (this.language === "GOLANG" && mfn.endsWith(".<init>")) {
-        const pair = extractClassMemberPair(mfn, "GOLANG");
-        if (pair?.className !== className) continue;
+      } else if (this.language === "GOLANG") {
         const args = this.argIds(id);
         const byName = args.find((argId) => this.node(argId).props.argumentName === fieldName);
         if (byName !== undefined) {
@@ -590,20 +628,22 @@ export class CpgIndex {
   }
 
   private factMethodsNamed(methodName: string): readonly string[] {
-    return (this.byLabel.get("METHOD") ?? [])
-      .filter((id) => {
+    if (this.methodsByName === undefined) {
+      this.methodsByName = new Map();
+      for (const id of this.byLabel.get("METHOD") ?? []) {
         const method = this.node(id);
         const name = method.props.name;
-        return (
+        if (
           method.props.isExternal !== true &&
-          name === methodName &&
+          typeof name === "string" &&
           name !== ":program" &&
           name !== "<init>" &&
           name !== "<clinit>" &&
-          !String(name).startsWith("<lambda>")
-        );
-      })
-      .sort(compareNodeIds);
+          !name.startsWith("<lambda>")
+        ) addEdge(this.methodsByName, name, id);
+      }
+    }
+    return this.methodsByName.get(methodName) ?? [];
   }
 
   private node(id: string): ExportedNode {
@@ -887,8 +927,12 @@ export class CpgIndex {
   }
 
   /** Evidence closest-owned by one METHOD (methodId), plus the METHODs nested in it. */
-  private ownedEvidence(node: ExportedNode, source: MethodSource | undefined, rpc: RpcState | undefined): Record<string, unknown> {
-    const owned = (this.owned.get(node.id) ?? []).map((id) => this.node(id));
+  private ownedEvidence(
+    node: ExportedNode,
+    owned: readonly ExportedNode[],
+    source: MethodSource | undefined,
+    rpc: RpcState | undefined,
+  ): Record<string, unknown> {
     const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
     const nested = this.nestedMethodIds(node, owned);
     const ownedSourceCode =
@@ -935,50 +979,56 @@ export class CpgIndex {
   /** `rpc` adds each owned call's first resolved RPC client path as `rpcPath` (null without it). */
   record(id: string, rpcSpec?: TraverseRpcSpec): AnalyzerRecord {
     const node = this.node(id);
+    return this.materializeRecord(node, this.sourceOf(node), rpcSpec);
+  }
+
+  private materializeRecord(node: ExportedNode, source: MethodSource | undefined, rpcSpec: TraverseRpcSpec | undefined): AnalyzerRecord {
     const rpc = rpcSpec === undefined ? undefined : this.rpcState(rpcSpec);
     const fields: Record<string, unknown> = { ...node.props };
     if (node.code !== null) fields.code = node.code;
     if (node.methodId !== null && node.methodId !== node.id) fields.methodId = node.methodId;
-    const source = this.sourceOf(node);
     if (node.label === "METHOD") {
-      const owned = this.owned.get(node.id) ?? [];
-      fields.calls = owned.flatMap((cid) => {
-        const call = this.nodes.get(cid);
-        if (call === undefined || call.label !== "CALL") return [];
-        return [
-          {
-            nodeId: cid,
-            name: call.props.name ?? null,
-            methodFullName: call.props.methodFullName ?? null,
-            code: call.code,
-            lineNumber: call.lineNumber,
-            calleeIds: this.callOut.get(cid) ?? [],
-            rpcPath: rpc === undefined ? null : (this.rpcResolved(rpc, cid).paths[0] ?? null),
-          },
-        ];
-      });
-      fields.controls = owned.flatMap((cid) => {
-        const control = this.nodes.get(cid);
-        if (control === undefined || control.label !== "CONTROL_STRUCTURE") return [];
-        return [
-          {
-            nodeId: cid,
-            controlStructureType: control.props.controlStructureType ?? null,
-            code: control.code,
-            lineNumber: control.lineNumber,
-          },
-        ];
-      });
+      const owned = (this.owned.get(node.id) ?? []).map((id) => this.node(id));
+      const calls = [];
+      const controls = [];
+      let calleeIds: Set<string> | undefined;
+      for (const child of owned) {
+        const targets = this.callOut.get(child.id);
+        if (targets !== undefined) {
+          calleeIds ??= new Set();
+          for (const target of targets) calleeIds.add(target);
+        }
+        if (child.label === "CALL") {
+          calls.push({
+            nodeId: child.id,
+            name: child.props.name ?? null,
+            methodFullName: child.props.methodFullName ?? null,
+            code: child.code,
+            lineNumber: child.lineNumber,
+            calleeIds: targets ?? [],
+            rpcPath: rpc === undefined ? null : (this.rpcResolved(rpc, child.id).paths[0] ?? null),
+          });
+        } else if (child.label === "CONTROL_STRUCTURE") {
+          controls.push({
+            nodeId: child.id,
+            controlStructureType: child.props.controlStructureType ?? null,
+            code: child.code,
+            lineNumber: child.lineNumber,
+          });
+        }
+      }
+      fields.calls = calls;
+      fields.controls = controls;
       if (source !== undefined) {
         const starts = source.text.lineStarts;
         const from = starts[source.lineStart - 1] ?? 0;
         const next = starts[source.lineEnd];
         fields.sourceCode = source.text.text.slice(from, next === undefined ? undefined : next - 1);
       }
-      Object.assign(fields, this.ownedEvidence(node, source, rpc));
+      Object.assign(fields, this.ownedEvidence(node, owned, source, rpc));
       fields.bodyStatus = this.bodyStatus(node);
       // Distinct raw CALL-edge targets of the calls it owns.
-      fields.calleeCount = this.callees(node.id).length;
+      fields.calleeCount = calleeIds?.size ?? 0;
     } else if (node.label === "FILE" || node.label === "ARTIFACT_BLOCK") {
       if (source !== undefined) {
         fields.file = source.file;
@@ -1002,8 +1052,18 @@ export class CpgIndex {
     if (op.rpc !== undefined) assertRpcSpec(op.rpc);
     switch (op.op) {
       case "select": {
-        const ids = [...labels].flatMap((label) => this.byLabel.get(label) ?? []).sort(compareNodeIds);
-        return ids.map((id) => this.record(id, op.rpc));
+        const ids = typeof op.label === "string"
+          ? (this.byLabel.get(op.label) ?? [])
+          : [...labels].flatMap((label) => this.byLabel.get(label) ?? []).sort(compareNodeIds);
+        const scope = op.scope;
+        if (scope === undefined) return ids.map((id) => this.record(id, op.rpc));
+        const out: AnalyzerRecord[] = [];
+        for (const id of ids) {
+          const node = this.node(id);
+          const source = this.sourceOf(node);
+          if (sourceIntersectsDiff(source, scope.diff, scope.side)) out.push(this.materializeRecord(node, source, op.rpc));
+        }
+        return out;
       }
       case "enclosing": {
         const out: AnalyzerRecord[] = [];
@@ -1812,9 +1872,15 @@ export class CpgIndex {
   private stubKind(id: string): StubKind | undefined {
     const node = this.nodes.get(id);
     if (node === undefined || node.label !== "METHOD" || node.props.isExternal !== true) return undefined;
-    if (this.bodyStatus(node) !== "absent" || this.callees(id).length > 0) return undefined;
-    const fullName = node.props.fullName;
-    return typeof fullName === "string" && fullName.startsWith("<operator>.") ? "intrinsic" : "externalLeaf";
+    const cached = this.externalStubKinds.get(id);
+    if (cached !== undefined) return cached ?? undefined;
+    let kind: StubKind | null = null;
+    if (this.bodyStatus(node) === "absent" && !(this.owned.get(id) ?? []).some((owned) => this.callOut.has(owned))) {
+      const fullName = node.props.fullName;
+      kind = typeof fullName === "string" && fullName.startsWith("<operator>.") ? "intrinsic" : "externalLeaf";
+    }
+    this.externalStubKinds.set(id, kind);
+    return kind ?? undefined;
   }
 
   /** Receiver-binding candidates of a CALL, or of every CALL a METHOD owns. */
