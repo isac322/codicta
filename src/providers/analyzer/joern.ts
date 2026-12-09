@@ -25,6 +25,7 @@ import {
   type CodictaEnvironmentReport,
 } from "./environment";
 import { CpgIndex, normalizeSourcePath } from "./graph-index";
+import { loadTsImportConfig } from "./ts-module-paths";
 
 export interface JoernAnalyzerProviderConfig {
   /** Joern CLI distribution directory containing `joern` and `joern-parse`. */
@@ -247,7 +248,10 @@ export class JoernAnalyzerProvider implements AnalyzerProvider {
       artifactFields = injectArtifactsIntoExport(exported, files, artifacts);
     }
     ctx.signal.throwIfAborted();
-    return new CpgIndex({ export: exported, files, resolveFile, language, artifactFields });
+    const tsImportConfig = language === "JSSRC" && exported.nodes.some((node) => node.label === "IMPORT")
+      ? await loadTsImportConfig(ctx, repoRoots, files.keys())
+      : undefined;
+    return new CpgIndex({ export: exported, files, resolveFile, language, artifactFields, tsImportConfig });
   }
 
   private async loadExport(

@@ -274,11 +274,11 @@ export interface TraverseSpec {
 
 /** A neighbor that was discovered but withheld (not emitted) when a root's traversal stopped. */
 export interface TraverseUnexplored {
-  /** Budget reasons stop expansion; `rpcUnresolved` marks an RPC client call no server handler was proven for. */
-  reason: "maxDepth" | "maxNodesPerRoot" | "rpcUnresolved";
+  /** Budget reasons stop expansion; the other reasons identify unresolved call targets. */
+  reason: "maxDepth" | "maxNodesPerRoot" | "rpcUnresolved" | "unresolvedImport";
   fromNodeId: string;
   nodeId: string;
-  /** Depth the withheld node would have had; for `rpcUnresolved`, the depth the unresolved CALL's target would have had. */
+  /** Depth the withheld node or an unresolved call's target would have had. */
   depth: number;
 }
 
@@ -291,7 +291,7 @@ export interface TraverseRootCoverage {
   skippedIntrinsicOperatorIds: string[];
   /** Sorted, distinct. Emitted without consuming `maxNodesPerRoot`. */
   unbudgetedExternalLeafIds: string[];
-  /** Withheld neighbors at the stop point (first withheld plus the remaining frontier), not an exhaustive descendant list. Also `rpcUnresolved` rows for RPC client calls whose server handler could not be proven. */
+  /** Withheld neighbors at the stop point and unresolved RPC or project import calls. */
   unexplored: TraverseUnexplored[];
   incomplete: Incomplete | null;
 }

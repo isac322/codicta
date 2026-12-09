@@ -16,6 +16,8 @@ import type {
 } from "../../spec/types";
 import { EXPORTED_PROP_KEYS, type CpgExport, type ExportedNode } from "./export-schema";
 import { extractClassMemberPair, StructuralFacts, type CallFacts } from "./structural-facts";
+import { TsImportResolver } from "./ts-imports";
+import type { TsImportConfig } from "./ts-module-paths";
 
 /**
  * In-memory index over one validated Joern export. Pure: all filesystem reads
@@ -291,11 +293,13 @@ export interface CpgIndexInput {
   resolveFile: (filename: string) => string | undefined;
   /** Optional frontend language used to build the CPG (defaults to `JSSRC`). */
   language?: JoernLanguage;
+  /** Repository module configuration loaded before indexing JSSRC. */
+  tsImportConfig?: TsImportConfig;
   /** Extra structured fields for synthesized `FILE` and `ARTIFACT_BLOCK` nodes. */
   artifactFields?: ReadonlyMap<string, Record<string, unknown>>;
 }
 
-type Truncation = { root: string; reason: "maxDepth" | "maxNodesPerRoot" | "rpcUnresolved" };
+type Truncation = { root: string; reason: TraverseUnexplored["reason"] };
 
 /** Labels of declaration-only nodes owned by a METHOD: never evidence of a body. */
 const SIGNATURE_LABELS: Readonly<Record<string, true>> = {
@@ -433,6 +437,7 @@ export class CpgIndex {
   private methodsByName: Adjacency | undefined;
   private constructorCalls: ConstructorCalls | undefined;
   private readonly externalStubKinds = new Map<string, StubKind | null>();
+  private readonly unresolvedImports = new Map<string, string[]>();
 
   constructor(input: CpgIndexInput) {
     const exp = input.export;
@@ -465,10 +470,7 @@ export class CpgIndex {
       addEdge(this.astOut, s, d);
       addEdge(this.astIn, d, s);
     }
-    for (const [s, d] of exp.edges.call) {
-      addEdge(this.callOut, s, d);
-      addEdge(this.callIn, d, s);
-    }
+    for (const [s, d] of exp.edges.call) addEdge(this.callOut, s, d);
     for (const [s, d] of exp.edges.cdg) addEdge(this.cdgIn, d, s);
     for (const [s, d] of exp.edges.ref) {
       addEdge(this.refBoth, s, d);
@@ -483,6 +485,9 @@ export class CpgIndex {
         this.rdInVars.set(dst, list);
       }
     }
+    const imports = this.byLabel.get("IMPORT");
+    if (input.language === "JSSRC" && imports !== undefined) this.resolveImportCalls(imports, input.tsImportConfig);
+    for (const [call, targets] of this.callOut) for (const target of targets) addEdge(this.callIn, target, call);
     for (const adj of [this.astOut, this.astIn, this.callOut, this.callIn, this.cdgIn, this.refBoth, this.rdOut, this.rdIn]) {
       sortAdjacency(adj);
     }
@@ -537,6 +542,32 @@ export class CpgIndex {
         return loc.text.text.slice(start, Math.min(end, Math.max(lineEnd, start + 1), start + 256));
       },
     }, this.language);
+  }
+
+  private resolveImportCalls(imports: readonly string[], config: TsImportConfig | undefined): void {
+    const resolver = new TsImportResolver({
+      node: (id) => this.nodes.get(id),
+      children: (id) => this.astChildren(id),
+      refs: (id) => this.refBoth.get(id) ?? [],
+      file: (id) => this.methodFile.get(id),
+    }, this.byLabel.get("METHOD") ?? [], imports, config);
+    const replaceable = new Map<string, boolean>();
+    const stub = (id: string): boolean => {
+      const previous = replaceable.get(id);
+      if (previous !== undefined) return previous;
+      const method = this.nodes.get(id);
+      const result = method?.label === "METHOD" && method.props.isExternal === true &&
+        this.bodyStatus(method) === "absent" && !(this.owned.get(id) ?? []).some((owned) => this.callOut.has(owned));
+      replaceable.set(id, result);
+      return result;
+    };
+    for (const id of this.byLabel.get("CALL") ?? []) {
+      const call = this.nodes.get(id);
+      if (call === undefined || call.methodId === null || this.callOut.get(id)?.some((target) => !stub(target))) continue;
+      const result = resolver.resolve(call);
+      if (result === "unresolvedImport") addEdge(this.unresolvedImports, call.methodId, id);
+      else if (result !== undefined) this.callOut.set(id, [result]);
+    }
   }
 
   private constructorCallSites(): ConstructorCalls {
@@ -2150,12 +2181,24 @@ export class CpgIndex {
       const unexplored: TraverseUnexplored[] = [];
       // RPC client calls with no proven server handler: recorded once per (from, call, path), never dropped.
       const rpcMisses = new Set<string>();
+      const recordImportMisses = spec.relation === "callee" && this.unresolvedImports.size > 0;
+      let importMisses = false;
       let levelDepth = 1;
       const next =
-        rpc === undefined
+        rpc === undefined && !recordImportMisses
           ? baseNext
           : (id: string): readonly string[] => {
               const base = baseNext(id);
+              if (recordImportMisses) {
+                const node = this.node(id);
+                const owner = node.label === "CALL" ? node.methodId : node.label === "METHOD" ? id : null;
+                for (const callId of owner === null ? [] : this.unresolvedImports.get(owner) ?? []) {
+                  if (node.label === "CALL" && callId !== id) continue;
+                  importMisses = true;
+                  unexplored.push({ reason: "unresolvedImport", fromNodeId: id, nodeId: callId, depth: levelDepth });
+                }
+              }
+              if (rpc === undefined) return base;
               const extra = this.rpcNeighbors(rpc, id);
               for (const miss of extra.misses) {
                 const key = `${id}|${miss.callId}|${miss.path.join(".")}`;
@@ -2217,6 +2260,7 @@ export class CpgIndex {
       const rootReasons: Truncation[] = [];
       if (reason !== undefined) rootReasons.push({ root, reason });
       if (rpcMisses.size > 0) rootReasons.push({ root, reason: "rpcUnresolved" });
+      if (importMisses) rootReasons.push({ root, reason: "unresolvedImport" });
       truncated.push(...rootReasons);
       coverage.push({
         rootNodeId: root,

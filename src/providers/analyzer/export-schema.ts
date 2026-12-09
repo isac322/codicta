@@ -35,6 +35,11 @@ export const EXPORTED_PROP_KEYS = [
   "controlStructureType",
   "index",
   "closureBindingId",
+  "closureBindingTarget",
+  "importedEntity",
+  "importedAs",
+  "isExplicit",
+  "isWildcard",
 ] as const;
 export type ExportedPropKey = (typeof EXPORTED_PROP_KEYS)[number];
 

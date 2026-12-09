@@ -55,7 +55,7 @@ def ownAst(m: nodes.Method): List[StoredNode] = {
   seen.values.toList
 }
 
-def nodeJson(a: AstNode, methodId: Option[String]): ujson.Obj = {
+def nodeJson(a: AstNode, methodId: Option[String], captured: scala.collection.Map[String, Option[Long]]): ujson.Obj = {
   val o = ujson.Obj(
     "id"           -> ujson.Str(a.id().toString),
     "label"        -> ujson.Str(a.label()),
@@ -85,6 +85,11 @@ def nodeJson(a: AstNode, methodId: Option[String]): ujson.Obj = {
       o("methodFullName") = str(c.methodFullName)
       o("dispatchType") = str(c.dispatchType)
       o("argumentIndex") = ujson.Num(c.argumentIndex.toDouble)
+    case i: nodes.Import =>
+      i.importedEntity.foreach(v => o("importedEntity") = ujson.Str(v))
+      i.importedAs.foreach(v => o("importedAs") = ujson.Str(v))
+      i.isExplicit.foreach(v => o("isExplicit") = ujson.Bool(v))
+      i.isWildcard.foreach(v => o("isWildcard") = ujson.Bool(v))
     case cs: nodes.ControlStructure =>
       o("controlStructureType") = str(cs.controlStructureType)
     case i: nodes.Identifier =>
@@ -98,6 +103,7 @@ def nodeJson(a: AstNode, methodId: Option[String]): ujson.Obj = {
       o("name") = str(l.name)
       // jssrc: a LOCAL standing for a variable captured from an enclosing method.
       l.closureBindingId.foreach(b => o("closureBindingId") = ujson.Str(b))
+      l.closureBindingId.flatMap(captured.get).flatten.foreach(id => o("closureBindingTarget") = ujson.Str(id.toString))
     case p: nodes.MethodParameterIn =>
       o("name") = str(p.name)
       o("index") = ujson.Num(p.index.toDouble)
@@ -142,12 +148,33 @@ def exportCpg(g: io.shiftleft.codepropertygraph.generated.Cpg, out: java.io.Writ
     ownAst(m).foreach(n => owner(n.id()) = mid)
   }
 
+  // CLOSURE_BINDING is not an AST node. Preserve its original REF target
+  // on captured JSSRC locals so import lookup can distinguish shadowed names.
+  val captured = scala.collection.mutable.HashMap.empty[String, Option[Long]]
+  if (g.metaData.language.l.contains("JSSRC") && g.imports.headOption.isDefined) {
+    g.methodRef.foreach { ref =>
+      ref._captureOut.foreach {
+        case binding: nodes.ClosureBinding =>
+          binding.closureBindingId.foreach { key =>
+            val refs = binding._refOut.iterator
+            val target = if (refs.hasNext) Some(refs.next().id()) else None
+            val unique = if (refs.hasNext) None else target
+            captured.updateWith(key) {
+              case None => Some(unique)
+              case Some(previous) => Some(if (previous == unique) unique else None)
+            }
+          }
+        case _ => ()
+      }
+    }
+  }
+
   val exported  = scala.collection.mutable.HashSet.empty[Long]
   var nodeCount = 0L
   g.graph.allNodes.foreach {
     case a: AstNode =>
       exported += a.id()
-      line(ujson.Obj("record" -> ujson.Str("node"), "node" -> nodeJson(a, owner.get(a.id()))))
+      line(ujson.Obj("record" -> ujson.Str("node"), "node" -> nodeJson(a, owner.get(a.id()), captured)))
       nodeCount += 1
     case _ => ()
   }
