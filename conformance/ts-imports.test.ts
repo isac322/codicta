@@ -81,6 +81,13 @@ export * from './extras';`,
   "packages/conditional/require.ts": "export function choose() { return 'require'; }",
   "packages/conditional/decl.d.ts": "export declare function choose(): string;",
   "packages/conditional/features/sub.ts": "export function feature() { return 'feature'; }",
+  "packages/conditional/features/sub.js": "export function feature() { return 'built feature'; }",
+  "packages/prefer-source/package.json": `{"name":"@fixture/prefer-source","exports":{
+    ".":{"import":"./dist.js","default":"./dist.js","source":"./source.ts","bun":"./bun.ts"},
+    "./without-bun":{"default":"./dist.js","source":"./source.ts"}}}`,
+  "packages/prefer-source/dist.js": "export function pick() { return 'dist'; }",
+  "packages/prefer-source/source.ts": "export function pick() { return 'source'; }",
+  "packages/prefer-source/bun.ts": "export function pick() { return 'bun'; }",
   "packages/main/package.json": '{"name":"@fixture/main","main":"./main.js","types":"./wrong.d.ts"}',
   "packages/main/main.ts": "export function byMain() { return 1; }",
   "packages/source/package.json": '{"name":"@fixture/source","source":"./source.ts"}',
@@ -96,6 +103,7 @@ export * from './extras';`,
 import { sideEffect as shadowAlias } from '@shared/core';
 import { sideEffect as viaExact } from '@shared/exact';
 import { sideEffect as viaBaseUrl } from 'core';
+import { notCallable as viaBaseUrlOpaque } from 'core';
 import { one, renamed, star, nsBucket, missingReexport } from '@shared/barrel-a';
 import { forwarded } from '@shared/local-reexport';
 import * as whole from '@shared/core';
@@ -129,6 +137,7 @@ import './side-effect';
 export function aliasRuleRoot() { direct(); }
 export function barrelRuleRoot() { renamed(); }
 export function workspaceRuleRoot() { viaWorkspace(); }
+export function baseUrlRoot() { viaBaseUrlOpaque(); }
 export function misses() { notCallable(); Box(); missingReexport(); typeTarget(); workspaceMiss(); aliasMiss(); relativeMiss(); missingCycle(); collision(); }
 export function externalRoot() { externalMiss(); readFile('text'); }
 export function namespaceRoot() { whole.sideEffect(); nsBucket.sideEffect(); }
@@ -148,6 +157,25 @@ export function exclusions(typed: { invoke(): void }) {
   "fallback/main.ts": `import { one as hit, notCallable as opaque } from 'core';
 import { absent as miss } from 'bare-catchall-miss';
 export function wildcardRoot() { hit(); opaque(); miss(); }`,
+  "nested/pnpm-workspace.yaml": "packages:\n  - packages/*\n",
+  "nested/packages/config/package.json": '{"name":"@fixture/config","tsconfig":"base.json"}',
+  "nested/packages/config/base.json": '\uFEFF{"compilerOptions":{"paths":{"@inherited/*":["./src/*"]}}}',
+  "nested/packages/config/src/core.ts": "export function discovered() { return 42; }",
+  "nested/app/tsconfig.json": '{"extends":"@fixture/config"}',
+  "nested/app/main.ts": `import { discovered as viaConfig } from '@inherited/core';
+export function inheritedConfigRoot() { viaConfig(); }`,
+  "app/source-conditions.ts": `import { pick as withBun } from '@fixture/prefer-source';
+import { pick as withoutBun } from '@fixture/prefer-source/without-bun';
+export function sourceConditionsRoot() { withBun(); withoutBun(); }`,
+  "web/tsconfig.json": '{"extends":"@fixture/uninstalled-config/next.json","compilerOptions":{"paths":{"@/*":["./*"]}}}',
+  "web/hooks/use-connected.ts": "export default function useConnected() { return 1; }",
+  "web/app/(app)/shared/use-routed.ts": "export function useRouted() { return 2; }",
+  "web/app/(app)/agents/[id]/components/control.ts": "export function localControl() { return 3; }",
+  "web/app/(app)/agents/[id]/components/detail.tsx": `import useConnection from '@/hooks/use-connected';
+import { useRouted as routed } from '@/app/(app)/shared/use-routed';
+import { probe as missing } from '@/hooks/missing';
+import { localControl } from './control';
+export function routeDetail() { useConnection(); routed(); localControl(); missing(); }`,
   "app/rpc-client.ts": `import * as trpc from '@shared/rpc-client-names';
 function useTRPC() { return {}; }
 export function rpcRoot() {
@@ -304,6 +332,38 @@ describe.skipIf(joernHome === undefined)("JSSRC 4.0.705 import resolution", () =
     const types = callView(index, method(index, "app/main.ts", "misses"), "typeTarget()");
     expect(types.direct).toEqual([[undefined, "typeTarget"]]);
     expect(types.coverage?.incomplete?.reason).toBe("unresolvedImport");
+  });
+
+  test("inherits paths from a named config package in an uninstalled pnpm workspace", () => {
+    const root = method(index, "nested/app/main.ts", "inheritedConfigRoot");
+    expect(callView(index, root, "viaConfig()").direct).toEqual([["nested/packages/config/src/core.ts", "discovered"]]);
+  });
+
+  test("uses the TypeScript counterpart of a patterned JS export even when JS exists", () => {
+    const root = method(index, "app/main.ts", "allResolved");
+    expect(callView(index, root, "viaSubpath()").direct).toEqual([["packages/conditional/features/sub.ts", "feature"]]);
+  });
+
+  test("prefers Bun and source conditions over earlier, resolvable dist entries", () => {
+    const root = method(index, "app/source-conditions.ts", "sourceConditionsRoot");
+    expect(callView(index, root, "withBun()").direct).toEqual([["packages/prefer-source/bun.ts", "pick"]]);
+    expect(callView(index, root, "withoutBun()").direct).toEqual([["packages/prefer-source/source.ts", "pick"]]);
+  });
+
+  test("marks an opaque export from a baseUrl-only source hit as internal", () => {
+    const root = method(index, "app/main.ts", "baseUrlRoot");
+    const view = callView(index, root, "viaBaseUrlOpaque()");
+    expect(view.direct).toEqual([[undefined, "notCallable"]]);
+    expect(view.coverage?.incomplete?.reason).toBe("unresolvedImport");
+  });
+
+  test("keeps local TS paths when an inherited package is absent from the snapshot", () => {
+    const file = "web/app/(app)/agents/[id]/components/detail.tsx";
+    const root = method(index, file, "routeDetail");
+    expect(callView(index, root, "useConnection()").direct).toEqual([["web/hooks/use-connected.ts", "useConnected"]]);
+    expect(callView(index, root, "routed()").direct).toEqual([["web/app/(app)/shared/use-routed.ts", "useRouted"]]);
+    expect(callView(index, root, "localControl()").direct).toEqual([["web/app/(app)/agents/[id]/components/control.ts", "localControl"]]);
+    expect(callView(index, root, "missing()").coverage?.incomplete?.reason).toBe("unresolvedImport");
   });
 
   test("follows named and star barrels and stops on cycles without speculative fan-out (4, 5)", () => {

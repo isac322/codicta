@@ -92,6 +92,20 @@ Reuse the same `JoernAnalyzerProvider` across runs to share indexes for a known 
 
 Set `cacheDir` to an absolute path to reuse Joern exports across provider instances. The cache stores source data and keeps the four most recently used entries by default (`cacheMaxEntries`). Builds without a known Git revision and artifact-only builds bypass both caches.
 
+Joern uses its native edges unless you enable a language integration through `JoernAnalyzerProvider`:
+
+| Config | What it enables |
+| --- | --- |
+| `go: { goPath, callgraphPath, modCache, flags? }` | For Go modules and workspaces, downloads modules into `modCache`, then runs x/tools `callgraph` (tested with v0.53.0) in static and VTA modes. Both include test packages without executing tests. Calls already linked by Joern keep those edges. |
+| `tyPath` | Runs `ty server` (tested with v1.3.0) for Python calls that lack a native source target and appear to point into the project. Only a unique source declaration can replace a stub. |
+| `rust: { cargoPath, cargoHome }` | Runs `cargo fetch --locked` before parsing a Rust crate or workspace. Joern then uses `cargoHome` offline; Codicta does not enable proc-macro expansion. |
+
+Pass absolute executable paths and dedicated cache directories outside the analyzed snapshot. Go uses `GOTOOLCHAIN=local` and appends `-mod=readonly` to the supplied `flags` (or `env.GOFLAGS`). Analyze a disposable snapshot if its Go checksum files are incomplete: `go mod download` can update them. Use `provider.check()` to probe configured tools. Codicta does not discover or install these integrations; a configured tool that fails to start or run fails the build.
+
+Go VTA can be expensive on large projects. `vtaCandidateIds` lists possible targets on CALL records and METHOD `calls` / `ownedCalls` rows. Caller and callee traversal records mark a hop supported only by VTA with `candidate: true`. If the tools cannot provide a usable target, Codicta keeps the original graph and adds no unresolved-call status for Go or Python.
+
+The disk cache stores raw Joern exports, not Go or Python call evidence. An index rebuilt from disk runs the configured resolver again. Exports produced after dependency preparation use separate cache keys from exports produced without it.
+
 Use `new ArtifactAnalyzerProvider()` in place of `JoernAnalyzerProvider` for rules whose `analyzer.build` nodes use `includeFiles` without a `language` (such as Terraform, Kubernetes, workflow, SQL migration, or Prisma schema rules); `ArtifactAnalyzerProvider` does not spawn Joern or a JVM, and `checkCodictaEnvironment({ requireJoern: false })` verifies that `git` is ready.
 
 Use `listBuiltinRules()` and `getBuiltinRulesDir()` to discover or load rules bundled in `rules/`.

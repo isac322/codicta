@@ -142,6 +142,8 @@ export interface AnalyzerRecord {
 export interface TraverseRecord extends AnalyzerRecord {
   depth: number;
   path: string[];
+  /** The final hop on `path` is supported only by Go VTA candidate edges. */
+  candidate?: true;
 }
 
 export const TRAVERSE_RELATIONS = [

@@ -14,6 +14,7 @@ import type {
   TraverseSpec,
   TraverseUnexplored,
 } from "../../spec/types";
+import type { CallEvidence } from "./call-evidence";
 import { EXPORTED_PROP_KEYS, type CpgExport, type ExportedNode } from "./export-schema";
 import { extractClassMemberPair, StructuralFacts, type CallFacts } from "./structural-facts";
 import { TsImportResolver } from "./ts-imports";
@@ -295,6 +296,8 @@ export interface CpgIndexInput {
   language?: JoernLanguage;
   /** Repository module configuration loaded before indexing JSSRC. */
   tsImportConfig?: TsImportConfig;
+  /** Compiler/language-server answers joined to nodes in this export. */
+  callEvidence?: CallEvidence;
   /** Extra structured fields for synthesized `FILE` and `ARTIFACT_BLOCK` nodes. */
   artifactFields?: ReadonlyMap<string, Record<string, unknown>>;
 }
@@ -411,6 +414,7 @@ export class CpgIndex {
   private readonly astIn: Adjacency = new Map();
   private readonly callOut: Adjacency = new Map();
   private readonly callIn: Adjacency = new Map();
+  private readonly vtaCandidateIds: Adjacency = new Map();
   private readonly cdgIn: Adjacency = new Map();
   private readonly refBoth: Adjacency = new Map();
   /** REACHING_DEF edges by destination with their variable name, for lexical binding lookup. */
@@ -487,6 +491,7 @@ export class CpgIndex {
     }
     const imports = this.byLabel.get("IMPORT");
     if (input.language === "JSSRC" && imports !== undefined) this.resolveImportCalls(imports, input.tsImportConfig);
+    if (input.callEvidence !== undefined) this.applyCallEvidence(input.callEvidence);
     for (const [call, targets] of this.callOut) for (const target of targets) addEdge(this.callIn, target, call);
     for (const adj of [this.astOut, this.astIn, this.callOut, this.callIn, this.cdgIn, this.refBoth, this.rdOut, this.rdIn]) {
       sortAdjacency(adj);
@@ -526,7 +531,7 @@ export class CpgIndex {
       scopeChain: (methodId) => this.scopeChainOf(methodId),
       methodByFullName: (fullName) => this.methodIdByFullName(fullName),
       classMembers: (className, methodName) => this.classMemberMethods(className, methodName),
-      callees: (callId) => this.callOut.get(callId) ?? [],
+      callees: (callId) => this.nonVtaCallees(callId) ?? [],
       anchor: (node) => this.codeAnchorOf(node),
       methodHeader: (methodId) => {
         if (this.language !== "RUST") return undefined;
@@ -550,6 +555,7 @@ export class CpgIndex {
       children: (id) => this.astChildren(id),
       refs: (id) => this.refBoth.get(id) ?? [],
       file: (id) => this.methodFile.get(id),
+      source: (file) => this.sources.get(file),
     }, this.byLabel.get("METHOD") ?? [], imports, config);
     const replaceable = new Map<string, boolean>();
     const stub = (id: string): boolean => {
@@ -568,6 +574,34 @@ export class CpgIndex {
       if (result === "unresolvedImport") addEdge(this.unresolvedImports, call.methodId, id);
       else if (result !== undefined) this.callOut.set(id, [result]);
     }
+  }
+
+  private applyCallEvidence({ exact, candidates }: CallEvidence): void {
+    // Do not use stubKind here: its memoized answer must see the final graph.
+    const stub = (id: string): boolean => {
+      const method = this.nodes.get(id);
+      return method?.label === "METHOD" && method.props.isExternal === true &&
+        this.bodyStatus(method) === "absent" && !(this.owned.get(id) ?? []).some((owned) => this.callOut.has(owned));
+    };
+    for (const [call, targets] of exact) {
+      if (targets.size !== 1 || this.callOut.get(call)?.some((id) => !stub(id))) continue;
+      this.callOut.set(call, [...targets]);
+    }
+    for (const [call, targets] of candidates) {
+      const native = this.callOut.get(call);
+      const added = [...targets].filter((target) => !native?.includes(target)).sort(compareNodeIds);
+      if (added.length === 0) continue;
+      this.vtaCandidateIds.set(call, added);
+      this.callOut.set(call, native === undefined ? added : [...native, ...added]);
+    }
+  }
+
+  /** VTA targets are traversal candidates, not proof for direct-call facts. */
+  private nonVtaCallees(callId: string): readonly string[] | undefined {
+    const targets = this.callOut.get(callId);
+    if (targets === undefined) return undefined;
+    const candidates = this.vtaCandidateIds.get(callId);
+    return candidates === undefined ? targets : targets.filter((id) => !candidates.includes(id));
   }
 
   private constructorCallSites(): ConstructorCalls {
@@ -1023,8 +1057,7 @@ export class CpgIndex {
         decisions.push(decision);
         if (kind === "THROW") throws.push({ line: n.lineNumber, code: n.code });
       } else if (n.label === "CALL") {
-        // Raw CALL-edge targets: candidates, not a resolution claim.
-        const candidateIds = this.callOut.get(n.id) ?? [];
+        const candidateIds = this.nonVtaCallees(n.id) ?? [];
         const otherCandidateIds = candidateIds.filter((id) => this.stubKind(id) !== "externalLeaf");
         const rpcPath = rpc === undefined ? null : (this.rpcResolved(rpc, n.id).paths[0] ?? null);
         const { receiver, callName, arguments: args, loops, calleeBinding, receiverBinding, bindingCandidateIds, propertyKey } =
@@ -1040,6 +1073,7 @@ export class CpgIndex {
           candidateIds,
           externalLeafCandidateCount: candidateIds.length - otherCandidateIds.length,
           otherCandidateIds,
+          ...(this.vtaCandidateIds.has(n.id) ? { vtaCandidateIds: this.vtaCandidateIds.get(n.id) } : {}),
           rpcPath,
           receiver,
           callName,
@@ -1095,8 +1129,8 @@ export class CpgIndex {
       const controls = [];
       let calleeIds: Set<string> | undefined;
       for (const child of owned) {
-        const targets = this.callOut.get(child.id);
-        if (targets !== undefined) {
+        const targets = this.nonVtaCallees(child.id);
+        if (targets !== undefined && targets.length > 0) {
           calleeIds ??= new Set();
           for (const target of targets) calleeIds.add(target);
         }
@@ -1108,6 +1142,7 @@ export class CpgIndex {
             code: child.code,
             lineNumber: child.lineNumber,
             calleeIds: targets ?? [],
+            ...(this.vtaCandidateIds.has(child.id) ? { vtaCandidateIds: this.vtaCandidateIds.get(child.id) } : {}),
             rpcPath: rpc === undefined ? null : (this.rpcResolved(rpc, child.id).paths[0] ?? null),
           });
         } else if (child.label === "CONTROL_STRUCTURE") {
@@ -1129,7 +1164,7 @@ export class CpgIndex {
       }
       this.writeOwnedEvidence(fields, node, owned, source, rpc);
       fields.bodyStatus = this.bodyStatus(node);
-      // Distinct raw CALL-edge targets of the calls it owns.
+      // Distinct non-VTA CALL-edge targets of the calls it owns.
       fields.calleeCount = calleeIds?.size ?? 0;
     } else if (node.label === "FILE" || node.label === "ARTIFACT_BLOCK") {
       if (source !== undefined) {
@@ -1144,6 +1179,7 @@ export class CpgIndex {
       const extra = this.artifactFields?.get(node.id);
       if (extra !== undefined) Object.assign(fields, extra);
     }
+    if (node.label === "CALL" && this.vtaCandidateIds.has(node.id)) fields.vtaCandidateIds = this.vtaCandidateIds.get(node.id);
     const record: IndexedRecord = { nodeId: node.id, label: node.label, fields };
     if (source !== undefined) record.source = { file: source.file, lineStart: source.lineStart, lineEnd: source.lineEnd };
     return record;
@@ -1356,6 +1392,20 @@ export class CpgIndex {
       if (owner !== null) owners.add(owner);
     }
     return [...owners].sort(compareNodeIds);
+  }
+
+  /** An aggregated METHOD hop is a candidate only when no exact CALL witnesses it. */
+  private vtaHop(from: string, to: string, relation: TraverseSpec["relation"]): boolean {
+    if (this.vtaCandidateIds.size === 0 || (relation !== "callee" && relation !== "caller")) return false;
+    const [source, target] = relation === "callee" ? [from, to] : [to, from];
+    if (this.node(source).label === "CALL") return this.vtaCandidateIds.get(source)?.includes(target) === true;
+    let possible = false;
+    for (const call of this.callIn.get(target) ?? []) {
+      if (this.node(call).methodId !== source) continue;
+      if (this.vtaCandidateIds.get(call)?.includes(target) !== true) return false;
+      possible = true;
+    }
+    return possible;
   }
 
   // ---------------------------------------------------------------------
@@ -1677,7 +1727,7 @@ export class CpgIndex {
    * falling back to name-only candidates when the hint selects nothing.
    */
   private calleeMethods(state: RpcState, callId: string): string[] {
-    const direct = (this.callOut.get(callId) ?? []).filter(
+    const direct = (this.nonVtaCallees(callId) ?? []).filter(
       (id) => this.nodes.get(id)?.label === "METHOD" && this.nodes.get(id)?.props.isExternal !== true,
     );
     if (direct.length > 0) return direct;
@@ -2251,7 +2301,10 @@ export class CpgIndex {
             emitted++;
             if (free) unbudgeted.add(to);
             else budgeted++;
-            records.push({ ...this.record(to, spec.rpc), depth, path: toPath });
+            records.push({
+              ...this.record(to, spec.rpc), depth, path: toPath,
+              ...(this.vtaHop(from, to, spec.relation) ? { candidate: true } : {}),
+            });
           }
           if (reason !== undefined) break;
         }

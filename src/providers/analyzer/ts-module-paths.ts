@@ -1,22 +1,25 @@
+import fs from "node:fs";
 import { glob, readFile, realpath } from "node:fs/promises";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+import enhanced from "enhanced-resolve";
+import { parse as parseYaml } from "yaml";
 import { isPlainObject } from "../../operand/json";
 import type { ExecutionContext } from "../../spec/types";
 
-interface CompilerPaths {
-  baseUrl?: string;
-  paths?: ReadonlyMap<string, readonly string[]>;
-  pathsDir?: string;
-}
-
-interface WorkspacePackage {
-  dir: string;
-  manifest: Record<string, unknown>;
-}
-
 export interface TsImportConfig {
-  directories: ReadonlyMap<string, CompilerPaths | undefined>;
-  packages: ReadonlyMap<string, WorkspacePackage>;
+  root: string;
+  links: ReadonlyMap<string, string>;
+  moduleDirs: ReadonlySet<string>;
+}
+
+const EXTENSIONS = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
+const CONDITIONS = ["bun", "source", "import", "module", "default", "require"];
+const DECLARATION = /\.d\.(?:ts|mts|cts)$/;
+const EMPTY_CONFIG = Buffer.from("{}");
+
+export function isRuntimeSource(file: string): boolean {
+  return !DECLARATION.test(file) && EXTENSIONS.includes(path.posix.extname(file));
 }
 
 function inside(root: string, candidate: string): boolean {
@@ -24,297 +27,288 @@ function inside(root: string, candidate: string): boolean {
   return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
-function strings(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
-}
-
 function packageName(specifier: string): string {
   return specifier.split("/", specifier.startsWith("@") ? 2 : 1).join("/");
 }
 
-function relativeSpecifier(specifier: string): boolean {
-  return specifier === "." || specifier === ".." || specifier.startsWith("./") || specifier.startsWith("../");
+function validPackageName(name: string): boolean {
+  return /^(?:@[^/\\]+\/)?[^@/\\]+$/.test(name) && !name.split("/").some((part) => part === "." || part === "..");
 }
 
-function jsonc(text: string): string {
-  return text.replace(/("(?:[^"\\]|\\.)*")|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g, (_, quoted: string | undefined) => quoted ?? " ")
-    .replace(/("(?:[^"\\]|\\.)*")|,(?=\s*[}\]])/g, (_, quoted: string | undefined) => quoted ?? "");
+async function readManifest(ctx: ExecutionContext, root: string, file: string): Promise<Record<string, unknown> | undefined> {
+  try {
+    const actual = await realpath(file);
+    if (!inside(root, actual)) return undefined;
+    const text = (await readFile(actual, { encoding: "utf8", signal: ctx.signal })).replace(/^\uFEFF/, "");
+    const manifest: unknown = file.endsWith(".yaml") ? parseYaml(text) : JSON.parse(text);
+    return isPlainObject(manifest) ? manifest : undefined;
+  } catch {
+    ctx.signal.throwIfAborted();
+    return undefined;
+  }
 }
 
 export async function loadTsImportConfig(
   ctx: ExecutionContext,
   repoRoots: readonly string[],
   files: Iterable<string>,
-): Promise<TsImportConfig> {
+): Promise<TsImportConfig | undefined> {
   const firstRoot = repoRoots[0];
-  const directories = new Map<string, CompilerPaths | undefined>();
-  const packages = new Map<string, WorkspacePackage>();
-  if (firstRoot === undefined) return { directories, packages };
-  const root = firstRoot;
-  const jsonFiles = new Map<string, Record<string, unknown> | undefined>();
-  async function readJson(ctx: ExecutionContext, file: string, allowComments: boolean): Promise<Record<string, unknown> | undefined> {
-    const absolute = path.resolve(root, file);
-    if (!inside(root, absolute)) return undefined;
-    if (jsonFiles.has(absolute)) return jsonFiles.get(absolute);
-    let result: Record<string, unknown> | undefined;
-    try {
-      const actual = await realpath(absolute);
-      if (repoRoots.some((candidate) => inside(candidate, actual))) {
-        const text = (await readFile(actual, { encoding: "utf8", signal: ctx.signal })).replace(/^\uFEFF/, "");
-        const parsed: unknown = JSON.parse(allowComments ? jsonc(text) : text);
-        if (isPlainObject(parsed)) result = parsed;
-      }
-    } catch {
-      ctx.signal.throwIfAborted();
-    }
-    jsonFiles.set(absolute, result);
-    return result;
-  }
-
-  const manifest = await readJson(ctx, "package.json", false);
-  const patterns = strings(isPlainObject(manifest?.workspaces) ? manifest.workspaces.packages : manifest?.workspaces);
-  const manifests = new Set<string>();
-  const excluded = new Set<string>();
-  for (const raw of patterns) {
-    const pattern = (raw.startsWith("!") ? raw.slice(1) : raw).replace(/^\.\//, "").replace(/\/+$/, "");
-    if (path.posix.isAbsolute(pattern) || pattern.split("/").includes("..")) continue;
-    const output = raw.startsWith("!") ? excluded : manifests;
-    for await (const candidate of glob(pattern === "" ? "package.json" : `${pattern}/package.json`, {
-      cwd: root,
-      exclude: (entry) => entry.split(path.sep).some((segment) => segment === "node_modules" || segment === ".git"),
-    })) {
-      ctx.signal.throwIfAborted();
-      output.add(candidate.split(path.sep).join("/"));
+  if (firstRoot === undefined) return undefined;
+  const root = await realpath(firstRoot);
+  const directories = new Set([root]);
+  for (const file of files) {
+    if (!isRuntimeSource(file)) continue;
+    for (let dir = path.resolve(root, path.posix.dirname(file)); inside(root, dir) && !directories.has(dir); dir = path.dirname(dir)) {
+      directories.add(dir);
     }
   }
-  for (const file of [...manifests].sort()) {
-    if (excluded.has(file)) continue;
-    const candidate = await readJson(ctx, file, false);
-    if (candidate === undefined || typeof candidate.name !== "string" || packages.has(candidate.name)) continue;
-    packages.set(candidate.name, { dir: path.posix.dirname(file), manifest: candidate });
-  }
-
-  const configs = new Map<string, CompilerPaths>();
-  const loading = new Set<string>();
-  async function inheritedConfig(ctx: ExecutionContext, dir: string, specifier: string): Promise<string | undefined> {
-    const candidates: string[] = [];
-    if (relativeSpecifier(specifier)) {
-      candidates.push(path.posix.join(dir, specifier));
-    } else if (!path.posix.isAbsolute(specifier)) {
-      const name = packageName(specifier);
-      const subpath = specifier.slice(name.length + 1);
-      const workspace = packages.get(name);
-      if (workspace !== undefined) candidates.push(await packageConfig(ctx, workspace.dir, subpath));
-      for (const ancestor of ancestors(dir)) {
-        candidates.push(await packageConfig(ctx, path.posix.join(ancestor, "node_modules", name), subpath));
+  const links = new Map<string, string>();
+  const moduleDirs = new Set<string>();
+  for (const dir of directories) {
+    const manifest = await readManifest(ctx, root, path.join(dir, "package.json"));
+    const pnpm = await readManifest(ctx, root, path.join(dir, "pnpm-workspace.yaml"));
+    const workspaces = pnpm?.packages ?? (isPlainObject(manifest?.workspaces) ? manifest.workspaces.packages : manifest?.workspaces);
+    if (!Array.isArray(workspaces)) continue;
+    const included = new Set<string>();
+    const excluded = new Set<string>();
+    for (const raw of workspaces) {
+      if (typeof raw !== "string") continue;
+      const negate = raw.startsWith("!");
+      const pattern = negate ? raw.slice(1) : raw;
+      const base = path.resolve(dir, pattern);
+      if (path.isAbsolute(pattern) || !inside(root, base)) continue;
+      const output = negate ? excluded : included;
+      for await (const candidate of glob(path.join(path.relative(root, base), "package.json"), {
+        cwd: root,
+        exclude: (entry) => entry.split(path.sep).some((segment) => segment === "node_modules" || segment === ".git"),
+      })) {
+        ctx.signal.throwIfAborted();
+        output.add(candidate);
       }
     }
-    for (const candidate of candidates) {
-      for (const file of candidate.endsWith(".json") ? [candidate] : [`${candidate}.json`, path.posix.join(candidate, "tsconfig.json")]) {
-        if (await readJson(ctx, file, true) !== undefined) return file;
+    for (const file of [...included].sort()) {
+      if (excluded.has(file)) continue;
+      const candidate = await readManifest(ctx, root, path.join(root, file));
+      if (typeof candidate?.name !== "string" || !validPackageName(candidate.name)) continue;
+      const modules = path.join(dir, "node_modules");
+      const link = path.join(modules, candidate.name);
+      if (links.has(link)) continue;
+      links.set(link, path.join(root, path.dirname(file)));
+      moduleDirs.add(modules);
+      moduleDirs.add(path.dirname(link));
+    }
+  }
+  ctx.signal.throwIfAborted();
+  return { root, links, moduleDirs };
+}
+
+/** enhanced-resolve follows manifest order, not conditionNames order. */
+function prioritizeConditions(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(prioritizeConditions);
+  if (!isPlainObject(value)) return value;
+  const entries = Object.entries(value);
+  const priority = (key: string): number => {
+    const rank = CONDITIONS.indexOf(key);
+    return rank === -1 ? CONDITIONS.length : rank;
+  };
+  entries.sort(([left], [right]) => priority(left) - priority(right));
+  return Object.fromEntries(entries.map(([key, target]) => [key, prioritizeConditions(target)]));
+}
+
+function missing(): never {
+  throw Object.assign(new Error("Not a file in the TypeScript snapshot"), { code: "ENOENT" });
+}
+
+function snapshotFileSystem(config: TsImportConfig, hasModule: (file: string) => boolean): enhanced.BaseFileSystem {
+  const { root, links, moduleDirs } = config;
+  function materialize(file: string): string {
+    if (moduleDirs.has(file)) return root;
+    for (let current = file; inside(root, current) && current !== root; current = path.dirname(current)) {
+      const target = links.get(current);
+      if (target !== undefined) return path.join(target, path.relative(current, file));
+    }
+    return file;
+  }
+  function canonical(file: string): string {
+    if (!inside(root, file)) return missing();
+    const actual = fs.realpathSync(materialize(file));
+    return inside(root, actual) ? actual : missing();
+  }
+  function pathname(file: fs.PathLike | number): string {
+    if (typeof file === "number") return missing();
+    if (file instanceof URL) return fileURLToPath(file);
+    return typeof file === "string" ? file : file.toString();
+  }
+  function readSnapshotFile(file: string): Buffer {
+    const actual = canonical(file);
+    if (!fs.statSync(actual).isFile()) return missing();
+    const bytes = fs.readFileSync(actual);
+    return bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? bytes.subarray(3) : bytes;
+  }
+  // The resolver's synchronous filesystem decorator also supplies these same
+  // operations to the internal resolver used for package-based tsconfig extends.
+  return new Proxy(fs, {
+    get(target, property, receiver) {
+      switch (property) {
+        case "statSync":
+          return (file: fs.PathLike) => {
+            const actual = canonical(pathname(file));
+            const stats = fs.statSync(actual);
+            const relative = path.relative(root, actual).split(path.sep).join("/");
+            if (stats.isFile() && (DECLARATION.test(relative) || (isRuntimeSource(relative) && !hasModule(relative)))) return missing();
+            return stats;
+          };
+        case "readFileSync":
+          return (file: fs.PathLike | number) => {
+            const requested = pathname(file);
+            try {
+              return readSnapshotFile(requested);
+            } catch (error) {
+              // enhanced-resolve reads manifests through readJsonSync and
+              // JSONC configs through readFileSync. It stats the nearest
+              // config before reading it; a missing parent contributes no
+              // settings to the source-only snapshot.
+              if (requested.endsWith(".json") && inside(root, requested) && error instanceof Error &&
+                "code" in error && (error.code === "ENOENT" || error.code === "ENOTDIR")) return EMPTY_CONFIG;
+              throw error;
+            }
+          };
+        case "readJsonSync":
+          return (file: fs.PathLike) => {
+            const manifest: unknown = JSON.parse(readSnapshotFile(pathname(file)).toString("utf8"));
+            if (isPlainObject(manifest)) {
+              for (const field of ["exports", "imports"]) {
+                if (Object.hasOwn(manifest, field)) manifest[field] = prioritizeConditions(manifest[field]);
+              }
+            }
+            return manifest;
+          };
+        case "readlinkSync":
+          return (file: fs.PathLike) => links.get(pathname(file)) ?? missing();
+        case "lstatSync":
+          return (file: fs.PathLike) => fs.lstatSync(canonical(pathname(file)));
+        case "realpathSync":
+          return (file: fs.PathLike) => canonical(pathname(file));
+        case "readdirSync":
+          return (file: fs.PathLike) => fs.readdirSync(canonical(pathname(file)));
+        default:
+          return Reflect.get(target, property, receiver);
       }
-    }
-    return undefined;
-  }
-
-  async function packageConfig(ctx: ExecutionContext, dir: string, subpath: string): Promise<string> {
-    if (subpath !== "") return path.posix.join(dir, subpath);
-    const manifest = await readJson(ctx, path.posix.join(dir, "package.json"), false);
-    return path.posix.join(dir, typeof manifest?.tsconfig === "string" ? manifest.tsconfig : "tsconfig.json");
-  }
-
-  async function loadConfig(ctx: ExecutionContext, file: string): Promise<CompilerPaths> {
-    const cached = configs.get(file);
-    if (cached !== undefined) return cached;
-    if (loading.has(file)) return {};
-    loading.add(file);
-    const raw = await readJson(ctx, file, true);
-    const config: CompilerPaths = {};
-    const dir = path.posix.dirname(file);
-    const parents = typeof raw?.extends === "string" ? [raw.extends] : strings(raw?.extends);
-    for (const parent of parents) {
-      const inherited = await inheritedConfig(ctx, dir, parent);
-      if (inherited !== undefined) Object.assign(config, await loadConfig(ctx, inherited));
-    }
-    if (isPlainObject(raw?.compilerOptions)) {
-      const { baseUrl, paths } = raw.compilerOptions;
-      if (typeof baseUrl === "string") config.baseUrl = path.posix.join(dir, baseUrl);
-      if (isPlainObject(paths)) {
-        config.pathsDir = dir;
-        config.paths = new Map(Object.entries(paths).map(([key, value]) => [key, strings(value)]));
-      }
-    }
-    loading.delete(file);
-    configs.set(file, config);
-    return config;
-  }
-
-  const sourceDirs = new Set<string>();
-  for (const file of files) if (isRuntimeSource(file)) sourceDirs.add(path.posix.dirname(file));
-  for (const dir of [...sourceDirs].sort()) {
-    const visited: string[] = [];
-    let config: CompilerPaths | undefined;
-    for (const candidate of ancestors(dir)) {
-      if (directories.has(candidate)) {
-        config = directories.get(candidate);
-        break;
-      }
-      visited.push(candidate);
-      const file = path.posix.join(candidate, "tsconfig.json");
-      if (await readJson(ctx, file, true) !== undefined) {
-        config = await loadConfig(ctx, file);
-        break;
-      }
-    }
-    for (const candidate of visited) directories.set(candidate, config);
-  }
-  return { directories, packages };
+    },
+  });
 }
 
-function* ancestors(dir: string): Iterable<string> {
-  for (let current = dir; ; current = path.posix.dirname(current)) {
-    yield current;
-    if (current === ".") return;
-  }
+function isExplicitAlias(request: enhanced.ResolveRequest): boolean {
+  const specifier = request.request;
+  if (specifier === undefined) return false;
+  return request.tsconfigPathsMap?.main.alias.all.some(({ name, wildcardPrefix, wildcardSuffix }) => {
+    if (wildcardPrefix === null || wildcardSuffix === null) return specifier === name;
+    return specifier.length >= wildcardPrefix.length + wildcardSuffix.length &&
+      specifier.startsWith(wildcardPrefix) && specifier.endsWith(wildcardSuffix);
+  }) ?? false;
 }
 
-const EXTENSIONS = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
-const TS_COUNTERPARTS: Readonly<Record<string, readonly string[] | undefined>> = {
-  ".js": [".ts", ".tsx"],
-  ".jsx": [".tsx"],
-  ".mjs": [".mts"],
-  ".cjs": [".cts"],
-};
-
-export function isRuntimeSource(file: string): boolean {
-  return EXTENSIONS.includes(path.posix.extname(file)) && !/\.d\.(?:ts|mts|cts)$/.test(file);
-}
-
-function wildcardMatch(pattern: string, input: string): string | undefined {
-  const star = pattern.indexOf("*");
-  if (star < 0 || pattern.lastIndexOf("*") !== star) return undefined;
-  const suffix = pattern.slice(star + 1);
-  if (!input.startsWith(pattern.slice(0, star)) || !input.endsWith(suffix) || input.length < star + suffix.length) return undefined;
-  return input.slice(star, input.length - suffix.length);
-}
-
-function aliasFor(paths: CompilerPaths["paths"], input: string): { targets: readonly string[]; wildcard: string | undefined; pattern: string } | undefined {
-  const exact = paths?.get(input);
-  if (exact !== undefined) return { targets: exact, wildcard: undefined, pattern: input };
-  let best: { targets: readonly string[]; wildcard: string; pattern: string } | undefined;
-  for (const [pattern, targets] of paths ?? []) {
-    const wildcard = wildcardMatch(pattern, input);
-    if (wildcard !== undefined && (best === undefined || pattern.indexOf("*") > best.pattern.indexOf("*"))) {
-      best = { targets, wildcard, pattern };
-    }
-  }
-  return best;
-}
-
-function exportTarget(value: unknown): string | undefined {
-  if (typeof value === "string") return value.startsWith("./") && !value.split("/").includes("..") && !/\.d\.(?:ts|mts|cts)$/.test(value) ? value : undefined;
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      const target = exportTarget(item);
-      if (target !== undefined) return target;
-    }
-  }
-  if (isPlainObject(value)) {
-    for (const condition of ["import", "default", "require"]) {
-      const target = exportTarget(value[condition]);
-      if (target !== undefined) return target;
-    }
-  }
-  return undefined;
-}
-
-function packageExport(exports: unknown, subpath: string): string | undefined {
-  if (!isPlainObject(exports) || !Object.keys(exports).some((key) => key.startsWith("."))) {
-    return subpath === "." ? exportTarget(exports) : undefined;
-  }
-  if (Object.hasOwn(exports, subpath)) return exportTarget(exports[subpath]);
-  let best: { pattern: string; wildcard: string } | undefined;
-  for (const pattern of Object.keys(exports)) {
-    const wildcard = wildcardMatch(pattern, subpath);
-    if (wildcard === undefined) continue;
-    if (best === undefined || pattern.indexOf("*") > best.pattern.indexOf("*") ||
-      (pattern.indexOf("*") === best.pattern.indexOf("*") && pattern.length > best.pattern.length)) best = { pattern, wildcard };
-  }
-  return best === undefined ? undefined : exportTarget(exports[best.pattern])?.replaceAll("*", best.wildcard);
-}
-
-export interface ResolvedModulePath {
+interface ResolvedModulePath {
   file: string | undefined;
   internal: boolean;
 }
 
+interface DirectoryResolutions {
+  results: Map<string, ResolvedModulePath>;
+  tsconfig?: enhanced.ResolveRequest["tsconfigPathsMap"];
+}
+
+interface ImportRequest {
+  from: string;
+  specifier: string;
+  directory: DirectoryResolutions;
+  parsed?: enhanced.ResolveRequest;
+}
+
 export class TsModulePaths {
-  private readonly byDirectory = new Map<string, Map<string, ResolvedModulePath>>();
+  private readonly byDirectory = new Map<string, DirectoryResolutions>();
+  private readonly resolver: enhanced.Resolver | undefined;
+  private readonly requests = new WeakMap<enhanced.Context, ImportRequest>();
 
-  constructor(private readonly config: TsImportConfig | undefined, private readonly hasModule: (file: string) => boolean) {}
-
-  private probe(base: string): string | undefined {
-    if (base === ".." || base.startsWith("../") || path.posix.isAbsolute(base) || /\.d\.(?:ts|mts|cts)$/.test(base)) return undefined;
-    const extension = path.posix.extname(base);
-    if (EXTENSIONS.includes(extension)) {
-      for (const alternative of TS_COUNTERPARTS[extension] ?? []) {
-        const file = `${base.slice(0, -extension.length)}${alternative}`;
-        if (this.hasModule(file)) return file;
-      }
-      return this.hasModule(base) ? base : undefined;
-    }
-    for (const stem of [base, path.posix.join(base, "index")]) {
-      for (const extension of EXTENSIONS) if (this.hasModule(stem + extension)) return stem + extension;
-    }
-    return undefined;
+  constructor(private readonly config: TsImportConfig | undefined, private readonly hasModule: (file: string) => boolean) {
+    if (config === undefined) return;
+    this.resolver = enhanced.ResolverFactory.createResolver({
+      fileSystem: new enhanced.CachedInputFileSystem(snapshotFileSystem(config, hasModule), Infinity),
+      useSyncFileSystemCalls: true,
+      pnpApi: null,
+      tsconfig: true,
+      conditionNames: CONDITIONS,
+      mainFields: ["source", "module", "main"],
+      extensions: EXTENSIONS,
+      extensionAlias: { ".js": [".ts", ".tsx", ".js"], ".jsx": [".tsx", ".jsx"], ".mjs": [".mts", ".mjs"], ".cjs": [".cts", ".cjs"] },
+      extensionAliasForExports: true,
+      plugins: [(resolver) => {
+        const raw = resolver.getHook("raw-resolve");
+        raw.tap({ name: "CodictaSnapshotTsconfig", stage: -1 }, (request) => {
+          const scope = request.context === undefined ? undefined : this.requests.get(request.context);
+          if (scope === undefined || scope.parsed !== undefined || request.path !== scope.from || request.request !== scope.specifier) return;
+          scope.parsed = request;
+          // The library revalidates package-based extends on every request.
+          // A snapshot cannot change between imports from the same directory.
+          if (scope.directory.tsconfig !== undefined) request.tsconfigPathsMap = scope.directory.tsconfig;
+        });
+        // A normal miss needs only the native stub, not a second resolution
+        // for the library's diagnostic log.
+        resolver.getHook("resolve").tap({ name: "CodictaNoMissDiagnostics", stage: Infinity }, () => ({ path: false }));
+        // The library applies extension aliases to imports and exports, but
+        // package main fields and non-exported subpaths skip that hook.
+        resolver.getHook("resolve-in-existing-directory").tapAsync({ name: "CodictaRuntimeEntry", stage: -1 }, (request, context, done) => {
+          const specifier = request.request;
+          if (specifier === undefined || !resolver.options.extensionAlias.some(({ extension }) => specifier.endsWith(extension))) return done();
+          resolver.doResolve(raw, { ...request, module: false }, null, context, done);
+        });
+      }],
+    });
   }
 
   resolve(importer: string, specifier: string): ResolvedModulePath {
     const dir = path.posix.dirname(importer);
     let cache = this.byDirectory.get(dir);
     if (cache === undefined) {
-      cache = new Map();
+      cache = { results: new Map() };
       this.byDirectory.set(dir, cache);
     }
-    const cached = cache.get(specifier);
+    const cached = cache.results.get(specifier);
     if (cached !== undefined) return cached;
-    const result = this.resolveFrom(dir, specifier);
-    cache.set(specifier, result);
+    const result = this.resolveFrom(dir, specifier, cache);
+    cache.results.set(specifier, result);
     return result;
   }
 
-  private resolveFrom(dir: string, specifier: string): ResolvedModulePath {
-    if (relativeSpecifier(specifier)) return { file: this.probe(path.posix.join(dir, specifier)), internal: true };
+  private resolveFrom(dir: string, specifier: string, directory: DirectoryResolutions): ResolvedModulePath {
     if (specifier.startsWith("node:") || path.posix.isAbsolute(specifier)) return { file: undefined, internal: false };
-    const config = this.config?.directories.get(dir);
-    const alias = aliasFor(config?.paths, specifier);
-    if (config !== undefined && alias !== undefined) {
-      for (const candidate of alias.targets) {
-        const target = alias.wildcard === undefined ? candidate : candidate.replace("*", alias.wildcard);
-        const file = this.probe(path.posix.join(config.baseUrl ?? config.pathsDir ?? dir, target));
-        if (file !== undefined) return { file, internal: true };
+    const relative = specifier === "." || specifier === ".." || specifier.startsWith("./") || specifier.startsWith("../");
+    if (this.resolver === undefined || this.config === undefined) return { file: undefined, internal: relative };
+    const { root, links, moduleDirs } = this.config;
+    const from = path.join(root, dir);
+    const context: enhanced.Context = {};
+    const scope: ImportRequest = { from, specifier, directory };
+    this.requests.set(context, scope);
+    try {
+      const resolved = this.resolver.resolveSync(context, from, specifier);
+      if (typeof resolved === "string") {
+        const file = path.relative(root, resolved).split(path.sep).join("/");
+        if (inside(root, resolved) && isRuntimeSource(file) && this.hasModule(file)) return { file, internal: true };
       }
-    }
-    if (config?.baseUrl !== undefined) {
-      const file = this.probe(path.posix.join(config.baseUrl, specifier));
-      if (file !== undefined) return { file, internal: alias !== undefined };
+    } catch {
+      // Unresolvable, disallowed or unexported paths retain the native stub.
+    } finally {
+      const paths = scope.parsed?.tsconfigPathsMap;
+      if (paths !== undefined) directory.tsconfig = paths;
     }
     const name = packageName(specifier);
-    const workspace = this.config?.packages.get(name);
-    if (workspace === undefined) return { file: undefined, internal: alias !== undefined && alias.pattern !== "*" };
-    const subpath = specifier === name ? "." : `.${specifier.slice(name.length)}`;
-    if (subpath.split("/").includes("..")) return { file: undefined, internal: true };
-    const { dir: packageDir, manifest } = workspace;
-    if (Object.hasOwn(manifest, "exports")) {
-      const target = packageExport(manifest.exports, subpath);
-      return { file: target === undefined ? undefined : this.probe(path.posix.join(packageDir, target)), internal: true };
+    let internal = relative || (scope.parsed !== undefined && isExplicitAlias(scope.parsed));
+    for (let current = from; !internal && inside(root, current); current = path.dirname(current)) {
+      const modules = path.join(current, "node_modules");
+      internal = moduleDirs.has(modules) && links.has(path.join(modules, name));
+      if (current === root) break;
     }
-    if (subpath !== ".") return { file: this.probe(path.posix.join(packageDir, subpath)), internal: true };
-    for (const target of [manifest.module, manifest.main, manifest.source, "index"]) {
-      if (typeof target !== "string" || path.posix.isAbsolute(target) || target.split("/").includes("..")) continue;
-      const file = this.probe(path.posix.join(packageDir, target));
-      if (file !== undefined) return { file, internal: true };
-    }
-    return { file: undefined, internal: true };
+    return { file: undefined, internal };
   }
 }

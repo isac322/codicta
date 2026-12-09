@@ -7,7 +7,7 @@ import type { JoernLanguage } from "../../spec/analyzer-options";
 export type DependencyStatus = "ok" | "missing" | "incompatible" | "error";
 
 export interface DependencyCheck {
-  readonly tool: "git" | "java" | "joern" | "greadlink" | "go" | "cargo";
+  readonly tool: "git" | "java" | "joern" | "greadlink" | "go" | "callgraph" | "ty" | "cargo";
   readonly required: boolean;
   readonly status: DependencyStatus;
   readonly path?: string;
@@ -23,8 +23,16 @@ export interface CheckCodictaEnvironmentOptions {
   readonly javaHome?: string;
   /** Environment map used for resolution and probe commands (defaults to a filtered copy of `process.env`). */
   readonly env?: Readonly<Record<string, string>>;
-  /** Languages intended for CPG analysis (`GOLANG` checks `go`, `RUST` checks `cargo`). */
+  /** Languages intended for CPG analysis. Additional resolvers are opt-in through their executable paths. */
   readonly languages?: readonly JoernLanguage[];
+  /** Explicit Go executable for GOLANG; otherwise checks PATH. */
+  readonly goPath?: string;
+  /** Explicit x/tools callgraph executable for optional GOLANG enrichment. */
+  readonly callgraphPath?: string;
+  /** Explicit ty executable for optional PYTHONSRC enrichment. */
+  readonly tyPath?: string;
+  /** Explicit Cargo executable for RUST; otherwise checks PATH. */
+  readonly cargoPath?: string;
   /** Require Joern + JDK 21+ (+ `greadlink` on macOS). Default `true`. Set `false` for artifact-only runs. */
   readonly requireJoern?: boolean;
   /** Minimum accepted Java major version. Default `21`. */
@@ -222,16 +230,20 @@ async function resolveJoernHomeCandidate(
 }
 
 async function checkSimpleBinary(
-  tool: "git" | "go" | "cargo",
+  tool: "git" | "go" | "cargo" | "callgraph" | "ty",
   args: readonly string[],
   env: Record<string, string>,
   timeoutMs: number,
   signal: AbortSignal | undefined,
   hint: string,
+  executable?: string,
 ): Promise<DependencyCheck> {
-  const exe = await resolveExecutable(tool, env.PATH);
+  const exe = executable === undefined
+    ? await resolveExecutable(tool, env.PATH)
+    : path.isAbsolute(executable) && await isExecutableFile(executable) ? executable : undefined;
   if (exe === undefined) {
-    return { tool, required: true, status: "missing", message: `${tool} was not found in PATH`, hint };
+    const message = executable === undefined ? `${tool} was not found in PATH` : `configured ${tool} executable was not found`;
+    return { tool, required: true, status: "missing", message, hint };
   }
   const probe = await runProbe(exe, args, env, timeoutMs, signal);
   if (probe.error !== undefined || probe.timedOut || probe.code !== 0) {
@@ -251,7 +263,7 @@ async function checkSimpleBinary(
 
 /**
  * Inspects whether external tools required by Codicta (`git`, and optionally
- * JDK 21+, Joern CLI, macOS `greadlink`, `go`, `cargo`) are available.
+ * JDK 21+, Joern CLI, macOS `greadlink`, `go`, `callgraph`, `ty`, `cargo`) are available.
  */
 export async function checkCodictaEnvironment(
   options: CheckCodictaEnvironmentOptions = {},
@@ -433,12 +445,25 @@ export async function checkCodictaEnvironment(
       await checkSimpleBinary(
         "go",
         ["version"],
-        baseEnv,
+        { ...baseEnv, GOTOOLCHAIN: "local", GOENV: "off" },
         timeoutMs,
         options.signal,
         "Install Go and ensure `go` is available in PATH / env.PATH for GOLANG analysis.",
+        options.goPath,
       ),
     );
+    if (options.callgraphPath !== undefined) {
+      checks.push(await checkSimpleBinary(
+        "callgraph", ["-help"], baseEnv, timeoutMs, options.signal,
+        "Install golang.org/x/tools/cmd/callgraph and pass its absolute path.", options.callgraphPath,
+      ));
+    }
+  }
+  if (langs.has("PYTHONSRC") && options.tyPath !== undefined) {
+    checks.push(await checkSimpleBinary(
+      "ty", ["--version"], baseEnv, timeoutMs, options.signal,
+      "Install ty and pass its absolute path.", options.tyPath,
+    ));
   }
   if (langs.has("RUST")) {
     checks.push(
@@ -449,6 +474,7 @@ export async function checkCodictaEnvironment(
         timeoutMs,
         options.signal,
         "Install Rust (`cargo` and `rustc`) and ensure it is available in PATH / env.PATH for RUST analysis.",
+        options.cargoPath,
       ),
     );
   }
