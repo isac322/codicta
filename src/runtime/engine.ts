@@ -1,12 +1,14 @@
 import { disposeWorktree, diff as gitDiff, materialize } from "../nodes/git";
 import { envelope, getItems, makeItem, snapshot } from "../nodes/items";
 import { executeCollection } from "../nodes/records";
-import { MISSING, OperandError, evaluateOperand } from "../operand";
+import { MISSING, OperandError, canonicalKey, type OperandNode } from "../operand";
+import { evaluateOperandTree } from "../operand/evaluate";
 import { defineOwn, type JsonObject } from "../operand/json";
 import { matchIncludePatterns } from "../providers/analyzer/artifact-index";
+import { freezeDataTree, queryAnalyzer, traverseAnalyzer } from "../providers/analyzer/boundary";
 import { JOERN_LANGUAGES, parseJoernLanguage } from "../spec/analyzer-options";
 import { ProviderError, isRetryable } from "../spec/errors";
-import type { ResolvedNode, ValidatedGraph } from "../spec/graph";
+import type { PortRef, ResolvedNode, ValidatedGraph } from "../spec/graph";
 import type { CheckedOperand, NamedOperand } from "../spec/catalog";
 import type {
   AnalyzerGraph,
@@ -21,6 +23,7 @@ import type {
   Item,
   JevProvider,
   NodeRuntime,
+  QueryOp,
   RunResult,
   RuntimeError,
   RuntimeIncomplete,
@@ -30,6 +33,163 @@ import type {
 } from "../spec/types";
 import type { ResolvedRunOptions } from "./options";
 import { intersectsDiff, isAnalyzerGraph, isAnalyzerRecord, isDiff, isWorktreeDir, recordSource } from "./values";
+
+type SelectKeys = NonNullable<QueryOp["keys"]>;
+
+interface SelectJoin {
+  field: SelectKeys["field"];
+  wherePaths: readonly (readonly string[])[];
+  sources: Array<{ port: PortRef; key: CheckedOperand }>;
+}
+
+function rawJoinField(operand: OperandNode): SelectKeys["field"] | undefined {
+  if (operand.kind !== "field") return undefined;
+  const [root, name] = operand.path;
+  if (operand.path.length === 1 && (root === "nodeId" || root === "label")) return [root];
+  if (operand.path.length === 2 && root === "fields" && name === "methodId") return [root, name];
+  return undefined;
+}
+
+/** Project only shallow node reads; the provider must also prove each path is available. */
+function collectWherePaths(node: OperandNode, paths: string[][]): boolean {
+  switch (node.kind) {
+    case "literal":
+      return true;
+    case "op":
+      return node.operands.every((operand) => collectWherePaths(operand, paths));
+    case "node": {
+      const [root, name] = node.path;
+      if (node.path.length === 1 && (root === "nodeId" || root === "label")) {
+        paths.push([root]);
+        return true;
+      }
+      if (node.path.length === 2 && (root === "fields" || root === "source") && typeof name === "string") {
+        paths.push([root, name]);
+        return true;
+      }
+      return false;
+    }
+    default:
+      return false;
+  }
+}
+
+function selectJoin(graph: ValidatedGraph, node: ResolvedNode): SelectJoin | undefined {
+  if (node.typed.type !== "query" || node.typed.config.op !== "select") return undefined;
+  const targets = node.outputs.find((port) => port.name === "nodes")?.targets;
+  if (targets === undefined || targets.length === 0) return undefined;
+  const where = node.typed.config.where;
+  const wherePaths: string[][] = [];
+  if (where !== undefined && !collectWherePaths(where.tree, wherePaths)) return undefined;
+
+  let field: SelectKeys["field"] | undefined;
+  const sources: SelectJoin["sources"] = [];
+  for (const target of targets) {
+    const join = graph.nodes.get(target.nodeId);
+    if (join?.typed.type !== "join" || (target.port !== "left" && target.port !== "right")) return undefined;
+    const left = target.port === "left";
+    const key = left ? join.typed.config.leftKey : join.typed.config.rightKey;
+    const raw = rawJoinField(key.tree);
+    if (raw === undefined || (field !== undefined && raw[0] !== field[0])) return undefined;
+    if (join.outputs.some((port) => port.targets.length > 0 && (
+      left ? port.name === "leftUnmatched" || port.name === "leftJoined" : port.name === "rightUnmatched"
+    ))) return undefined;
+    const source = join.inputs.find((port) => port.name === (left ? "right" : "left"))?.source;
+    if (source === undefined || source.nodeId === node.id) return undefined;
+    field = raw;
+    sources.push({ port: source, key: left ? join.typed.config.rightKey : join.typed.config.leftKey });
+  }
+  return field === undefined ? undefined : { field, wherePaths, sources };
+}
+
+interface SelectJoinPlan {
+  order: readonly string[];
+  joins: ReadonlyMap<string, SelectJoin>;
+}
+
+function planSelectJoins(graph: ValidatedGraph, mayDefer: boolean): SelectJoinPlan {
+  let order = graph.order;
+  const joins = new Map<string, SelectJoin>();
+  const hintConsumers = new Map<string, string[]>();
+  const positions = new Map(order.map((id, index) => [id, index] as const));
+  for (const id of graph.order) {
+    const node = graph.nodes.get(id);
+    if (node === undefined) continue;
+    const plan = selectJoin(graph, node);
+    if (plan === undefined) continue;
+    const start = positions.get(id) ?? -1;
+    let after = start;
+    for (const { port } of plan.sources) after = Math.max(after, positions.get(port.nodeId) ?? -1);
+    if (after > start) {
+      if (!mayDefer) continue;
+      // Moving only the select keeps the original relative order of other work.
+      // Do not move it past its own consumers or an earlier plan that needs it.
+      // A consumer before the new position may be an ancestor of the key source.
+      const atOrBefore = (consumer: string): boolean => (positions.get(consumer) ?? -1) <= after;
+      if (node.outputs.some((port) => port.targets.some((target) => atOrBefore(target.nodeId)))
+        || hintConsumers.get(id)?.some(atOrBefore)) continue;
+      let crossesAbort = false;
+      for (let i = start + 1; i <= after; i++) {
+        const nextId = order[i];
+        const next = nextId === undefined ? undefined : graph.nodes.get(nextId);
+        if (next?.typed.type !== "input" && (node.onError === "abort" || next?.onError !== "route")) {
+          crossesAbort = true;
+          break;
+        }
+      }
+      if (crossesAbort) continue;
+      if (order === graph.order) order = [...order];
+      order.splice(start, 1);
+      order.splice(after, 0, id);
+      for (let i = start; i <= after; i++) {
+        const moved = order[i];
+        if (moved !== undefined) positions.set(moved, i);
+      }
+    }
+    joins.set(id, plan);
+    for (const { port } of plan.sources) {
+      const consumers = hintConsumers.get(port.nodeId);
+      if (consumers === undefined) hintConsumers.set(port.nodeId, [id]);
+      else consumers.push(id);
+    }
+  }
+  return { order, joins };
+}
+
+function diagnosticOrder(graph: ValidatedGraph): (a: { nodeId: string }, b: { nodeId: string }) => number {
+  const positions = new Map(graph.order.map((id, index) => [id, index] as const));
+  return (a, b) => (positions.get(a.nodeId) ?? graph.order.length) - (positions.get(b.nodeId) ?? graph.order.length);
+}
+
+function orderedRuntimes(graph: ValidatedGraph, runtimes: Record<string, NodeRuntime>): Record<string, NodeRuntime> {
+  const result: Record<string, NodeRuntime> = {};
+  for (const id of graph.order) {
+    if (!Object.hasOwn(runtimes, id)) continue;
+    const runtime = runtimes[id];
+    defineOwn(result, id, runtime);
+    // An abort-policy select may move past infallible input nodes only. If
+    // it fails, those inputs would not have run in the original order.
+    if (runtime?.status === "failed" && graph.nodes.get(id)?.onError === "abort") break;
+  }
+  return result;
+}
+
+function keyUnion(plan: SelectJoin, runtimes: Readonly<Record<string, NodeRuntime>>, values: ReadonlyMap<string, unknown>): Set<string> | undefined {
+  const keys = new Set<string>();
+  for (const { port, key } of plan.sources) {
+    const runtime = runtimes[port.nodeId];
+    if (runtime?.status !== "ok" || runtime.errorCount !== 0) return undefined;
+    try {
+      for (const item of getItems(values.get(`${port.nodeId}.${port.port}`))) {
+        keys.add(canonicalKey(evaluateOperandTree(key.tree, { field: item.value, meta: envelope(item) })));
+      }
+    } catch {
+      // Let the unchanged join report the original key error in input order.
+      return undefined;
+    }
+  }
+  return keys;
+}
 
 interface Failure {
   kind: ErrorKind;
@@ -76,6 +236,7 @@ export class Run {
   readonly #graph: ValidatedGraph;
   readonly #inputs: Readonly<Record<string, unknown>>;
   readonly #options: ResolvedRunOptions;
+  readonly #schedule: SelectJoinPlan;
   readonly #values = new Map<string, unknown>();
   readonly #nodes: Record<string, NodeRuntime> = {};
   readonly #errors: RuntimeError[] = [];
@@ -94,6 +255,7 @@ export class Run {
     this.#graph = graph;
     this.#inputs = inputs;
     this.#options = options;
+    this.#schedule = planSelectJoins(graph, options.maxWallMs === undefined);
   }
 
   get #ctx(): ExecutionContext {
@@ -102,6 +264,8 @@ export class Run {
 
   async execute(): Promise<RunResult> {
     const wallMs = this.#options.maxWallMs;
+    const { order } = this.#schedule;
+    const reordered = order !== this.#graph.order;
     // The timer alone cannot enforce the budget: synchronous collection work and
     // immediately-resolved provider promises keep the run on the microtask queue, so the
     // callback may never fire before `clearTimeout`. A monotonic deadline checked at
@@ -110,7 +274,7 @@ export class Run {
     this.#deadline = wallMs === undefined ? undefined : performance.now() + wallMs;
     const timer = wallMs === undefined ? undefined : setTimeout(() => this.#budgetExceeded(), wallMs);
     try {
-      for (const id of this.#graph.order) {
+      for (const id of order) {
         if (this.#aborted) break;
         const node = this.#graph.nodes.get(id);
         if (node === undefined) continue;
@@ -122,17 +286,23 @@ export class Run {
     } finally {
       this.#current = undefined;
       if (timer !== undefined) clearTimeout(timer);
+      if (reordered) {
+        const byNode = diagnosticOrder(this.#graph);
+        this.#errors.sort(byNode);
+        this.#incomplete.sort(byNode);
+      }
       // Every node (and every in-flight item) has settled here; only now release artifacts (RFC §7.2).
       await this.#cleanup();
       // Cleanup is part of the run's wall time; a run that crossed its deadline never reports "completed".
       this.#checkDeadline();
     }
+    freezeDataTree(this.#outputs);
     return {
       outputs: this.#outputs,
       runtime: {
         schemaVersion: this.#graph.schemaVersion,
         status: this.#aborted ? "aborted" : "completed",
-        nodes: this.#nodes,
+        nodes: reordered ? orderedRuntimes(this.#graph, this.#nodes) : this.#nodes,
         errors: this.#errors,
         incomplete: this.#incomplete,
       },
@@ -441,7 +611,7 @@ export class Run {
           async (root): Promise<{ result: TraverseResult; coverage: TraverseRootCoverage }> => {
             const record = root.value;
             if (!isAnalyzerRecord(record)) throw new OperandError("type", "traverse root value is not an analyzer record");
-            const result = await this.#attempt(state, () => provider.traverse(this.#ctx, graph, [record.nodeId], spec));
+            const result = await this.#attempt(state, () => traverseAnalyzer(this.#ctx, provider, graph, [record.nodeId], spec));
             // Completeness is never fabricated: a provider must account for the root it was given.
             const [coverage, ...extra] = Array.isArray(result.coverage) ? result.coverage : [];
             if (coverage === undefined || extra.length > 0 || coverage.rootNodeId !== record.nodeId) {
@@ -486,7 +656,7 @@ export class Run {
           state,
           getItems(inputs.get("items")),
           async (item) => {
-            const result = evaluateOperand(where.raw, { field: item.value, meta: envelope(item) });
+            const result = evaluateOperandTree(where.tree, { field: item.value, meta: envelope(item) });
             if (typeof result !== "boolean") throw new OperandError("type", "filter 'where' did not produce a boolean");
             return result;
           },
@@ -533,6 +703,7 @@ export class Run {
               if (limit !== undefined && this.#jevCalls >= limit) {
                 throw new ProviderError("budget", `maxJevCalls ${limit} exhausted`);
               }
+              freezeDataTree(item.value);
               this.#jevCalls++;
               return provider.judge(this.#ctx, { model, state: item.value, questions });
             }),
@@ -567,8 +738,8 @@ export class Run {
     const provider = this.#analyzer();
     const revision = this.#graphRevisions.get(graph.id);
     const outputs: Item[] = [];
-    const emit = (record: AnalyzerRecord, parents: readonly Item[]): void => {
-      outputs.push(makeItem(node.id, "nodes", outputs.length, record, parents, { source: recordSource(record, revision) }));
+    const emit = (record: AnalyzerRecord, parents: readonly Item[], ordinal = outputs.length): void => {
+      outputs.push(makeItem(node.id, "nodes", ordinal, record, parents, { source: recordSource(record, revision) }));
     };
 
     if (config.op === "enclosing") {
@@ -580,7 +751,7 @@ export class Run {
           const record = root.value;
           if (!isAnalyzerRecord(record)) throw new OperandError("type", "query root value is not an analyzer record");
           return this.#attempt(state, () =>
-            provider.query(this.#ctx, graph, { op: "enclosing", label, roots: [record], ...(config.rpc === undefined ? {} : { rpc: config.rpc }) }),
+            queryAnalyzer(this.#ctx, provider, graph, { op: "enclosing", label, roots: [record], ...(config.rpc === undefined ? {} : { rpc: config.rpc }) }),
           );
         },
         (root, records) => {
@@ -595,16 +766,31 @@ export class Run {
     // evaluation error is a node-level failure. Zero surviving records is a normal empty output.
     const { labels, where, diffSide } = config;
     const diff = config.intersectsDiff ? requireDiff(inputs.get("diff")) : undefined;
-    const records = await this.#attempt(state, () =>
-      provider.query(this.#ctx, graph, {
+    const plan = this.#schedule.joins.get(node.id);
+    const values = plan === undefined ? undefined : keyUnion(plan, this.#nodes, this.#values);
+    const { records, ordinals } = await this.#attempt(state, async () => {
+      const op: QueryOp = {
         op: "select",
         label: labels,
         ...(config.rpc === undefined ? {} : { rpc: config.rpc }),
         ...(diff === undefined ? {} : { scope: { diff, side: diffSide } }),
-      }),
-    );
-    for (const record of records) {
-      if (keepRecord(record, where, diff, diffSide)) emit(record, []);
+      };
+      if (plan === undefined || values === undefined) return { records: await queryAnalyzer(this.#ctx, provider, graph, op) };
+      // The provider may ignore the hint. If used, its ordinals include records
+      // where accepted but the join cannot match, so matched lineage is unchanged.
+      const ordinals: number[] = [];
+      op.keys = {
+        field: plan.field,
+        values,
+        ...(where === undefined ? {} : {
+          where: { paths: plan.wherePaths, test: (record) => keepRecord(record, where, undefined, diffSide) },
+        }),
+        recordOrdinal: (ordinal) => { ordinals.push(ordinal); },
+      };
+      return { records: await queryAnalyzer(this.#ctx, provider, graph, op), ordinals };
+    });
+    for (const [index, record] of records.entries()) {
+      if (keepRecord(record, where, diff, diffSide)) emit(record, [], ordinals?.[index]);
     }
     state.ports.set("nodes", outputs);
   }
@@ -631,7 +817,7 @@ function keepRecord(record: AnalyzerRecord, where: CheckedOperand | undefined, d
   if (!isAnalyzerRecord(record)) throw new ProviderError("provider", "analyzer returned a malformed record");
   if (diff !== undefined && !intersectsDiff(record, diff, side)) return false;
   if (where === undefined) return true;
-  const result = evaluateOperand(where.raw, { node: record });
+  const result = evaluateOperandTree(where.tree, { node: record });
   if (typeof result !== "boolean") throw new OperandError("type", "query 'where' did not produce a boolean");
   return result;
 }
@@ -640,7 +826,7 @@ function keepRecord(record: AnalyzerRecord, where: CheckedOperand | undefined, d
 function assemble(fields: readonly NamedOperand[], item: Item, singles: Record<string, unknown>): JsonObject {
   const value: JsonObject = {};
   for (const { name, operand } of fields) {
-    const result = evaluateOperand(operand.raw, { field: item.value, meta: envelope(item), input: singles });
+    const result = evaluateOperandTree(operand.tree, { field: item.value, meta: envelope(item), input: singles });
     if (result !== MISSING) defineOwn(value, name, result);
   }
   return value;

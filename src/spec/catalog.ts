@@ -67,7 +67,7 @@ export const CATALOG_ONLY_NODE_TYPES = ["aggregate", "switch"] as const;
 /** RFC §5.3 */
 export type ExecutionMode = "single" | "per-item" | "collection";
 
-/** A load-checked operand: `raw` is what `evaluateOperand` receives; `tree` is its parsed form. */
+/** A load-checked operand with its source and the tree used for inference and execution. */
 export interface CheckedOperand {
   raw: unknown;
   tree: OperandNode;

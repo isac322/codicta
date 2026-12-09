@@ -204,6 +204,23 @@ export interface QueryOp {
    * so a provider that ignores the hint stays correct.
    */
   scope?: { diff: Diff; side: DiffSide };
+  /**
+   * Advisory `select` pruning for a downstream join. Values are canonical JSON keys.
+   * Providers may ignore this hint. To apply it, preserve the normal select order,
+   * keep unusable keys (the join still validates them), and evaluate `where` on
+   * every candidate in scope, even those whose keys do not match.
+   */
+  keys?: {
+    field: readonly ["nodeId" | "label"] | readonly ["fields", "methodId"];
+    values: ReadonlySet<string>;
+    /** An exact runtime predicate; each listed path must read as it does on a full record. */
+    where?: {
+      paths: readonly (readonly string[])[];
+      test: (record: AnalyzerRecord) => boolean;
+    };
+    /** Report each returned record's zero-based position in the unpruned, filtered select. */
+    recordOrdinal: (ordinal: number) => void;
+  };
 }
 
 /** Build context the runtime knows and the provider cannot derive from `dir`. */
@@ -287,7 +304,7 @@ export interface TraverseResult {
 
 /**
  * `query` filtering by `where`/`intersectsDiff` is the runtime's job; the provider
- * only resolves label selection / enclosing lookup (`QueryOp.scope` is a pruning hint).
+ * only resolves selection / enclosing lookup (`QueryOp.scope` and `QueryOp.keys` are pruning hints).
  * Unsupported op/relation must throw `ProviderError` with kind `unsupported`, never return empty.
  */
 export interface AnalyzerProvider {

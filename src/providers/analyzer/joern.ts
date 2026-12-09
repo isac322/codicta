@@ -17,6 +17,7 @@ import type {
 } from "../../spec/types";
 import { CpgIndexStore, createEmptyExport, validateBuildTarget, type ValidatedBuildTarget } from "./artifact";
 import { injectArtifactsIntoExport, scanArtifactFiles } from "./artifact-index";
+import { registerNativeAnalyzerReads } from "./boundary";
 import { CpgExportCache, CpgIndexCache, EXPORT_FILE, exportCacheKey, readJoernExport, type CpgSnapshot } from "./cpg-cache";
 import {
   checkCodictaEnvironment,
@@ -315,3 +316,5 @@ export class JoernAnalyzerProvider implements AnalyzerProvider {
     this.indexes.clear();
   }
 }
+
+registerNativeAnalyzerReads(JoernAnalyzerProvider.prototype);

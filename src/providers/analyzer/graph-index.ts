@@ -1,4 +1,5 @@
 import * as path from "node:path";
+import { ownValue } from "../../operand/json";
 import type { JoernLanguage } from "../../spec/analyzer-options";
 import { sourceIntersectsDiff } from "../../spec/diff-scope";
 import { ProviderError } from "../../spec/errors";
@@ -13,8 +14,8 @@ import type {
   TraverseSpec,
   TraverseUnexplored,
 } from "../../spec/types";
-import type { CpgExport, ExportedNode } from "./export-schema";
-import { extractClassMemberPair, StructuralFacts } from "./structural-facts";
+import { EXPORTED_PROP_KEYS, type CpgExport, type ExportedNode } from "./export-schema";
+import { extractClassMemberPair, StructuralFacts, type CallFacts } from "./structural-facts";
 
 /**
  * In-memory index over one validated Joern export. Pure: all filesystem reads
@@ -367,9 +368,41 @@ interface RpcState {
   methodReturns: Map<string, string[]>;
 }
 
+type RpcCallRow<IdKey extends "nodeId" | "id"> = Record<IdKey, string> & { rpcPath: readonly string[] | null };
+
+interface IndexedFields extends Record<string, unknown> {
+  // Only METHOD records use these fields as call rows.
+  calls?: readonly RpcCallRow<"nodeId">[];
+  ownedCalls?: readonly RpcCallRow<"id">[];
+}
+
+interface IndexedRecord extends AnalyzerRecord {
+  fields: IndexedFields;
+}
+
+function rpcSpecKey(spec: TraverseRpcSpec): string {
+  return `${spec.kind}${JSON.stringify(spec.clientFactories)}${JSON.stringify(spec.routerFactories)}`;
+}
+
+function selectResultKey(labels: ReadonlySet<string>, scope: QueryOp["scope"]): string {
+  // Include only the diff fields read by sourceIntersectsDiff.
+  const scopedFiles = scope?.diff.files.map(({ path, oldPath, status, hunks }) => [
+    path,
+    oldPath,
+    status,
+    hunks.map(({ oldStart, oldLines, newStart, newLines }) => [oldStart, oldLines, newStart, newLines]),
+  ]);
+  return JSON.stringify([
+    [...labels].sort(),
+    scope?.side,
+    scopedFiles,
+  ]);
+}
+
 export class CpgIndex {
   private readonly nodes = new Map<string, ExportedNode>();
   private readonly byLabel = new Map<string, string[]>();
+  private readonly selectResults = new Map<string, Map<string, readonly IndexedRecord[]>>();
   private readonly astOut: Adjacency = new Map();
   private readonly astIn: Adjacency = new Map();
   private readonly callOut: Adjacency = new Map();
@@ -700,11 +733,18 @@ export class CpgIndex {
     return file === undefined || text === undefined ? undefined : { file, text };
   }
 
-  /** Nullable per-component location of a node; same line rules as `sourceOf`. */
-  private anchorOf(node: ExportedNode): { file: string | null; lineStart: number | null; lineEnd: number | null } {
+  /** Fills nullable anchors without allocating a temporary row to spread. */
+  private writeAnchor(node: ExportedNode, target: { file: string | null; lineStart: number | null; lineEnd: number | null }): void {
     const source = this.sourceOf(node);
-    if (source !== undefined) return { file: source.file, lineStart: source.lineStart, lineEnd: source.lineEnd };
-    return { file: this.ownerSource(node)?.file ?? null, lineStart: null, lineEnd: null };
+    target.file = source?.file ?? this.ownerSource(node)?.file ?? null;
+    target.lineStart = source?.lineStart ?? null;
+    target.lineEnd = source?.lineEnd ?? null;
+  }
+
+  private anchorOf(node: ExportedNode): { file: string | null; lineStart: number | null; lineEnd: number | null } {
+    const anchor = { file: null, lineStart: null, lineEnd: null };
+    this.writeAnchor(node, anchor);
+    return anchor;
   }
 
   /**
@@ -926,65 +966,96 @@ export class CpgIndex {
     return chars.join("");
   }
 
-  /** Evidence closest-owned by one METHOD (methodId), plus the METHODs nested in it. */
-  private ownedEvidence(
+  /** Writes METHOD evidence directly to the record in its existing JSON key order. */
+  private writeOwnedEvidence(
+    fields: IndexedFields,
     node: ExportedNode,
     owned: readonly ExportedNode[],
     source: MethodSource | undefined,
     rpc: RpcState | undefined,
-  ): Record<string, unknown> {
+  ): void {
     const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
     const nested = this.nestedMethodIds(node, owned);
-    const ownedSourceCode =
+    fields.ownedSourceCode =
       source === undefined || nested.some((m) => m.relation === "possible")
         ? null
         : this.ownedSource(node, source, nested.map((m) => m.id));
-    return {
-      ownedSourceCode,
-      ownedDecisions: owned
-        .filter((n) => n.label === "CONTROL_STRUCTURE")
-        .map((n) => ({ id: n.id, kind: str(n.props.controlStructureType), code: n.code, ...this.anchorOf(n) })),
-      ownedCalls: owned
-        .filter((n) => n.label === "CALL")
-        .map((n) => {
-          // Raw CALL-edge targets: candidates, not a resolution claim.
-          const candidateIds = this.callOut.get(n.id) ?? [];
-          const otherCandidateIds = candidateIds.filter((id) => this.stubKind(id) !== "externalLeaf");
-          return {
-            id: n.id,
-            code: n.code,
-            ...this.anchorOf(n),
-            methodFullName: str(n.props.methodFullName),
-            dispatchType: str(n.props.dispatchType),
-            candidateIds,
-            externalLeafCandidateCount: candidateIds.length - otherCandidateIds.length,
-            otherCandidateIds,
-            rpcPath: rpc === undefined ? null : (this.rpcResolved(rpc, n.id).paths[0] ?? null),
-            ...this.facts.call(n.id),
-          };
-        }),
-      nestedMethods: nested.map(({ id, relation }) => ({ nodeId: id, ...this.anchorOf(this.node(id)), relation })),
-      passedAs: this.facts.passedAs(node.id),
-      catchClauses: this.facts.catchClauses(node.id),
-      throws: owned
-        .filter((n) => n.label === "CONTROL_STRUCTURE" && n.props.controlStructureType === "THROW")
-        .map((n) => ({ line: n.lineNumber, code: n.code })),
-      returns: owned.filter((n) => n.label === "RETURN").map((n) => ({ line: n.lineNumber, code: n.code })),
-      causeWalks: this.facts.causeWalks(node.id),
-      ...this.facts.methodParams(node.id),
-      isAsync: this.facts.isAsync(node.id),
-    };
+    const decisions = [];
+    const calls = [];
+    const throws = [];
+    const returns = [];
+    for (const n of owned) {
+      if (n.label === "CONTROL_STRUCTURE") {
+        const kind = str(n.props.controlStructureType);
+        const decision = { id: n.id, kind, code: n.code, file: null, lineStart: null, lineEnd: null };
+        this.writeAnchor(n, decision);
+        decisions.push(decision);
+        if (kind === "THROW") throws.push({ line: n.lineNumber, code: n.code });
+      } else if (n.label === "CALL") {
+        // Raw CALL-edge targets: candidates, not a resolution claim.
+        const candidateIds = this.callOut.get(n.id) ?? [];
+        const otherCandidateIds = candidateIds.filter((id) => this.stubKind(id) !== "externalLeaf");
+        const rpcPath = rpc === undefined ? null : (this.rpcResolved(rpc, n.id).paths[0] ?? null);
+        const { receiver, callName, arguments: args, loops, calleeBinding, receiverBinding, bindingCandidateIds, propertyKey } =
+          this.facts.call(n.id);
+        const call = {
+          id: n.id,
+          code: n.code,
+          file: null,
+          lineStart: null,
+          lineEnd: null,
+          methodFullName: str(n.props.methodFullName),
+          dispatchType: str(n.props.dispatchType),
+          candidateIds,
+          externalLeafCandidateCount: candidateIds.length - otherCandidateIds.length,
+          otherCandidateIds,
+          rpcPath,
+          receiver,
+          callName,
+          arguments: args,
+          loops,
+          calleeBinding,
+          receiverBinding,
+          bindingCandidateIds,
+          propertyKey,
+        } satisfies CallFacts & Record<string, unknown>;
+        this.writeAnchor(n, call);
+        calls.push(call);
+      } else if (n.label === "RETURN") {
+        returns.push({ line: n.lineNumber, code: n.code });
+      }
+    }
+    fields.ownedDecisions = decisions;
+    fields.ownedCalls = calls;
+    fields.nestedMethods = nested.map(({ id, relation }) => {
+      const method = { nodeId: id, file: null, lineStart: null, lineEnd: null, relation };
+      this.writeAnchor(this.node(id), method);
+      return method;
+    });
+    fields.passedAs = this.facts.passedAs(node.id);
+    fields.catchClauses = this.facts.catchClauses(node.id);
+    fields.throws = throws;
+    fields.returns = returns;
+    fields.causeWalks = this.facts.causeWalks(node.id);
+    const { paramUses, constructs } = this.facts.methodParams(node.id);
+    fields.paramUses = paramUses;
+    fields.constructs = constructs;
+    fields.isAsync = this.facts.isAsync(node.id);
   }
 
   /** `rpc` adds each owned call's first resolved RPC client path as `rpcPath` (null without it). */
   record(id: string, rpcSpec?: TraverseRpcSpec): AnalyzerRecord {
-    const node = this.node(id);
-    return this.materializeRecord(node, this.sourceOf(node), rpcSpec);
+    const rpc = rpcSpec === undefined ? undefined : this.rpcState(rpcSpec);
+    return this.recordOf(id, rpc);
   }
 
-  private materializeRecord(node: ExportedNode, source: MethodSource | undefined, rpcSpec: TraverseRpcSpec | undefined): AnalyzerRecord {
-    const rpc = rpcSpec === undefined ? undefined : this.rpcState(rpcSpec);
-    const fields: Record<string, unknown> = { ...node.props };
+  private recordOf(id: string, rpc: RpcState | undefined): IndexedRecord {
+    const node = this.node(id);
+    return this.materializeRecord(node, this.sourceOf(node), rpc);
+  }
+
+  private materializeRecord(node: ExportedNode, source: MethodSource | undefined, rpc: RpcState | undefined): IndexedRecord {
+    const fields: IndexedFields = { ...node.props };
     if (node.code !== null) fields.code = node.code;
     if (node.methodId !== null && node.methodId !== node.id) fields.methodId = node.methodId;
     if (node.label === "METHOD") {
@@ -1025,7 +1096,7 @@ export class CpgIndex {
         const next = starts[source.lineEnd];
         fields.sourceCode = source.text.text.slice(from, next === undefined ? undefined : next - 1);
       }
-      Object.assign(fields, this.ownedEvidence(node, owned, source, rpc));
+      this.writeOwnedEvidence(fields, node, owned, source, rpc);
       fields.bodyStatus = this.bodyStatus(node);
       // Distinct raw CALL-edge targets of the calls it owns.
       fields.calleeCount = calleeIds?.size ?? 0;
@@ -1042,9 +1113,51 @@ export class CpgIndex {
       const extra = this.artifactFields?.get(node.id);
       if (extra !== undefined) Object.assign(fields, extra);
     }
-    const record: AnalyzerRecord = { nodeId: node.id, label: node.label, fields };
+    const record: IndexedRecord = { nodeId: node.id, label: node.label, fields };
     if (source !== undefined) record.source = { file: source.file, lineStart: source.lineStart, lineEnd: source.lineEnd };
     return record;
+  }
+
+  private withRpcCallPaths<IdKey extends "nodeId" | "id">(
+    rows: readonly RpcCallRow<IdKey>[] | undefined,
+    idKey: IdKey,
+    rpc: RpcState | undefined,
+  ): readonly RpcCallRow<IdKey>[] | undefined {
+    if (rows === undefined) return rows;
+    let updated: RpcCallRow<IdKey>[] | undefined;
+    let index = 0;
+    for (const row of rows) {
+      const rowIndex = index++;
+      const rpcPath = rpc === undefined ? null : (this.rpcResolved(rpc, row[idKey]).paths[0] ?? null);
+      if (rpcPath === row.rpcPath) continue;
+      updated ??= rows.slice();
+      updated[rowIndex] = { ...row, rpcPath };
+    }
+    return updated ?? rows;
+  }
+
+  private withRpcPaths(records: readonly IndexedRecord[], rpc: RpcState | undefined): readonly IndexedRecord[] {
+    // Share unchanged evidence; replace only the call rows with new paths.
+    let updated: IndexedRecord[] | undefined;
+    let index = 0;
+    for (const record of records) {
+      const recordIndex = index++;
+      if (record.label !== "METHOD") continue;
+      const { fields } = record;
+      const calls = this.withRpcCallPaths(fields.calls, "nodeId", rpc);
+      const ownedCalls = this.withRpcCallPaths(fields.ownedCalls, "id", rpc);
+      if (calls === fields.calls && ownedCalls === fields.ownedCalls) continue;
+      updated ??= records.slice();
+      updated[recordIndex] = { ...record, fields: { ...fields, calls, ownedCalls } };
+    }
+    return updated ?? records;
+  }
+
+  private rememberSelect(key: string | undefined, rpcKey: string, records: IndexedRecord[]): AnalyzerRecord[] {
+    if (key === undefined) return records;
+    this.selectResults.set(key, new Map([[rpcKey, records]]));
+    // Only the records are shared; the caller owns the list.
+    return records.slice();
   }
 
   query(op: QueryOp): AnalyzerRecord[] {
@@ -1052,18 +1165,86 @@ export class CpgIndex {
     if (op.rpc !== undefined) assertRpcSpec(op.rpc);
     switch (op.op) {
       case "select": {
+        // Key hints carry per-attempt callbacks and are not reusable selects.
+        const cacheKey = op.keys === undefined ? selectResultKey(labels, op.scope) : undefined;
+        const rpcKey = cacheKey === undefined || op.rpc === undefined ? "" : rpcSpecKey(op.rpc);
+        const variants = cacheKey === undefined ? undefined : this.selectResults.get(cacheKey);
+        const cached = variants?.get(rpcKey);
+        if (cached !== undefined) return cached.slice();
+        const rpc = op.rpc === undefined ? undefined : this.rpcState(op.rpc);
+        if (variants !== undefined) {
+          const previous = variants.values().next().value;
+          if (previous !== undefined) {
+            const records = this.withRpcPaths(previous, rpc);
+            variants.set(rpcKey, records);
+            return records.slice();
+          }
+        }
         const ids = typeof op.label === "string"
           ? (this.byLabel.get(op.label) ?? [])
           : [...labels].flatMap((label) => this.byLabel.get(label) ?? []).sort(compareNodeIds);
         const scope = op.scope;
-        if (scope === undefined) return ids.map((id) => this.record(id, op.rpc));
-        const out: AnalyzerRecord[] = [];
+        if (scope === undefined && op.keys === undefined) {
+          return this.rememberSelect(cacheKey, rpcKey, ids.map((id) => this.recordOf(id, rpc)));
+        }
+        let keys = op.keys;
+        const whereFields = new Set<string>();
+        let whereReadsSource = false;
+        for (const field of keys?.where?.paths ?? []) {
+          const [root, name] = field;
+          if (field.length === 1 && (root === "nodeId" || root === "label")) continue;
+          if (field.length === 2 && root === "source" && (name === "file" || name === "lineStart" || name === "lineEnd")) {
+            whereReadsSource = true;
+          } else if (field.length === 2 && root === "fields" && name !== undefined
+            && (name === "methodId" || name === "code" || EXPORTED_PROP_KEYS.some((prop) => prop === name))) {
+            whereFields.add(name);
+          } else {
+            keys = undefined;
+            break;
+          }
+        }
+        // Artifact fields can override raw fields. Ignore the hint rather than
+        // evaluating a different predicate or assigning different ordinals.
+        if ((keys?.field[0] === "fields" || whereFields.size > 0)
+          && (labels.has("FILE") || labels.has("ARTIFACT_BLOCK"))) keys = undefined;
+        if (scope === undefined && keys === undefined) return ids.map((id) => this.recordOf(id, rpc));
+        const out: IndexedRecord[] = [];
+        const needsSource = scope !== undefined || (keys?.where !== undefined && whereReadsSource);
+        let ordinal = 0;
         for (const id of ids) {
           const node = this.node(id);
-          const source = this.sourceOf(node);
-          if (sourceIntersectsDiff(source, scope.diff, scope.side)) out.push(this.materializeRecord(node, source, op.rpc));
+          const source = needsSource ? this.sourceOf(node) : undefined;
+          if (scope !== undefined && !sourceIntersectsDiff(source, scope.diff, scope.side)) continue;
+          if (keys !== undefined) {
+            const methodId = node.methodId === id ? null : node.methodId;
+            if (keys.where !== undefined) {
+              // Run where even on misses: it can fail, and passing misses count
+              // toward the original output ordinal of any later hit.
+              const fields: Record<string, unknown> = {};
+              for (const name of whereFields) {
+                if (name === "methodId") {
+                  if (methodId !== null) fields.methodId = methodId;
+                } else if (name === "code") {
+                  if (node.code !== null) fields.code = node.code;
+                } else {
+                  const raw = ownValue(node.props, name);
+                  if (raw.found) fields[name] = raw.value;
+                }
+              }
+              const preview: AnalyzerRecord = { nodeId: id, label: node.label, fields };
+              if (source !== undefined) preview.source = { file: source.file, lineStart: source.lineStart, lineEnd: source.lineEnd };
+              if (!keys.where.test(preview)) continue;
+            }
+            const index = ordinal++;
+            const key = keys.field[0] === "nodeId" ? id : keys.field[0] === "label" ? node.label : methodId;
+            // JSON.stringify is canonical for these string keys. Missing keys
+            // must reach the unchanged join so it can report the error.
+            if (key !== null && !keys.values.has(JSON.stringify(key))) continue;
+            keys.recordOrdinal(index);
+          }
+          out.push(this.materializeRecord(node, needsSource ? source : this.sourceOf(node), rpc));
         }
-        return out;
+        return this.rememberSelect(cacheKey, rpcKey, out);
       }
       case "enclosing": {
         const out: AnalyzerRecord[] = [];
@@ -1170,7 +1351,7 @@ export class CpgIndex {
 
   /** Per-spec lazily built RPC resolution state; keyed by the normalized spec JSON. */
   private rpcState(spec: TraverseRpcSpec): RpcState {
-    const key = `${spec.kind}${JSON.stringify(spec.clientFactories)}${JSON.stringify(spec.routerFactories)}`;
+    const key = rpcSpecKey(spec);
     let state = this.rpcStates.get(key);
     if (state === undefined) {
       state = {

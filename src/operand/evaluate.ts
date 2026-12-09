@@ -28,10 +28,11 @@ export function evaluateOperand(operand: unknown, context: OperandContext): unkn
   const errors: string[] = [];
   const tree = parseOperand(operand, errors, {});
   if (tree === undefined) throw new OperandError("invalid", errors.join("; "));
-  return evaluate(tree, context);
+  return evaluateOperandTree(tree, context);
 }
 
-function evaluate(node: OperandNode, context: OperandContext): unknown {
+/** Evaluates an operand tree already checked at graph load. */
+export function evaluateOperandTree(node: OperandNode, context: OperandContext): unknown {
   switch (node.kind) {
     case "field":
     case "meta":
@@ -46,7 +47,7 @@ function evaluate(node: OperandNode, context: OperandContext): unknown {
       const entry = ownValue(context.input, node.port);
       if (!entry.found || entry.value === undefined) return MISSING;
       if ("path" in node && node.path.length > 0) {
-        return resolvePath(entry.value, node.path, `input[${JSON.stringify(node.port)}]`);
+        return resolvePath(entry.value, node.path, "input", node.port);
       }
       return entry.value;
     }
@@ -57,28 +58,28 @@ function evaluate(node: OperandNode, context: OperandContext): unknown {
     case "object": {
       const result: JsonObject = {};
       for (const [key, child] of node.entries) {
-        defineOwn(result, key, requireAssembled(evaluate(child, context), `object key ${JSON.stringify(key)}`));
+        defineOwn(result, key, requireAssembled(evaluateOperandTree(child, context), `object key ${JSON.stringify(key)}`));
       }
       return result;
     }
     case "array":
-      return node.items.map((child, i) => requireAssembled(evaluate(child, context), `array element ${i}`));
+      return node.items.map((child, i) => requireAssembled(evaluateOperandTree(child, context), `array element ${i}`));
     case "map": {
-      const over = evaluate(node.over, context);
+      const over = evaluateOperandTree(node.over, context);
       if (over === MISSING) throw new OperandError("missing", "map.over is missing");
       if (over === null) throw new OperandError("null", "map.over is null");
       if (!Array.isArray(over)) throw new OperandError("type", `map.over must be an array, got ${describe(over)}`);
       return over.map((elem: unknown, i) =>
-        requireAssembled(evaluate(node.to, { ...context, elem }), `map.to result ${i}`),
+        requireAssembled(evaluateOperandTree(node.to, { ...context, elem }), `map.to result ${i}`),
       );
     }
     case "filter": {
-      const over = evaluate(node.over, context);
+      const over = evaluateOperandTree(node.over, context);
       if (over === MISSING) throw new OperandError("missing", "filter.over is missing");
       if (over === null) throw new OperandError("null", "filter.over is null");
       if (!Array.isArray(over)) throw new OperandError("type", `filter.over must be an array, got ${describe(over)}`);
       return over.filter((elem: unknown, i) => {
-        const kept = evaluate(node.where, { ...context, elem });
+        const kept = evaluateOperandTree(node.where, { ...context, elem });
         if (kept === MISSING) throw new OperandError("missing", `filter.where result ${i} is missing`);
         if (typeof kept !== "boolean") throw new OperandError("type", `filter.where result ${i} must be boolean, got ${describe(kept)}`);
         return kept;
@@ -87,23 +88,33 @@ function evaluate(node: OperandNode, context: OperandContext): unknown {
   }
 }
 
-function resolvePath(base: unknown, path: Segment[], label: string): unknown {
+function resolvePath(base: unknown, path: Segment[], label: string, port?: string): unknown {
   let current = base;
-  for (const [i, segment] of path.entries()) {
-    const at = `${label}[${path.slice(0, i + 1).map((s) => JSON.stringify(s)).join(", ")}]`;
+  let i = 0;
+  for (const segment of path) {
     let next: unknown;
     if (typeof segment === "number") {
-      if (!Array.isArray(current)) throw new OperandError("type", `${at}: cannot index ${describe(current)} with an integer`);
+      if (!Array.isArray(current)) {
+        throw new OperandError("type", `${pathLabel(path, i, label, port)}: cannot index ${describe(current)} with an integer`);
+      }
       next = segment < current.length ? current[segment] : undefined;
     } else {
-      if (!isPlainObject(current)) throw new OperandError("type", `${at}: cannot read property of ${describe(current)}`);
+      if (!isPlainObject(current)) {
+        throw new OperandError("type", `${pathLabel(path, i, label, port)}: cannot read property of ${describe(current)}`);
+      }
       const entry = ownValue(current, segment);
       next = entry.found ? entry.value : undefined;
     }
     if (next === undefined) return MISSING;
     current = next;
+    i++;
   }
   return current;
+}
+
+function pathLabel(path: Segment[], index: number, label: string, port: string | undefined): string {
+  const base = port === undefined ? label : `input[${JSON.stringify(port)}]`;
+  return `${base}[${path.slice(0, index + 1).map((segment) => JSON.stringify(segment)).join(", ")}]`;
 }
 
 function requireAssembled(value: unknown, what: string): unknown {
@@ -142,7 +153,7 @@ function evaluateOp(op: OpName, operands: OperandNode[], context: OperandContext
   const at = (index: number): unknown => {
     const operand = operands[index];
     if (operand === undefined) throw new OperandError("invalid", `${op} operand ${index} is absent`);
-    return evaluate(operand, context);
+    return evaluateOperandTree(operand, context);
   };
 
   switch (op) {

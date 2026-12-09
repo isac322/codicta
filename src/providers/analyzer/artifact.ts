@@ -13,6 +13,7 @@ import type {
   TraverseSpec,
 } from "../../spec/types";
 import { injectArtifactsIntoExport, scanArtifactFiles } from "./artifact-index";
+import { protectAnalyzerRows, registerNativeAnalyzerReads } from "./boundary";
 import type { CpgExport } from "./export-schema";
 import { CpgIndex, normalizeSourcePath } from "./graph-index";
 
@@ -85,12 +86,16 @@ export class CpgIndexStore {
 
   async query(ctx: ExecutionContext, graph: AnalyzerGraph, op: QueryOp): Promise<AnalyzerRecord[]> {
     ctx.signal.throwIfAborted();
-    return this.get(graph).query(op);
+    const records = this.get(graph).query(op);
+    protectAnalyzerRows(ctx, records);
+    return records;
   }
 
   async traverse(ctx: ExecutionContext, graph: AnalyzerGraph, roots: string[], spec: TraverseSpec): Promise<TraverseResult> {
     ctx.signal.throwIfAborted();
-    return this.get(graph).traverse(roots, spec);
+    const result = this.get(graph).traverse(roots, spec);
+    protectAnalyzerRows(ctx, result.records);
+    return result;
   }
 
   async dispose(_ctx: ExecutionContext, graph: AnalyzerGraph): Promise<void> {
@@ -141,3 +146,5 @@ export class ArtifactAnalyzerProvider implements AnalyzerProvider {
     return this.store.dispose(ctx, graph);
   }
 }
+
+registerNativeAnalyzerReads(ArtifactAnalyzerProvider.prototype);

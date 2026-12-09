@@ -1,4 +1,5 @@
-import { OperandError, canonicalKey, evaluateOperand } from "../operand";
+import { OperandError, canonicalKey } from "../operand";
+import { evaluateOperandTree } from "../operand/evaluate";
 import type { CheckedOperand } from "../spec/catalog";
 import type { ResolvedNode } from "../spec/graph";
 import type { GroupValue, Item, JoinedValue, JsonValue, PairedValue } from "../spec/types";
@@ -123,7 +124,7 @@ function matchByKey(
 function evaluateKeys(nodeId: string, port: string, items: Item[], operand: CheckedOperand): KeyedItem[] {
   return items.map((item) => {
     try {
-      const key = evaluateOperand(operand.raw, { field: item.value, meta: envelope(item) });
+      const key = evaluateOperandTree(operand.tree, { field: item.value, meta: envelope(item) });
       const canonical = canonicalKey(key);
       if (!isJson(key)) throw new OperandError("type", "key is not a JSON value");
       return { item, key, canonical };
