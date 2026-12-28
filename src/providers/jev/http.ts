@@ -1,3 +1,4 @@
+import { isPlainObject } from "../../operand/json";
 import { ProviderError } from "../../spec/errors";
 import type { ExecutionContext, JevJudgment, JevProvider, JevRequest } from "../../spec/types";
 import { validateJudgment } from "./validate";
@@ -16,6 +17,16 @@ export interface HttpJevProviderConfig {
 const API_PATH = "/v1/systemone";
 const DEFAULT_TIMEOUT_MS = 30_000;
 const LOOPBACK_HOSTS: Record<string, true> = { localhost: true, "127.0.0.1": true, "[::1]": true };
+
+/** Only the service can count tokens, so an oversized request is recognised by its answer: `{ detail: { error_type } }`. */
+function isTokenLimitError(text: string): boolean {
+  try {
+    const body: unknown = JSON.parse(text);
+    return isPlainObject(body) && isPlainObject(body.detail) && body.detail.error_type === "max_tokens_exceeded";
+  } catch {
+    return false;
+  }
+}
 
 function configError(message: string): ProviderError {
   return new ProviderError("config", `jev provider misconfigured: ${message}`);
@@ -91,6 +102,9 @@ export class HttpJevProvider implements JevProvider {
 
     const status = response.status;
     if (status !== 200) {
+      if (status === 400 && isTokenLimitError(text)) {
+        throw new ProviderError("budget", "jev request exceeds the judge's token limit", { detail: "max_tokens_exceeded" });
+      }
       const transient = status === 429 || (status >= 500 && status <= 599);
       throw new ProviderError("provider", `jev request failed: HTTP ${status}`, { transient, detail: `status ${status}` });
     }

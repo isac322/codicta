@@ -275,6 +275,29 @@ describe("HttpJevProvider transport failures", () => {
     expect(surfaced).not.toContain(api.origin);
   });
 
+  test("a request over the token limit is a budget error, sent once and without the response body", async () => {
+    const apiKey = crypto.randomUUID();
+    const api = serve(() => Response.json({ detail: { error_type: "max_tokens_exceeded", message: `echo ${apiKey}` } }, { status: 400 }));
+    const provider = new HttpJevProvider({ baseUrl: api.origin, apiKey });
+    const error = await rejection(withRetry(3, () => provider.judge(ctx(), request())));
+    expect(error.kind).toBe("budget");
+    expect(error.message).toBe("jev request exceeds the judge's token limit");
+    expect(`${error.message} ${error.detail ?? ""}`).not.toContain(apiKey);
+    expect(api.captured).toHaveLength(1);
+  });
+
+  test.each([
+    ["another error type", 400, JSON.stringify({ detail: { error_type: "invalid_request" } })],
+    ["a non-object detail", 400, JSON.stringify({ detail: "max_tokens_exceeded" })],
+    ["a non-JSON body", 400, "max_tokens_exceeded"],
+    ["another status", 422, JSON.stringify({ detail: { error_type: "max_tokens_exceeded" } })],
+  ])("%s stays a provider error", async (_label, status, body) => {
+    const api = serve(() => new Response(body, { status }));
+    const error = await rejection(new HttpJevProvider({ baseUrl: api.origin, apiKey: crypto.randomUUID() }).judge(ctx(), request()));
+    expect(error.kind).toBe("provider");
+    expect(error.message).toBe(`jev request failed: HTTP ${status}`);
+  });
+
   test("redirects are not followed", async () => {
     const target = serve(() => Response.json(validBody()));
     const api = serve(() => Response.redirect(`${target.origin}/v1/systemone`, 307));
