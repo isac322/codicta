@@ -2,6 +2,16 @@
 # Module declarations and router methods are evaluated together by source file.
 schemaVersion: "1"
 name: api-input-output-schema-separation
+scope:
+  checks:
+    - "profile-listed output-contract calls in changed code whose schema argument contains a profile-listed refinement call or time-dependent expression"
+    - "the same constraint reached from the output schema through one or two top-level constants of the same file"
+  doesNotCheck:
+    - "output schemas imported from another file, or reached through more than two constants"
+    - "an input schema reused as an output schema when it holds none of the profile-listed constraints"
+    - "output contracts declared in functions the change does not touch"
+    - "whether a match is new: the base revision is not compared, so an old match in changed code is reported too"
+    - "files the profile excludes, and files where the change only deletes lines"
 
 inputs:
   repo: { mode: single, type: string }
@@ -192,6 +202,18 @@ nodes:
                 - { literal: ')' }
             - { literal: "" }
         refineCalls: { field: [ refineCalls ] }
+        # Joern cuts the code of a call at 1000 characters.
+        outputCut:
+          op: In
+          operands:
+            - { literal: true }
+            - map:
+                over: { field: [ outputCalls ] }
+                to:
+                  op: NotEquals
+                  operands:
+                    - { op: RegexReplace, operands: [ { op: Coalesce, operands: [ { elem: [ arguments, 0, code ] }, { elem: [ code ] }, { literal: "" } ] }, { literal: "^[\\s\\S]{1000}" }, { literal: "" } ] }
+                    - { op: Coalesce, operands: [ { elem: [ arguments, 0, code ] }, { elem: [ code ] }, { literal: "" } ] }
         outputSource:
           op: Join
           operands:
@@ -218,6 +240,7 @@ nodes:
             outputCalls: { field: [ outputCalls ] }
             refineCalls: { field: [ refineCalls ] }
             constraintPattern: { field: [ constraintPattern ] }
+            outputCut: { field: [ outputCut ] }
             outputSource: { field: [ outputSource ] }
         combinedSource: { op: Join, operands: [ { array: [ { field: [ fileSource ] }, { literal: "\n@@OUTPUT@@\n" }, { field: [ outputSource ] } ] }, { literal: "" } ] }
         directPattern:
@@ -271,7 +294,7 @@ nodes:
               operands:
                 - { op: Exists, operands: [ { field: [ facts, excludedIds, 0 ] } ] }
                 - { literal: excluded }
-                - { op: If, operands: [ { field: [ outputUsesInputOnlyConstraint ] }, { literal: finding }, { literal: clean } ] }
+                - { op: If, operands: [ { field: [ outputUsesInputOnlyConstraint ] }, { literal: finding }, { op: If, operands: [ { field: [ facts, outputCut ] }, { literal: uncertain }, { literal: clean } ] } ] }
             reasons:
               array:
                 - op: If

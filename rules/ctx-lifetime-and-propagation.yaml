@@ -3,6 +3,16 @@
 # the profile; this graph evaluates only structural analyzer source facts.
 schemaVersion: "1"
 name: ctx-lifetime-and-propagation
+scope:
+  checks:
+    - "changed functions, classes and interfaces whose text contains a profile-listed pattern for storing a context object"
+    - "changed functions, classes and interfaces whose text contains a profile-listed ambient-handle pattern"
+  doesNotCheck:
+    - "propagation itself: a context that is not passed to a callee, or is replaced or dropped on the way"
+    - "a context that outlives its request in a way the profile patterns do not spell out, for example through a closure"
+    - "static import statements and other module-level code: only the text of changed functions, classes and interfaces is read"
+    - "whether a match is new: the base revision is not compared, so an old match in changed code is reported too"
+    - "files the profile excludes, and functions where the change only deletes lines"
 
 inputs:
   repo: { mode: single, type: string }

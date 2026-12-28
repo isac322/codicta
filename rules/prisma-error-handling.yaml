@@ -7099,6 +7099,76 @@ nodes:
     type: compose
     config:
       fields:
+        # `<model>.<operation>` of every Prisma call the guarded work reaches; raw
+        # and `$` calls keep their arguments.
+        reachOps:
+          op: Concat
+          operands:
+            - map:
+                over: { field: [ directPrisma ] }
+                to:
+                  op: If
+                  operands:
+                    - { op: StartsWith, operands: [ { op: Coalesce, operands: [ { elem: [ callName ] }, { literal: '' } ] }, { literal: '$' } ] }
+                    - op: RegexReplace
+                      operands:
+                        - op: RegexReplace
+                          operands:
+                            - op: RegexReplace
+                              operands: [ { op: Coalesce, operands: [ { elem: [ code ] }, { literal: '' } ] }, { literal: '\s+' }, { literal: '' } ]
+                            - { literal: ',(?=[)\]}])' }
+                            - { literal: '' }
+                        - { literal: '^[^$]*' }
+                        - { literal: '' }
+                    - op: RegexReplace
+                      operands:
+                        - op: Join
+                          operands:
+                            - array:
+                                - { op: Coalesce, operands: [ { elem: [ receiver ] }, { literal: '' } ] }
+                                - { op: Coalesce, operands: [ { elem: [ callName ] }, { literal: '' } ] }
+                            - { literal: '.' }
+                        - { literal: '^[\s\S]*\.(?=[^.]+\.[^.]+$)' }
+                        - { literal: '' }
+            - op: Flatten
+              operands:
+                - map:
+                    over: { field: [ viaCallee ] }
+                    to:
+                      op: If
+                      operands:
+                        - { op: Exists, operands: [ { elem: [ calls, 0 ] } ] }
+                        - map:
+                            over: { elem: [ calls ] }
+                            to:
+                              op: If
+                              operands:
+                                - op: StartsWith
+                                  operands: [ { op: Coalesce, operands: [ { elem: [ callName ] }, { literal: '' } ] }, { literal: '$' } ]
+                                - op: RegexReplace
+                                  operands:
+                                    - op: RegexReplace
+                                      operands:
+                                        - op: RegexReplace
+                                          operands:
+                                            - { op: Coalesce, operands: [ { elem: [ code ] }, { literal: '' } ] }
+                                            - { literal: '\s+' }
+                                            - { literal: '' }
+                                        - { literal: ',(?=[)\]}])' }
+                                        - { literal: '' }
+                                    - { literal: '^[^$]*' }
+                                    - { literal: '' }
+                                - op: RegexReplace
+                                  operands:
+                                    - op: Join
+                                      operands:
+                                        - array:
+                                            - { op: Coalesce, operands: [ { elem: [ receiver ] }, { literal: '' } ] }
+                                            - { op: Coalesce, operands: [ { elem: [ callName ] }, { literal: '' } ] }
+                                        - { literal: '.' }
+                                    - { literal: '^[\s\S]*\.(?=[^.]+\.[^.]+$)' }
+                                    - { literal: '' }
+                        - { literal: [] }
         site:
           field:
             - site
@@ -11387,35 +11457,258 @@ nodes:
                             - literal: ambiguous
                         - literal: ambiguous
     onError: route
+  # --- the same code elsewhere ------------------------------------------------
+  # Every catch clause and error-reading function of the changed files, both sides.
+  - id: headFileMethods
+    type: query
+    onError: route
+    config:
+      op: select
+      inDiffFiles: true
+      diffSide: head
+      label: METHOD
+      where:
+        op: All
+        operands:
+          - { op: Exists, operands: [ { node: [ source, file ] } ] }
+          - { op: Exists, operands: [ { node: [ fields, name ] } ] }
+          - { op: Exists, operands: [ { node: [ fields, fullName ] } ] }
+          - { op: Exists, operands: [ { node: [ fields, isExternal ] } ] }
+          - { op: Equals, operands: [ { node: [ fields, isExternal ] }, { literal: false } ] }
+          - { op: NotEquals, operands: [ { node: [ fields, name ] }, { literal: ':program' } ] }
+  - { id: headFileSiteJoin, type: join, onError: route, config: { leftKey: { field: [ fields, methodId ] }, rightKey: { field: [ nodeId ] } } }
+  - id: headTextClauses
+    type: compose
+    onError: route
+    config:
+      fields:
+        side: { literal: head }
+        siteNode: { field: [ left ] }
+        owner:
+          object:
+            file: { field: [ right, source, file ] }
+            fullName: { field: [ right, fields, fullName ] }
+            lineStart: { field: [ right, source, lineStart ] }
+            sourceCode: { op: Coalesce, operands: [ { field: [ right, fields, sourceCode ] }, { literal: '' } ] }
+        clause: { op: Find, operands: [ { field: [ right, fields, catchClauses ] }, { literal: id }, { field: [ left, nodeId ] } ] }
+  - id: baseTextClauses
+    type: compose
+    onError: route
+    config:
+      fields:
+        side: { literal: base }
+        siteNode: { field: [ left ] }
+        owner:
+          object:
+            file: { field: [ right, source, file ] }
+            fullName: { field: [ right, fields, fullName ] }
+            lineStart: { field: [ right, source, lineStart ] }
+            sourceCode: { op: Coalesce, operands: [ { field: [ right, fields, sourceCode ] }, { literal: '' } ] }
+        clause: { op: Find, operands: [ { field: [ right, fields, catchClauses ] }, { literal: id }, { field: [ left, nodeId ] } ] }
+  - { id: textClauses, type: union, onError: route, config: { inputs: [ heads, bases ] } }
+  - id: textClausesKept
+    type: filter
+    onError: route
+    config: { where: { op: Not, operands: [ { op: IsNull, operands: [ { field: [ clause ] } ] } ] } }
+  # `code` is the guarded work and its handler.
+  - id: textClauseRows
+    type: compose
+    onError: route
+    config:
+      fields:
+        side: { field: [ side ] }
+        id: { field: [ clause, id ] }
+        kind: { field: [ clause, kind ] }
+        file: { field: [ owner, file ] }
+        fullName: { field: [ owner, fullName ] }
+        line:
+          op: Coalesce
+          operands:
+            - op: If
+              operands: [ { op: Equals, operands: [ { field: [ clause, kind ] }, { literal: catch } ] }, { field: [ clause, lineStart ] }, { literal: null } ]
+            - op: If
+              operands:
+                - { op: Exists, operands: [ { field: [ siteNode, source, lineStart ] } ] }
+                - { field: [ siteNode, source, lineStart ] }
+                - { literal: null }
+            - { field: [ clause, lineStart ] }
+            - { field: [ owner, lineStart ] }
+        code:
+          op: If
+          operands:
+            - { op: Equals, operands: [ { field: [ clause, kind ] }, { literal: catch } ] }
+            - op: If
+              operands:
+                - op: Any
+                  operands:
+                    - { op: IsNull, operands: [ { field: [ clause, tryLineStart ] } ] }
+                    - { op: IsNull, operands: [ { field: [ clause, lineEnd ] } ] }
+                - { literal: '' }
+                - op: RegexReplace
+                  operands:
+                    - op: SliceLines
+                      operands:
+                        - { op: AnnotateLines, operands: [ { field: [ owner, sourceCode ] }, { field: [ owner, lineStart ] }, { literal: [] } ] }
+                        - { field: [ clause, tryLineStart ] }
+                        - { field: [ clause, lineEnd ] }
+                    - { literal: '(^|\n)[+ ] \d+\| ' }
+                    - { literal: ' ' }
+            - { op: Coalesce, operands: [ { field: [ siteNode, fields, code ] }, { literal: '' } ] }
+        readsError: { literal: true }
+  - id: headTextFunctions
+    type: compose
+    onError: route
+    config:
+      fields:
+        side: { literal: head }
+        id: { field: [ nodeId ] }
+        kind: { literal: function }
+        file: { field: [ source, file ] }
+        fullName: { field: [ fields, fullName ] }
+        line: { field: [ source, lineStart ] }
+        code: { op: Coalesce, operands: [ { field: [ fields, sourceCode ] }, { literal: '' } ] }
+        readsError:
+          op: Any
+          operands:
+            - op: In
+              operands:
+                - { literal: true }
+                - { map: { over: { op: Coalesce, operands: [ { field: [ fields, paramUses ] }, { literal: [] } ] }, to: { literal: true } } }
+            - op: In
+              operands:
+                - { literal: true }
+                - { map: { over: { op: Coalesce, operands: [ { field: [ fields, causeWalks ] }, { literal: [] } ] }, to: { literal: true } } }
+  - id: baseTextFunctions
+    type: compose
+    onError: route
+    config:
+      fields:
+        side: { literal: base }
+        id: { field: [ nodeId ] }
+        kind: { literal: function }
+        file: { field: [ source, file ] }
+        fullName: { field: [ fields, fullName ] }
+        line: { field: [ source, lineStart ] }
+        code: { op: Coalesce, operands: [ { field: [ fields, sourceCode ] }, { literal: '' } ] }
+        readsError:
+          op: Any
+          operands:
+            - op: In
+              operands:
+                - { literal: true }
+                - { map: { over: { op: Coalesce, operands: [ { field: [ fields, paramUses ] }, { literal: [] } ] }, to: { literal: true } } }
+            - op: In
+              operands:
+                - { literal: true }
+                - { map: { over: { op: Coalesce, operands: [ { field: [ fields, causeWalks ] }, { literal: [] } ] }, to: { literal: true } } }
+  - { id: textRows, type: union, onError: route, config: { inputs: [ clauses, headFunctions, baseFunctions ] } }
+  - { id: textRowsKept, type: filter, onError: route, config: { where: { field: [ readsError ] } } }
+  - id: textFacts
+    type: join
+    onError: route
+    config: { leftKey: { array: [ { field: [ side ] }, { field: [ id ] } ] }, rightKey: { array: [ { field: [ site, side ] }, { field: [ site, siteId ] } ] } }
+  - id: textSites
+    type: compose
+    onError: route
+    config:
+      inputs: { matchers: single }
+      fields:
+        side: { field: [ left, side ] }
+        id: { field: [ left, id ] }
+        file: { field: [ left, file ] }
+        line: { field: [ left, line ] }
+        method: { op: RegexReplace, operands: [ { op: RegexReplace, operands: [ { op: Coalesce, operands: [ { field: [ left, fullName ] }, { literal: '' } ] }, { literal: '^.*::program' }, { literal: '' } ] }, { literal: '<lambda>\d+' }, { literal: '<lambda>' } ] }
+        kind: { field: [ left, kind ] }
+        code: { op: If, operands: [ { op: Equals, operands: [ { field: [ left, code ] }, { literal: '' } ] }, { literal: null }, { op: NormalizeCode, operands: [ { field: [ left, code ] }, { field: [ left, file ] } ] } ] }
+        # Every Prisma call the site guards; null when some of them are not known.
+        work: { op: If, operands: [ { op: All, operands: [ { op: Exists, operands: [ { field: [ right, reachOps ] } ] }, { op: Not, operands: [ { field: [ right, reachIncomplete ] } ] } ] }, { field: [ right, reachOps ] }, { literal: [ null ] } ] }
+        excluded:
+          op: In
+          operands:
+            - { literal: true }
+            - map:
+                over:
+                  filter:
+                    over: { input: matchers }
+                    where:
+                      op: All
+                      operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: path } ] }, { op: Exists, operands: [ { elem: [ class ] } ] } ]
+                to:
+                  op: All
+                  operands:
+                    - { op: Equals, operands: [ { op: Coalesce, operands: [ { elem: [ class ] }, { literal: '' } ] }, { literal: excluded } ] }
+                    - op: If
+                      operands:
+                        - { op: Exists, operands: [ { elem: [ prefix ] } ] }
+                        - { op: StartsWith, operands: [ { field: [ left, file ] }, { elem: [ prefix ] } ] }
+                        - { literal: true }
+                    - op: If
+                      operands:
+                        - { op: Exists, operands: [ { elem: [ contains ] } ] }
+                        - { op: Contains, operands: [ { field: [ left, file ] }, { elem: [ contains ] } ] }
+                        - { literal: true }
+                    - op: If
+                      operands:
+                        - { op: Exists, operands: [ { elem: [ suffix ] } ] }
+                        - { op: EndsWith, operands: [ { field: [ left, file ] }, { elem: [ suffix ] } ] }
+                        - { literal: true }
+                    - op: If
+                      operands:
+                        - { op: Exists, operands: [ { elem: [ exact ] } ] }
+                        - { op: Equals, operands: [ { field: [ left, file ] }, { elem: [ exact ] } ] }
+                        - { literal: true }
+  - { id: headTexts, type: filter, onError: route, config: { where: { op: Equals, operands: [ { field: [ side ] }, { literal: head } ] } } }
+  - id: textMatch
+    type: match
+    onError: route
+    config:
+      key: { array: [ { field: [ excluded ] }, { field: [ kind ] }, { field: [ code ] } ] }
+      facts: { field: [ work ] }
+      file: { field: [ file ] }
+      line: { field: [ line ] }
+      method: { field: [ method ] }
+  - { id: clauseOrigins, type: join, onError: route, config: { leftKey: { field: [ head, site, siteId ] }, rightKey: { field: [ head, id ] } } }
   - id: bucketed
     type: compose
     config:
       fields:
+        # The same code left another function of the base; or it is in the same function, but its
+        # `catch` line was touched, for example reindented, so it was not paired with the base.
+        moved: { op: Any, operands: [ { op: Equals, operands: [ { op: Coalesce, operands: [ { field: [ right, state ] }, { literal: new } ] }, { literal: moved } ] }, { op: All, operands: [ { op: Equals, operands: [ { op: Coalesce, operands: [ { field: [ right, state ] }, { literal: new } ] }, { literal: kept } ] }, { op: Equals, operands: [ { field: [ left, pairing ] }, { literal: headerChanged } ] } ] } ] }
+        origin: { object: { state: { op: Coalesce, operands: [ { field: [ right, state ] }, { literal: new } ] }, bases: { op: Coalesce, operands: [ { field: [ right, bases ] }, { literal: 0 } ] }, site: { op: If, operands: [ { op: Exists, operands: [ { field: [ right, base, file ] } ] }, { object: { file: { field: [ right, base, file ] }, line: { field: [ right, base, line ] } } }, { literal: null } ] } } }
         head:
           field:
+            - left
             - head
         base:
           field:
+            - left
             - base
         pairing:
           field:
+            - left
             - pairing
         answers:
           field:
+            - left
             - answers
         jevUsage:
           field:
+            - left
             - jevUsage
         jevFailed:
           field:
+            - left
             - jevFailed
         rows:
           field:
+            - left
             - rows
         findingRows:
           filter:
             over:
               field:
+                - left
                 - rows
             where:
               op: All
@@ -11434,6 +11727,7 @@ nodes:
           filter:
             over:
               field:
+                - left
                 - rows
             where:
               op: Any
@@ -11466,6 +11760,7 @@ nodes:
           filter:
             over:
               field:
+                - left
                 - rows
             where:
               op: All
@@ -11522,11 +11817,14 @@ nodes:
             ruleId:
               literal: prisma-error-handling
             publicReasonCode: { literal: prisma-error-handling }
+            reasonCode: { op: If, operands: [ { op: All, operands: [ { field: [ moved ] }, { op: Exists, operands: [ { field: [ findingRows, 0 ] } ] } ] }, { field: [ origin, state ] }, { literal: null } ] }
+            baseSite: { field: [ origin, site ] }
+            baseSites: { field: [ origin, bases ] }
             bucket:
               op: If
               operands:
                 - { op: Exists, operands: [ { field: [ findingRows, 0 ] } ] }
-                - { literal: finding }
+                - { op: If, operands: [ { field: [ moved ] }, { literal: uncertain }, { literal: finding } ] }
                 - op: If
                   operands:
                     - { field: [ jevFailed ] }
@@ -14061,6 +14359,22 @@ nodes:
         - clauseStatus
         - clauseRows
         - bucketed
+        - headFileMethods
+        - headFileSiteJoin
+        - headTextClauses
+        - baseTextClauses
+        - textClauses
+        - textClausesKept
+        - textClauseRows
+        - headTextFunctions
+        - baseTextFunctions
+        - textRows
+        - textRowsKept
+        - textFacts
+        - textSites
+        - headTexts
+        - textMatch
+        - clauseOrigins
         - reviewed
         - pathExcludedReviewed
         - records
@@ -14308,7 +14622,33 @@ edges:
   - from: clauseStatus.states
     to: clauseRows.items
   - from: clauseRows.states
-    to: bucketed.items
+    to: clauseOrigins.left
+  - { from: textMatch.matches, to: clauseOrigins.right }
+  - { from: clauseOrigins.leftJoined, to: bucketed.items }
+  - { from: headGraph.graph, to: headFileMethods.graph }
+  - { from: diff.diff, to: headFileMethods.diff }
+  - { from: headSiteNodes.nodes, to: headFileSiteJoin.left }
+  - { from: headFileMethods.nodes, to: headFileSiteJoin.right }
+  - { from: headFileSiteJoin.joined, to: headTextClauses.items }
+  - { from: baseSiteJoin.joined, to: baseTextClauses.items }
+  - { from: headTextClauses.states, to: textClauses.heads }
+  - { from: baseTextClauses.states, to: textClauses.bases }
+  - { from: textClauses.items, to: textClausesKept.items }
+  - { from: textClausesKept.matched, to: textClauseRows.items }
+  - { from: headFileMethods.nodes, to: headTextFunctions.items }
+  - { from: baseMethods.nodes, to: baseTextFunctions.items }
+  - { from: textClauseRows.states, to: textRows.clauses }
+  - { from: headTextFunctions.states, to: textRows.headFunctions }
+  - { from: baseTextFunctions.states, to: textRows.baseFunctions }
+  - { from: textRows.items, to: textRowsKept.items }
+  - { from: textRowsKept.matched, to: textFacts.left }
+  - { from: siteSig.states, to: textFacts.right }
+  - { from: textFacts.leftJoined, to: textSites.items }
+  - { from: matchers.value, to: textSites.matchers }
+  - { from: textSites.states, to: headTexts.items }
+  - { from: headTexts.matched, to: textMatch.head }
+  - { from: headTexts.unmatched, to: textMatch.base }
+  - { from: diff.diff, to: textMatch.diff }
   - from: bucketed.states
     to: reviewed.items
   - from: headPathExcluded.matched
@@ -14475,6 +14815,22 @@ edges:
     to: itemErrors.clauseStatus
   - from: clauseRows.errors
     to: itemErrors.clauseRows
+  - { from: headFileMethods.errors, to: itemErrors.headFileMethods }
+  - { from: headFileSiteJoin.errors, to: itemErrors.headFileSiteJoin }
+  - { from: headTextClauses.errors, to: itemErrors.headTextClauses }
+  - { from: baseTextClauses.errors, to: itemErrors.baseTextClauses }
+  - { from: textClauses.errors, to: itemErrors.textClauses }
+  - { from: textClausesKept.errors, to: itemErrors.textClausesKept }
+  - { from: textClauseRows.errors, to: itemErrors.textClauseRows }
+  - { from: headTextFunctions.errors, to: itemErrors.headTextFunctions }
+  - { from: baseTextFunctions.errors, to: itemErrors.baseTextFunctions }
+  - { from: textRows.errors, to: itemErrors.textRows }
+  - { from: textRowsKept.errors, to: itemErrors.textRowsKept }
+  - { from: textFacts.errors, to: itemErrors.textFacts }
+  - { from: textSites.errors, to: itemErrors.textSites }
+  - { from: headTexts.errors, to: itemErrors.headTexts }
+  - { from: textMatch.errors, to: itemErrors.textMatch }
+  - { from: clauseOrigins.errors, to: itemErrors.clauseOrigins }
   - from: bucketed.errors
     to: itemErrors.bucketed
   - from: reviewed.errors
@@ -14521,3 +14877,15 @@ edges:
   - from: matchers.value
     to: facts3.matchers
 name: prisma-error-handling
+scope:
+  checks:
+    - "a changed catch clause or rejection handler that swallows Prisma errors, or swallows a missing row (P2025) on a user-facing write"
+    - "a changed handler or error-reading function that decides by message text or a bare status number, tests only the outermost error for a code other than P2002 and P2025, walks the cause chain by hand although the base has the profile's helper for it, or, in a handler that also tests the error, throws a new error that uses the caught error but does not pass it as the cause"
+    - "such a handler whose code left another function of the base (uncertain, reason `moved`), or stayed in its function with the same code while its `catch` line was touched, even when a function it calls changed (uncertain, reason `kept`)"
+  doesNotCheck:
+    - "module-level code, functions without a changed line, and paths the profile excludes"
+    - "a new error that does not use the caught error at all, such as `throw new Error(\"failed\")`, or is thrown by a handler that never tests the caught error"
+    - "outermost-error tests for P2002 and P2025, and hand-written cause-chain walks in a repository without the profile's helper"
+    - "Prisma calls that have no error handling at all"
+    - "database calls the profile's receiver and type patterns do not match"
+    - "whether a handler's recovery is right for the caller"

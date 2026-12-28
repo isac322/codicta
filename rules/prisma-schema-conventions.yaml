@@ -1,6 +1,16 @@
 # Diff-scoped Prisma schema conventions.
 schemaVersion: "1"
 name: prisma-schema-conventions
+scope:
+  checks:
+    - "changed models in schema.prisma that match a profile-listed string id pattern but lack @default(uuid(7)) or @db.Uuid, except models the profile lists as legacy"
+    - "changed models in schema.prisma that contain both parts of a profile-listed pair of unique field and redundant index"
+  doesNotCheck:
+    - "redundant indexes the profile does not list as a pair"
+    - "relations, cascades, naming, enums and other schema conventions"
+    - "whether a migration matches the schema change"
+    - "whether a match is new: the base revision is not compared, so an old match in a changed model is reported too"
+    - "models where the change only deletes lines"
 
 inputs:
   repo: { mode: single, type: string }

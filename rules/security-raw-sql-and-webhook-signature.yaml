@@ -2,6 +2,16 @@
 # Security, path and excluded-file patterns are profile data.
 schemaVersion: "1"
 name: security-raw-sql-and-webhook-signature
+scope:
+  checks:
+    - "changed files that contain a profile-listed unsafe raw-SQL call and no profile-listed allowlist guard"
+    - "changed files on the profile's Stripe webhook paths that read the request body and contain no profile-listed signature check"
+  doesNotCheck:
+    - "whether the guard covers the matched query, or the signature is checked before the body is used: its text anywhere in the file is enough"
+    - "webhooks of other providers"
+    - "other injection, authentication and secret-handling defects"
+    - "whether a match is new: the base revision is not compared, so an old match in changed code is reported too"
+    - "files the profile excludes, and files where the change only deletes lines"
 
 inputs:
   repo: { mode: single, type: string }

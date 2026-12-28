@@ -1,6 +1,19 @@
 # Generic Go and cloud service configuration and driver normalization guard.
 schemaVersion: "1"
 name: go-and-cloud-service-guard
+scope:
+  checks:
+    - "changed files that contain a service pattern the profile forbids for their path"
+    - "changed files that contain a profile-listed unbounded service pattern and no profile-listed bound"
+    - "changed files that contain both a profile-listed normalized driver and a driver gate the profile lists as incompatible with it"
+    - "changed AGENTS.md and CLAUDE.md files that name a missing file in backticks, with its path and extension, if the path is relative (`./`, `../`) or starts with a usual source directory such as apps, packages, src or deploy"
+    - "changed lines that break a policy claim of the profile, in files that contain a profile-listed review pattern or have a hunk that removes more lines than it adds (AI judgment)"
+  doesNotCheck:
+    - "document references in other forms: links, plain text, directories, and paths that start with another directory such as docs or manifests"
+    - "policy claims in all other changed files: they are reported clean without an AI judgment"
+    - "effects on other files, and anything the changed lines and the 24 lines around them do not show"
+    - "whether a pattern match is new: only the AI judgment sees the base revision"
+    - "files the profile excludes, and files outside the path list of the rule"
 
 inputs:
   repo: { mode: single, type: string }

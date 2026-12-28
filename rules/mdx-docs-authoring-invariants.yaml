@@ -1,6 +1,15 @@
 # MDX documentation authoring invariants.
 schemaVersion: "1"
 name: mdx-docs-authoring-invariants
+scope:
+  checks:
+    - "changed .mdx files under the profile's docs paths that have no frontmatter or no profile-listed title"
+    - "changed .mdx files under the profile's docs paths that contain a syntax pattern the profile forbids"
+  doesNotCheck:
+    - "whether the page renders, its links and images work, or the text is correct"
+    - "where the title stands: a match anywhere in the file is enough"
+    - "whether a match is new: the base revision is not compared, so an old match in changed files is reported too"
+    - "files the profile excludes, and files where the change only deletes lines"
 
 inputs:
   repo: { mode: single, type: string }

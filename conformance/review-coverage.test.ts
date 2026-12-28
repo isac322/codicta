@@ -13,13 +13,14 @@ import {
   type JevRequest,
   type RunResult,
 } from "../src/api";
-import { summarizeIncomplete, summarizeReportItem } from "../scripts/run-repo-rules";
+import { summarizeEvaluation, summarizeIncomplete, summarizeReportItem, summarizeScope } from "../scripts/run-repo-rules";
 import { isItem } from "../src/nodes/items";
 import { evaluateOperand } from "../src/operand";
 import { isPlainObject } from "../src/operand/json";
 import { loadGraph } from "../src/spec/graph";
 import type { ValueType } from "../src/spec/value-type";
 import { emptyExport, graphFile } from "./helpers/columns";
+import { discardedCall } from "./helpers/discarded";
 
 function git(dir: string, ...args: string[]): string {
   const result = Bun.spawnSync(["git", "-c", "commit.gpgsign=false", "-c", "user.name=Test", "-c", "user.email=test@example.test", ...args], { cwd: dir });
@@ -76,7 +77,7 @@ function methodAnalyzer(file: string, extract: (text: string) => AnalyzerRecord[
     async query(_ctx, graph, op) {
       if (op.op === "select") {
         const labels = Array.isArray(op.label) ? op.label : [op.label];
-        if (labels.includes("METHOD")) return graphs.get(graph.id) ?? [];
+        return (graphs.get(graph.id) ?? []).filter((record) => labels.includes(record.label));
       }
       return [];
     },
@@ -329,6 +330,18 @@ test("rule-level failures expand to affected files while paired item errors reta
   ]);
 });
 
+test("a file that no rule could read is incomplete, once per file", () => {
+  const result: RunResult = {
+    outputs: { review: { records: [], unjudged: [{ id: "unjudged.matched#0", value: { report: { file: "src/named.ts", lineStart: 1, lineEnd: 1 } }, meta: { roots: ["a"], parents: [] } }] } },
+    runtime: { schemaVersion: "1", status: "completed", nodes: {}, incomplete: [], errors: [] },
+  };
+  const scope = { files: () => [], locate: (file: string) => ({ file, lineStart: 1, lineEnd: 4 }), unread: ["src/named.ts", "src/broken.ts"] };
+  expect(summarizeIncomplete(result, "repo:test", "test", scope)).toEqual([
+    expect.objectContaining({ file: "src/named.ts", reasonCode: "unjudged" }),
+    { bindingId: "repo:test", ruleId: "test", id: "unread:src/broken.ts", file: "src/broken.ts", lineStart: 1, lineEnd: 4, reasonCode: "unread" },
+  ]);
+});
+
 test("public finding summaries export only allowlisted parameters", () => {
   const summarize = (layer: string) => summarizeReportItem({
     id: "finding",
@@ -466,6 +479,53 @@ test("repository CLI exports an incomplete verdict and located budget obligation
   });
 });
 
+test("repository CLI states each rule's scope and separates a judged file from a change without candidates", async () => {
+  const id = "k8s-gitops:k8s-gitops-and-workload-guard";
+  const scope = { stated: true, checks: expect.arrayContaining([expect.any(String)]), doesNotCheck: expect.arrayContaining([expect.any(String)]) };
+  const cases = [
+    // The registry selects the rule for both files; the rule's own graph reads only the manifest.
+    { file: "apps/example/manifests/example.yaml", expected: { evaluation: "evaluated", counts: { candidates: 1, evaluated: 1, findings: 0, clean: 1 } } },
+    { file: "apps/example/notes.txt", expected: { evaluation: "noCandidates", counts: { candidates: 0, evaluated: 0, findings: 0, clean: 0 } } },
+  ];
+  for (const { file, expected } of cases) {
+    await withChange(file, "a: 1\n", "a: 1\nb: 2\n", async (dir, base, head) => {
+      expect(await runReviewCli(dir, base, head)).toMatchObject({
+        codictaVerdict: "APPROVED", incomplete: [], rules: [{ id, status: "completed", scope, ...expected }],
+      });
+    });
+  }
+});
+
+test("a rule file without a scope header is reported as not stated", () => {
+  expect(summarizeScope(undefined)).toEqual({ stated: false });
+});
+
+test("a run without a verdict counts as having no candidates only when nothing was lost", () => {
+  const item = (id: string, value: unknown) => ({ id, value, meta: { parents: [], roots: [id] } });
+  const run = (review: Record<string, unknown>, runtime: Partial<RunResult["runtime"]> = {}): RunResult => ({
+    outputs: { review }, runtime: { schemaVersion: "1", status: "completed", nodes: {}, errors: [], incomplete: [], ...runtime },
+  });
+  const bucket = (name: string) => item(name, { report: { bucket: name } });
+  const none = { candidates: 0, evaluated: 0 };
+  expect(summarizeEvaluation(run({ records: [] }))).toEqual({ evaluation: "noCandidates", ...none });
+  expect(summarizeEvaluation(run({ records: [bucket("excluded")] }))).toEqual({ evaluation: "noCandidates", ...none });
+  expect(summarizeEvaluation(run({ records: [] }), ["src/broken.ts"])).toEqual({ evaluation: "notEvaluated", ...none });
+  // The same site appears on both ports.
+  expect(summarizeEvaluation(run({ records: [bucket("unjudged")], unjudged: [bucket("unjudged")] })))
+    .toEqual({ evaluation: "notEvaluated", candidates: 1, evaluated: 0 });
+  expect(summarizeEvaluation(run({ records: [bucket("clean"), bucket("uncertain")], unjudged: [bucket("unjudged")] })))
+    .toEqual({ evaluation: "evaluated", candidates: 3, evaluated: 2 });
+  const lost: Array<Partial<RunResult["runtime"]>> = [
+    { status: "failed" },
+    { errors: [{ nodeId: "facts", kind: "item", message: "missing key", routed: true }] },
+    { incomplete: [{ nodeId: "callees", reason: "maxDepth", itemIds: [] }] },
+  ];
+  for (const runtime of lost) expect(summarizeEvaluation(run({ records: [] }, runtime))).toEqual({ evaluation: "notEvaluated", ...none });
+  // A rule that does not export `records` cannot prove that it saw no site.
+  expect(summarizeEvaluation(run({ findings: [] }))).toEqual({ evaluation: "notEvaluated", ...none });
+  expect(summarizeEvaluation(run({ findings: [bucket("finding")] }))).toEqual({ evaluation: "evaluated", candidates: 1, evaluated: 1 });
+});
+
 test("repository CLI keeps both rename paths for rule selection and avoids judging an unchanged in-scope manifest twice", async () => {
   const binding = "k8s-gitops:k8s-gitops-and-workload-guard";
   const file = "apps/example/manifests/large.yaml";
@@ -528,7 +588,7 @@ test("fan-out and Prisma preserve complete source in their selected semantic sit
     return node.config.fields;
   };
   const fanout = fields("bounded-fan-out", "siteShape6").siteCode;
-  expect(evaluateOperand(fanout, { field: { call: { fields: { code: source } } } })).toBe(source);
+  expect(evaluateOperand(fanout, { field: { left: { call: { fields: { code: source } } } } })).toBe(source);
   const prisma = fields("prisma-error-handling", "headFnRows").site;
   if (!isPlainObject(prisma) || !isPlainObject(prisma.object)) throw new Error("missing Prisma site projection");
   expect(evaluateOperand(prisma.object.siteCode, { field: { fields: { sourceCode: source } } })).toBe(source);
@@ -571,7 +631,9 @@ test("fallback deletion coverage preserves distinct old hunks and the surviving 
   const before = "export function run() {\n  void queueWork()\n    .catch(reportError);\n}\n\n// extra old description\n// stable description\n";
   const after = "export function run() {\n  void queueWork()\n}\n\n// stable description\n";
   const ruleId = "fire-and-forget-error-containment";
-  const result = await review("example/monorepo", ruleId, file, before, after, noJudge, [], methodAnalyzer(file, (text) => [{
+  const call = { id: "c1", callName: "queueWork", methodFullName: "queueWork", code: "queueWork()", lineStart: 2, lineEnd: 2, arguments: [] };
+  const queued = discardedCall("m1", file, call, 2);
+  const result = await review("example/monorepo", ruleId, file, before, after, noJudge, [], methodAnalyzer(file, (text) => [queued.record, {
     nodeId: "m1",
     label: "METHOD",
     source: { file, lineStart: 1, lineEnd: 3 },
@@ -580,7 +642,7 @@ test("fallback deletion coverage preserves distinct old hunks and the surviving 
       fullName: `${file}::program:run`,
       isExternal: false,
       sourceCode: text.split("\n").slice(0, 3).join("\n"),
-      ownedCalls: [{ id: "c1", callName: "queueWork", code: "queueWork()", lineStart: 2, lineEnd: 2, arguments: [] }],
+      ownedCalls: [call, queued.row],
     },
   }]));
   const deletion = { includes: (path: string) => path === file, removed: () => new Set([0, 1]) };
@@ -745,9 +807,11 @@ test("Terraform parameters name only changed offending resource addresses and li
 
 test("fire-and-forget and context finding names identify the offending method only", async () => {
   const file = "apps/api/src/routes/task.ts";
+  const call = { id: "c1", callName: "queueWork", methodFullName: "queueWork", code: "queueWork()", lineStart: 1, lineEnd: 1, arguments: [] };
+  const queued = discardedCall("m1", file, call, 1);
   const fire = await publicFindings("example/monorepo", "fire-and-forget-error-containment", file,
     "export function dispatch() { queueWork(); }\n", "export function dispatch() { void queueWork(); }\n", noJudge, [],
-    methodAnalyzer(file, (text) => [{
+    methodAnalyzer(file, (text) => [...(text.includes("void") ? [queued.record] : []), {
       nodeId: "m1",
       label: "METHOD",
       source: { file, lineStart: 1, lineEnd: 1 },
@@ -756,7 +820,7 @@ test("fire-and-forget and context finding names identify the offending method on
         fullName: `${file}::program:dispatch`,
         isExternal: false,
         sourceCode: text,
-        ownedCalls: [{ id: "c1", callName: "queueWork", code: "queueWork()", lineStart: 1, lineEnd: 1, arguments: [] }],
+        ownedCalls: [call, queued.row],
       },
     }]));
   expect(fire).toEqual([expect.objectContaining({ publicParams: { callName: "queueWork", failure: "missing-terminal-catch" } })]);

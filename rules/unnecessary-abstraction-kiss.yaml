@@ -2,6 +2,14 @@
 # Repository scopes and source patterns are supplied exclusively by the profile.
 schemaVersion: "1"
 name: unnecessary-abstraction-kiss
+scope:
+  checks:
+    - "changed files in the profile's application port paths whose text contains a profile-listed infrastructure detail"
+  doesNotCheck:
+    - "unnecessary abstraction in general: wrappers, pass-through functions, unused parameters, duplicated or over-general code"
+    - "files outside the profile's application port paths"
+    - "whether a match is new: the base revision is not compared, so an old match in changed files is reported too"
+    - "files the profile excludes, and files where the change only deletes lines"
 
 inputs:
   repo: { mode: single, type: string }

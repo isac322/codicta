@@ -2,6 +2,15 @@
 # Non-external methods are grouped by file so each caller file is evaluated once.
 schemaVersion: "1"
 name: tell-dont-ask-aggregate
+scope:
+  checks:
+    - "changed code in the profile's caller paths that contains a profile-listed comparison on aggregate state and no profile-listed call that delegates the decision to the aggregate"
+  doesNotCheck:
+    - "decisions on aggregate state that the profile patterns do not spell out"
+    - "whether the delegated call makes the same decision: its text in a changed function of the file is enough"
+    - "files outside the profile's caller paths, and module-level code"
+    - "whether a match is new: the base revision is not compared, so an old match in changed code is reported too"
+    - "files the profile excludes, and functions where the change only deletes lines"
 
 inputs:
   repo: { mode: single, type: string }

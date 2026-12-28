@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { appendFile, chmod, cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { GitSnapshots, JoernAnalyzerProvider, type JoernAnalyzerProviderConfig } from "../src/api";
+import { GitSnapshots, JoernAnalyzerProvider, type AnalyzerRecord, type JoernAnalyzerProviderConfig } from "../src/api";
 import { ColumnarCpg } from "../src/providers/analyzer/columns";
 import { SidecarToolchain } from "../src/providers/analyzer/incremental/toolchain";
 import { Sidecar } from "../src/providers/analyzer/incremental/sidecar";
@@ -451,6 +451,28 @@ describe.skipIf(joernHome === undefined || joernHome === "")("incremental builds
       await snapshots.dispose(CTX);
     }
   }
+
+  test("import records of a rebuilt graph equal those of a whole build", async () => {
+    const revision = commits.get("edited") ?? "";
+    const files = new Set(Object.keys(REVISIONS.edited));
+    const records: AnalyzerRecord[][] = [];
+    const snapshots = new GitSnapshots();
+    const lease = await snapshots.materialize(CTX, repo, revision);
+    try {
+      for (const [directory, mode] of [["base", "incremental"], ["imports-empty", "whole"]] as const) {
+        const analyzer = provider(directory);
+        const graph = await analyzer.build(CTX, lease.dir.path, { language: "JSSRC" }, { repo, revision: lease.dir.revision, retain: lease.retain });
+        expect(graph.build?.mode).toBe(mode);
+        records.push(await analyzer.query(CTX, graph, { op: "select", label: "MODULE_IMPORT", files }));
+        await analyzer.close(CTX);
+      }
+    } finally {
+      lease.release();
+      await snapshots.dispose(CTX);
+    }
+    expect(records[0]).toEqual(records[1] ?? []);
+    expect(records[0]?.filter(({ source }) => source?.file === "src/limited.ts").map(({ fields }) => fields.specifier)).toEqual(["./store"]);
+  }, 120_000);
 
   test("a commit without source changes uses the prebuilt graph itself", async () => {
     const analyzer = provider("base");

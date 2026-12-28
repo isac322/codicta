@@ -18,8 +18,12 @@ const CONDITIONS = ["bun", "source", "import", "module", "default", "require"];
 const DECLARATION = /\.d\.(?:ts|mts|cts)$/;
 const EMPTY_CONFIG = Buffer.from("{}");
 
+export function isModuleSource(file: string): boolean {
+  return EXTENSIONS.includes(path.posix.extname(file));
+}
+
 export function isRuntimeSource(file: string): boolean {
-  return !DECLARATION.test(file) && EXTENSIONS.includes(path.posix.extname(file));
+  return !DECLARATION.test(file) && isModuleSource(file);
 }
 
 function inside(root: string, candidate: string): boolean {

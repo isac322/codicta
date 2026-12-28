@@ -2,6 +2,17 @@
 # Repository paths and cleanup call patterns are supplied by the profile.
 schemaVersion: "1"
 name: non-fk-teardown-and-orphan-cleanup
+scope:
+  checks:
+    - "changed code that contains a profile-listed primary delete and no profile-listed primary cleanup call"
+    - "changed code that contains a profile-listed secondary delete and no profile-listed secondary cleanup call"
+    - "changed code that contains a profile-listed linked-record delete and no profile-listed linked cleanup call"
+  doesNotCheck:
+    - "whether the cleanup covers the deleted records or runs on every path: its text in a changed function of the file is enough"
+    - "deletes of records the profile does not list"
+    - "module-level code: only the text of changed functions, classes and interfaces is read"
+    - "whether a match is new: the base revision is not compared, so an old match in changed code is reported too"
+    - "files the profile excludes, and functions where the change only deletes lines"
 
 inputs:
   repo: { mode: single, type: string }

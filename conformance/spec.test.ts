@@ -8,6 +8,7 @@ import {
   type ValidationError,
   type ValidatedGraph,
 } from "../src/spec";
+import { listBuiltinRules, loadBuiltinRule } from "../src/spec/builtins";
 
 function load(yaml: string): GraphSpec {
   const result = loadGraph(yaml);
@@ -134,6 +135,42 @@ describe("YAML profile (RFC §2.5)", () => {
     const result = loadGraph(`schemaVersion: "1"\ninputs: {}\nnodes: [{ id: a, type: output, config: { name: yes, inputs: { "<<": single } } }]\nedges: []\n`);
     expect(result.ok).toBe(true);
     if (result.ok) expect(result.spec.nodes[0]?.config).toEqual({ name: "yes", inputs: { "<<": "single" } });
+  });
+});
+
+describe("rule scope header", () => {
+  const rule = (header: string) => `schemaVersion: "1"\nname: r\n${header}inputs: {}\nnodes: []\nedges: []\n`;
+
+  test("is part of the parsed spec", () => {
+    const spec = load(rule(`scope:\n  checks: ["raw SQL: calls the profile lists"]\n  doesNotCheck: ["called functions", "generated files"]\n`));
+    expect(spec.scope).toEqual({ checks: ["raw SQL: calls the profile lists"], doesNotCheck: ["called functions", "generated files"] });
+  });
+
+  test("may be missing, and is then absent instead of empty", () => {
+    expect(load(rule(""))).not.toHaveProperty("scope");
+  });
+
+  test.each([
+    ["not a mapping", `scope: everything\n`, "scope"],
+    ["null", `scope: null\n`, "scope"],
+    ["no limits", `scope: { checks: [a] }\n`, "scope.doesNotCheck"],
+    ["no checks", `scope: { doesNotCheck: [a] }\n`, "scope.checks"],
+    ["empty limits", `scope: { checks: [a], doesNotCheck: [] }\n`, "scope.doesNotCheck"],
+    ["one string instead of a list", `scope: { checks: a, doesNotCheck: [a] }\n`, "scope.checks"],
+    ["non-string entry", `scope: { checks: [a, 1], doesNotCheck: [a] }\n`, "scope.checks[1]"],
+    ["blank entry", `scope: { checks: [" "], doesNotCheck: [a] }\n`, "scope.checks[0]"],
+    ["multi-line entry", `scope: { checks: ["a\\nb"], doesNotCheck: [a] }\n`, "scope.checks[0]"],
+    ["unknown key", `scope: { checks: [a], doesNotCheck: [a], doesntCheck: [a] }\n`, "scope.doesntCheck"],
+  ])("rejects %s", (_name, header, path) => {
+    expect(loadErrors(rule(header)).map((error) => error.path)).toEqual([path]);
+  });
+
+  test("every bundled rule states its scope", () => {
+    const unstated = listBuiltinRules().filter((name) => {
+      const loaded = loadBuiltinRule(name);
+      return !loaded.ok || loaded.spec.scope === undefined;
+    });
+    expect(unstated).toEqual([]);
   });
 });
 

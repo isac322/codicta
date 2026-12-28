@@ -2,6 +2,16 @@
 # Repository paths, call names, prompt phrases and schema tokens are profile data.
 schemaVersion: "1"
 name: llm-structured-output-and-tool-schema
+scope:
+  checks:
+    - "changed files that call a profile-listed free-text generation function, contain profile-listed output-format wording and call no profile-listed structured-output function"
+    - "changed files that contain a profile-listed tool-parameter description and profile-listed prose constraints but no profile-listed schema constraint"
+  doesNotCheck:
+    - "whether the prompt, the call and the schema belong together: finding them in one file is enough"
+    - "prompts and schemas in other files, and generation calls in functions the change does not touch"
+    - "output-format wording the profile does not list, and how a model response is parsed or validated"
+    - "whether a match is new: the base revision is not compared, so an old match in changed code is reported too"
+    - "files the profile excludes, and files where the change only deletes lines"
 
 inputs:
   repo: { mode: single, type: string }

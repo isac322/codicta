@@ -1,6 +1,16 @@
 # Access ownership and delegated-token patterns are supplied by the project profile.
 schemaVersion: "1"
 name: access-ownership-and-delegated-token-guard
+scope:
+  checks:
+    - "changed API files that read a profile-listed legacy organization plan field and contain no profile-listed entitlement guard"
+    - "changed API files that contain a profile-listed entitled-feature mutation and no profile-listed entitlement guard"
+    - "changed files that contain a profile-listed delegated-token query and the text orgId but no profile-listed user-ownership field"
+  doesNotCheck:
+    - "whether the guard or the user filter protects the matched code: its text anywhere in the file is enough"
+    - "other authorization, ownership or token-handling defects, and guards or queries in called files"
+    - "whether a match is new: the base revision is not compared, so an old match in changed code is reported too"
+    - "files the profile excludes, and files where the change only deletes lines"
 
 inputs:
   repo: { mode: single, type: string }

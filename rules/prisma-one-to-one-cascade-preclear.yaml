@@ -2,6 +2,15 @@
 # Repository paths and parent/helper call patterns are supplied by the profile.
 schemaVersion: "1"
 name: prisma-one-to-one-cascade-preclear
+scope:
+  checks:
+    - "changed code that contains a profile-listed delete of a one-to-one parent and no profile-listed preclear call"
+  doesNotCheck:
+    - "whether the preclear covers the deleted parent or runs before the delete: its text in a changed function of the file is enough"
+    - "parents the profile does not list: the Prisma schema is not read"
+    - "module-level code: only the text of changed functions, classes and interfaces is read"
+    - "whether a match is new: the base revision is not compared, so an old match in changed code is reported too"
+    - "files the profile excludes, and functions where the change only deletes lines"
 
 inputs:
   repo: { mode: single, type: string }

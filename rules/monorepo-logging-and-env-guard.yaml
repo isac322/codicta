@@ -1,6 +1,23 @@
 # Diff-scoped monorepo logging, ORM runtime, and environment-access guard.
 schemaVersion: "1"
 name: monorepo-logging-and-env-guard
+scope:
+  checks:
+    - "new runtime imports of a profile-listed legacy logger package in the profile's app paths (static, side-effect, re-exported and dynamic imports, `require` calls)"
+    - "new runtime imports of a profile-listed ORM value from a profile-listed unsafe ORM module in the profile's bundled-worker paths"
+    - "new runtime imports in those paths that load such a module as a whole, for example as a namespace or dynamically (uncertain)"
+    - "changed functions, classes and interfaces in the profile's web and test app paths whose text reads the environment through a profile-listed pattern, outside the files the profile exempts"
+    - "new module-level reads of the environment in the same files"
+  doesNotCheck:
+    - "type-only imports, unless the profile counts them"
+    - "dynamic imports and `require` calls whose path is computed, and `require` functions under another name"
+    - "an import that becomes active because the change only deletes the comment marks around it"
+    - "a module-level match whose text the file already had at the base, and module-level code of a file that starts with a byte order mark"
+    - "an import the file already had at the base, also after it moved within the file or the file was renamed"
+    - "loggers and ORM modules reached through another module or a path alias"
+    - "how the logger is used, for example log levels, structured fields or secrets in messages"
+    - "whether a match in a function, class or interface is new: its base text is not compared, so an old match in changed code is reported too"
+    - "files the profile excludes, and functions where the change only deletes lines"
 
 inputs:
   repo: { mode: single, type: string }
@@ -44,15 +61,255 @@ inputs:
         object:
           required: { id: string, kind: string, certainty: string, evidence: { array: string } }
           optional: { prefix: string, contains: string, suffix: string, exact: string, callName: string, pattern: string }
+
 nodes:
   - { id: repo, type: input, config: { input: repo } }
   - { id: base, type: input, config: { input: base } }
   - { id: head, type: input, config: { input: head } }
   - { id: profile, type: input, config: { input: profile } }
   - { id: matchers, type: input, config: { input: matchers } }
-  - { id: headTree, type: git.materialize, config: {} }
-  - { id: diff, type: git.diff, config: {} }
-  - { id: headGraph, type: analyzer.build, config: { provider: joern } }
+  - { id: headTree, type: "git.materialize", config: {} }
+  - { id: baseTree, type: "git.materialize", config: {} }
+  - { id: diff, type: "git.diff", config: {} }
+  - { id: headGraph, type: "analyzer.build", config: { provider: joern } }
+  - { id: baseGraph, type: "analyzer.build", config: { provider: joern } }
+  # Changed files with the matcher lists of the profile.
+  - id: filePolicy
+    type: compose
+    onError: route
+    config:
+      inputs: { matchers: single }
+      fields:
+        file: { field: [ path ] }
+        oldPath: { op: Coalesce, operands: [ { field: [ oldPath ] }, { field: [ path ] } ] }
+        hunks: { field: [ hunks ] }
+        excluded:
+          op: NotEquals
+          operands:
+            - op: Join
+              operands:
+                - map:
+                    over:
+                      filter:
+                        over: { input: matchers }
+                        where:
+                          op: All
+                          operands:
+                            - { op: Equals, operands: [ { elem: [ kind ] }, { literal: excluded } ] }
+                            - op: Any
+                              operands:
+                                - { op: Exists, operands: [ { elem: [ prefix ] } ] }
+                                - { op: Exists, operands: [ { elem: [ contains ] } ] }
+                                - { op: Exists, operands: [ { elem: [ suffix ] } ] }
+                                - { op: Exists, operands: [ { elem: [ exact ] } ] }
+                            - { op: If, operands: [ { op: Exists, operands: [ { elem: [ prefix ] } ] }, { op: StartsWith, operands: [ { field: [ path ] }, { elem: [ prefix ] } ] }, { literal: true } ] }
+                            - { op: If, operands: [ { op: Exists, operands: [ { elem: [ contains ] } ] }, { op: Contains, operands: [ { field: [ path ] }, { elem: [ contains ] } ] }, { literal: true } ] }
+                            - { op: If, operands: [ { op: Exists, operands: [ { elem: [ suffix ] } ] }, { op: EndsWith, operands: [ { field: [ path ] }, { elem: [ suffix ] } ] }, { literal: true } ] }
+                            - { op: If, operands: [ { op: Exists, operands: [ { elem: [ exact ] } ] }, { op: Equals, operands: [ { field: [ path ] }, { elem: [ exact ] } ] }, { literal: true } ] }
+                    to: { elem: [ id ] }
+                - { literal: " " }
+            - { literal: "" }
+        wasExcluded:
+          op: NotEquals
+          operands:
+            - op: Join
+              operands:
+                - map:
+                    over:
+                      filter:
+                        over: { input: matchers }
+                        where:
+                          op: All
+                          operands:
+                            - { op: Equals, operands: [ { elem: [ kind ] }, { literal: excluded } ] }
+                            - op: Any
+                              operands:
+                                - { op: Exists, operands: [ { elem: [ prefix ] } ] }
+                                - { op: Exists, operands: [ { elem: [ contains ] } ] }
+                                - { op: Exists, operands: [ { elem: [ suffix ] } ] }
+                                - { op: Exists, operands: [ { elem: [ exact ] } ] }
+                            - { op: If, operands: [ { op: Exists, operands: [ { elem: [ prefix ] } ] }, { op: StartsWith, operands: [ { op: Coalesce, operands: [ { field: [ oldPath ] }, { field: [ path ] } ] }, { elem: [ prefix ] } ] }, { literal: true } ] }
+                            - { op: If, operands: [ { op: Exists, operands: [ { elem: [ contains ] } ] }, { op: Contains, operands: [ { op: Coalesce, operands: [ { field: [ oldPath ] }, { field: [ path ] } ] }, { elem: [ contains ] } ] }, { literal: true } ] }
+                            - { op: If, operands: [ { op: Exists, operands: [ { elem: [ suffix ] } ] }, { op: EndsWith, operands: [ { op: Coalesce, operands: [ { field: [ oldPath ] }, { field: [ path ] } ] }, { elem: [ suffix ] } ] }, { literal: true } ] }
+                            - { op: If, operands: [ { op: Exists, operands: [ { elem: [ exact ] } ] }, { op: Equals, operands: [ { op: Coalesce, operands: [ { field: [ oldPath ] }, { field: [ path ] } ] }, { elem: [ exact ] } ] }, { literal: true } ] }
+                    to: { elem: [ id ] }
+                - { literal: " " }
+            - { literal: "" }
+        lists:
+          object:
+            app:
+              map:
+                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: appScope } ] }, { op: Exists, operands: [ { elem: [ prefix ] } ] } ] } } }
+                to: { elem: [ prefix ] }
+            logging:
+              map:
+                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: loggingPackageScope } ] }, { op: Exists, operands: [ { elem: [ prefix ] } ] } ] } } }
+                to: { elem: [ prefix ] }
+            worker:
+              map:
+                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: bundledWorkerScope } ] }, { op: Exists, operands: [ { elem: [ prefix ] } ] } ] } } }
+                to: { elem: [ prefix ] }
+            web:
+              map:
+                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: webAppScope } ] }, { op: Exists, operands: [ { elem: [ prefix ] } ] } ] } } }
+                to: { elem: [ prefix ] }
+            webExempt:
+              map:
+                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: webEnvExclude } ] }, { op: Exists, operands: [ { elem: [ exact ] } ] } ] } } }
+                to: { elem: [ exact ] }
+            test:
+              map:
+                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: testAppScope } ] }, { op: Exists, operands: [ { elem: [ prefix ] } ] } ] } } }
+                to: { elem: [ prefix ] }
+            testExempt:
+              map:
+                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: testEnvExclude } ] }, { op: Exists, operands: [ { elem: [ exact ] } ] } ] } } }
+                to: { elem: [ exact ] }
+            legacyLogger:
+              op: Concat
+              operands:
+                - map:
+                    over:
+                      filter:
+                        { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: legacyLoggerImportPattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] } }
+                    to: { op: Join, operands: [ { array: [ { literal: "\"" }, { op: RegexReplace, operands: [ { elem: [ pattern ] }, { literal: "^from\\s+|[\"']" }, { literal: "" } ] }, { literal: "\"" } ] }, { literal: "" } ] }
+                - map:
+                    over:
+                      filter:
+                        { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: legacyLoggerImportPattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] } }
+                    to: { op: Join, operands: [ { array: [ { literal: "\"" }, { op: RegexReplace, operands: [ { elem: [ pattern ] }, { literal: "^from\\s+|[\"']" }, { literal: "" } ] }, { literal: "/" } ] }, { literal: "" } ] }
+            unsafeOrm:
+              op: Concat
+              operands:
+                - map:
+                    over:
+                      filter:
+                        { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: unsafeOrmBundleImportPattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] } }
+                    to: { op: Join, operands: [ { array: [ { literal: "\"" }, { op: RegexReplace, operands: [ { elem: [ pattern ] }, { literal: "^from\\s+|[\"']" }, { literal: "" } ] }, { literal: "\"" } ] }, { literal: "" } ] }
+                - map:
+                    over:
+                      filter:
+                        { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: unsafeOrmBundleImportPattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] } }
+                    to: { op: Join, operands: [ { array: [ { literal: "\"" }, { op: RegexReplace, operands: [ { elem: [ pattern ] }, { literal: "^from\\s+|[\"']" }, { literal: "" } ] }, { literal: "/" } ] }, { literal: "" } ] }
+            ormValues:
+              map:
+                over:
+                  { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: ormValueImportPrefix } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] } } }
+                to: { elem: [ pattern ] }
+            environment:
+              map:
+                over:
+                  { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: directProcessEnvPattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] } } }
+                to: { elem: [ pattern ] }
+  - id: fileScopes
+    type: compose
+    onError: route
+    config:
+      fields:
+        file: { field: [ file ] }
+        oldPath: { field: [ oldPath ] }
+        hunks: { field: [ hunks ] }
+        excluded: { field: [ excluded ] }
+        carried:
+          op: Any
+          operands:
+            - { field: [ wasExcluded ] }
+            - op: Not
+              operands:
+                - op: All
+                  operands:
+                    - op: Equals
+                      operands:
+                        - op: All
+                          operands: [ { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ lists, app ] } ] }, { op: Not, operands: [ { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ lists, logging ] } ] } ] } ]
+                        - op: All
+                          operands:
+                            [ { op: ContainsAny, operands: [ { field: [ oldPath ] }, { field: [ lists, app ] } ] }, { op: Not, operands: [ { op: ContainsAny, operands: [ { field: [ oldPath ] }, { field: [ lists, logging ] } ] } ] } ]
+                    - { op: Equals, operands: [ { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ lists, worker ] } ] }, { op: ContainsAny, operands: [ { field: [ oldPath ] }, { field: [ lists, worker ] } ] } ] }
+        scope:
+          object:
+            app:
+              op: All
+              operands: [ { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ lists, app ] } ] }, { op: Not, operands: [ { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ lists, logging ] } ] } ] } ]
+            worker: { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ lists, worker ] } ] }
+            environment:
+              op: Any
+              operands:
+                - op: All
+                  operands: [ { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ lists, web ] } ] }, { op: Not, operands: [ { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ lists, webExempt ] } ] } ] } ]
+                - op: All
+                  operands: [ { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ lists, test ] } ] }, { op: Not, operands: [ { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ lists, testExempt ] } ] } ] } ]
+            environmentIsNew:
+              op: Any
+              operands:
+                - { field: [ wasExcluded ] }
+                - op: Not
+                  operands:
+                    - op: Equals
+                      operands:
+                        - op: Any
+                          operands:
+                            - op: All
+                              operands:
+                                [ { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ lists, web ] } ] }, { op: Not, operands: [ { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ lists, webExempt ] } ] } ] } ]
+                            - op: All
+                              operands:
+                                [ { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ lists, test ] } ] }, { op: Not, operands: [ { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ lists, testExempt ] } ] } ] } ]
+                        - op: Any
+                          operands:
+                            - op: All
+                              operands:
+                                - { op: ContainsAny, operands: [ { field: [ oldPath ] }, { field: [ lists, web ] } ] }
+                                - { op: Not, operands: [ { op: ContainsAny, operands: [ { field: [ oldPath ] }, { field: [ lists, webExempt ] } ] } ] }
+                            - op: All
+                              operands:
+                                - { op: ContainsAny, operands: [ { field: [ oldPath ] }, { field: [ lists, test ] } ] }
+                                - { op: Not, operands: [ { op: ContainsAny, operands: [ { field: [ oldPath ] }, { field: [ lists, testExempt ] } ] } ] }
+            lists: { field: [ lists ] }
+        inScope:
+          op: Any
+          operands:
+            - { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ lists, app ] } ] }
+            - { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ lists, worker ] } ] }
+            - { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ lists, web ] } ] }
+            - { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ lists, test ] } ] }
+  - { id: scopedFiles, type: filter, onError: route, config: { where: { op: All, operands: [ { op: Not, operands: [ { field: [ excluded ] } ] }, { field: [ inScope ] } ] } } }
+  # The module node of a file gives its module-level calls.
+  - id: headPrograms
+    type: query
+    onError: route
+    config:
+      op: select
+      label: METHOD
+      inDiffFiles: true
+      diffSide: head
+      where:
+        { op: All, operands: [ { op: Exists, operands: [ { node: [ source, file ] } ] }, { op: Exists, operands: [ { node: [ fields, name ] } ] }, { op: Equals, operands: [ { node: [ fields, name ] }, { literal: ":program" } ] } ] }
+  - id: basePrograms
+    type: query
+    onError: route
+    config:
+      op: select
+      label: METHOD
+      inDiffFiles: true
+      diffSide: base
+      where:
+        { op: All, operands: [ { op: Exists, operands: [ { node: [ source, file ] } ] }, { op: Exists, operands: [ { node: [ fields, name ] } ] }, { op: Equals, operands: [ { node: [ fields, name ] }, { literal: ":program" } ] } ] }
+  - { id: filesWithProgram, type: join, onError: route, config: { leftKey: { field: [ file ] }, rightKey: { field: [ source, file ] } } }
+  - { id: filesWithPrograms, type: join, onError: route, config: { leftKey: { field: [ left, oldPath ] }, rightKey: { field: [ source, file ] } } }
+  - id: files
+    type: compose
+    onError: route
+    config:
+      fields:
+        file: { field: [ left, left, file ] }
+        oldPath: { field: [ left, left, oldPath ] }
+        hunks: { field: [ left, left, hunks ] }
+        carried: { field: [ left, left, carried ] }
+        scope: { field: [ left, left, scope ] }
+        source: { op: Coalesce, operands: [ { field: [ left, right, fields, sourceCode ] }, { literal: "" } ] }
+        calls: { op: Coalesce, operands: [ { field: [ left, right, fields, ownedCalls ] }, { literal: [] } ] }
+        baseCodes: { map: { over: { op: Coalesce, operands: [ { field: [ right, fields, ownedCalls ] }, { literal: [] } ] }, to: { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] } } }
   - id: headMethods
     type: query
     onError: route
@@ -69,165 +326,39 @@ nodes:
           - { op: Equals, operands: [ { node: [ fields, isExternal ] }, { literal: false } ] }
           - { op: Exists, operands: [ { node: [ fields, name ] } ] }
           - { op: NotEquals, operands: [ { node: [ fields, name ] }, { literal: ":program" } ] }
-  - id: headRows
+  - { id: methodsByFile, type: group, onError: route, config: { key: { field: [ source, file ] } } }
+  - { id: functionFiles, type: join, onError: route, config: { leftKey: { field: [ file ] }, rightKey: { field: [ key ] } } }
+  # The text of changed functions.
+  - id: functionTexts
     type: compose
+    onError: route
     config:
-      inputs: { profile: single }
       fields:
-        file: { field: [ source, file ] }
-        nodeId: { field: [ nodeId ] }
-        method: { field: [ fields ] }
-        lineStart: { field: [ source, lineStart ] }
-        lineEnd: { field: [ source, lineEnd ] }
-        sourceCode: { op: Coalesce, operands: [ { field: [ fields, sourceCode ] }, { field: [ fields, ownedSourceCode ] }, { field: [ fields, code ] }, { literal: "" } ] }
-        ownedSourceCode: { field: [ fields, ownedSourceCode ] }
-        calls: { op: Coalesce, operands: [ { field: [ fields, ownedCalls ] }, { field: [ fields, calls ] }, { literal: [] } ] }
-        decisions: { op: Coalesce, operands: [ { field: [ fields, ownedDecisions ] }, { literal: [] } ] }
-        trys: { op: Coalesce, operands: [ { field: [ fields, ownedTrys ] }, { literal: [] } ] }
-        pf: { input: profile }
-  - { id: headGroups, type: group, config: { key: { field: [ file ] } } }
-  - id: headFacts0
-    type: compose
-    config:
-      inputs: { matchers: single }
-      fields:
-        file: { field: [ key ] }
-        fileSource:
+        file: { field: [ left, file ] }
+        source:
           op: Join
           operands:
-            - map:
-                over: { field: [ members ] }
-                to: { elem: [ value, sourceCode ] }
+            - map: { over: { field: [ right, members ] }, to: { op: Coalesce, operands: [ { elem: [ value, fields, sourceCode ] }, { elem: [ value, fields, ownedSourceCode ] }, { elem: [ value, fields, code ] }, { literal: "" } ] } }
             - { literal: "\n" }
-        pf:
-          object:
-            appScopes:
-              map:
-                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: appScope } ] }, { op: Exists, operands: [ { elem: [ prefix ] } ] } ] } } }
-                to: { elem: [ prefix ] }
-            loggingPackageScopes:
-              map:
-                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: loggingPackageScope } ] }, { op: Exists, operands: [ { elem: [ prefix ] } ] } ] } } }
-                to: { elem: [ prefix ] }
-            bundledWorkerScopes:
-              map:
-                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: bundledWorkerScope } ] }, { op: Exists, operands: [ { elem: [ prefix ] } ] } ] } } }
-                to: { elem: [ prefix ] }
-            webAppScopes:
-              map:
-                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: webAppScope } ] }, { op: Exists, operands: [ { elem: [ prefix ] } ] } ] } } }
-                to: { elem: [ prefix ] }
-            testAppScopes:
-              map:
-                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: testAppScope } ] }, { op: Exists, operands: [ { elem: [ prefix ] } ] } ] } } }
-                to: { elem: [ prefix ] }
-            webEnvExcludes:
-              map:
-                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: webEnvExclude } ] }, { op: Exists, operands: [ { elem: [ exact ] } ] } ] } } }
-                to: { elem: [ exact ] }
-            testEnvExcludes:
-              map:
-                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: testEnvExclude } ] }, { op: Exists, operands: [ { elem: [ exact ] } ] } ] } } }
-                to: { elem: [ exact ] }
-            legacyLoggerPatterns:
-              map:
-                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: legacyLoggerImportPattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] } } }
-                to: { elem: [ pattern ] }
-            unsafeOrmPatterns:
-              map:
-                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: unsafeOrmBundleImportPattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] } } }
-                to: { elem: [ pattern ] }
-            ormValuesPatterns:
-              map:
-                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: ormValuesImportPattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] } } }
-                to: { elem: [ pattern ] }
-            ormImportPrefixes:
-              map:
-                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: ormValueImportPrefix } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] } } }
-                to: { elem: [ pattern ] }
-            directProcessEnvPatterns:
-              map:
-                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: directProcessEnvPattern } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] } } }
-                to: { elem: [ pattern ] }
-        excludedIds:
-          map:
-            over:
-              filter:
-                over: { input: matchers }
-                where:
-                  op: All
+        environment:
+          op: All
+          operands:
+            - { field: [ left, scope, environment ] }
+            - op: ContainsAny
+              operands:
+                - op: Join
                   operands:
-                    - { op: Equals, operands: [ { elem: [ kind ] }, { literal: excluded } ] }
-                    - { op: Any, operands: [ { op: Exists, operands: [ { elem: [ prefix ] } ] }, { op: Exists, operands: [ { elem: [ contains ] } ] }, { op: Exists, operands: [ { elem: [ suffix ] } ] }, { op: Exists, operands: [ { elem: [ exact ] } ] } ] }
-                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ prefix ] } ] }, { op: StartsWith, operands: [ { field: [ key ] }, { elem: [ prefix ] } ] }, { literal: true } ] }
-                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ contains ] } ] }, { op: Contains, operands: [ { field: [ key ] }, { elem: [ contains ] } ] }, { literal: true } ] }
-                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ suffix ] } ] }, { op: EndsWith, operands: [ { field: [ key ] }, { elem: [ suffix ] } ] }, { literal: true } ] }
-                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ exact ] } ] }, { op: Equals, operands: [ { field: [ key ] }, { elem: [ exact ] } ] }, { literal: true } ] }
-            to: { elem: [ id ] }
-  - id: headFacts
+                    - map:
+                        over: { field: [ right, members ] }
+                        to: { op: Coalesce, operands: [ { elem: [ value, fields, sourceCode ] }, { elem: [ value, fields, ownedSourceCode ] }, { elem: [ value, fields, code ] }, { literal: "" } ] }
+                    - { literal: "\n" }
+                - { field: [ left, scope, lists, environment ] }
+  - id: functionReports
     type: compose
+    onError: route
     config:
       fields:
-        file: { field: [ file ] }
-        fileSource: { field: [ fileSource ] }
-        pf: { field: [ pf ] }
-        excludedIds: { field: [ excludedIds ] }
-        legacyLoggerImport:
-          op: All
-          operands:
-            - { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ pf, appScopes ] } ] }
-            - { op: Not, operands: [ { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ pf, loggingPackageScopes ] } ] } ] }
-            - { op: ContainsAny, operands: [ { field: [ fileSource ] }, { field: [ pf, legacyLoggerPatterns ] } ] }
-        unsafeOrmRuntimeImportInBundle:
-          op: All
-          operands:
-            - { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ pf, bundledWorkerScopes ] } ] }
-            - { op: ContainsAny, operands: [ { field: [ fileSource ] }, { field: [ pf, ormImportPrefixes ] } ] }
-            - { op: ContainsAny, operands: [ { field: [ fileSource ] }, { field: [ pf, unsafeOrmPatterns ] } ] }
-            - { op: Not, operands: [ { op: ContainsAny, operands: [ { field: [ fileSource ] }, { field: [ pf, ormValuesPatterns ] } ] } ] }
-        directProcessEnvAccess:
-          op: Any
-          operands:
-            - op: All
-              operands:
-                - { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ pf, webAppScopes ] } ] }
-                - { op: Not, operands: [ { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ pf, webEnvExcludes ] } ] } ] }
-                - { op: ContainsAny, operands: [ { field: [ fileSource ] }, { field: [ pf, directProcessEnvPatterns ] } ] }
-            - op: All
-              operands:
-                - { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ pf, testAppScopes ] } ] }
-                - { op: Not, operands: [ { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ pf, testEnvExcludes ] } ] } ] }
-                - { op: ContainsAny, operands: [ { field: [ fileSource ] }, { field: [ pf, directProcessEnvPatterns ] } ] }
-  - id: headCandidates
-    type: filter
-    config:
-      where:
-        op: All
-        operands:
-          - { op: Not, operands: [ { op: Exists, operands: [ { field: [ excludedIds, 0 ] } ] } ] }
-          - { op: Any, operands: [ { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ pf, appScopes ] } ] }, { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ pf, bundledWorkerScopes ] } ] }, { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ pf, webAppScopes ] } ] }, { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ pf, testAppScopes ] } ] } ] }
-  - id: evaluated
-    type: compose
-    config:
-      fields:
-        file: { field: [ file ] }
-        fileSource: { field: [ fileSource ] }
-        pf: { field: [ pf ] }
-        excludedIds: { field: [ excludedIds ] }
-        legacyLoggerImport: { field: [ legacyLoggerImport ] }
-        unsafeOrmRuntimeImportInBundle: { field: [ unsafeOrmRuntimeImportInBundle ] }
-        directProcessEnvAccess: { field: [ directProcessEnvAccess ] }
-  - id: reports
-    type: compose
-    config:
-      fields:
-        facts:
-          object:
-            file: { field: [ file ] }
-            fileSource: { field: [ fileSource ] }
-            legacyLoggerImport: { field: [ legacyLoggerImport ] }
-            unsafeOrmRuntimeImportInBundle: { field: [ unsafeOrmRuntimeImportInBundle ] }
-            directProcessEnvAccess: { field: [ directProcessEnvAccess ] }
+        facts: { object: { file: { field: [ file ] }, fileSource: { field: [ source ] } } }
         report:
           object:
             ruleId: { literal: monorepo-logging-and-env-guard }
@@ -236,51 +367,335 @@ nodes:
             lineStart: { literal: 0 }
             lineEnd: { literal: 0 }
             subject: { field: [ file ] }
-            legacyLoggerImport: { field: [ legacyLoggerImport ] }
-            unsafeOrmRuntimeImportInBundle: { field: [ unsafeOrmRuntimeImportInBundle ] }
-            directProcessEnvAccess: { field: [ directProcessEnvAccess ] }
+            bucket: { op: If, operands: [ { field: [ environment ] }, { literal: finding }, { literal: clean } ] }
+            evidence: { array: [ { object: { label: { literal: source }, text: { field: [ source ] } } } ] }
+        headLink: { object: { file: { field: [ file ] }, line: { literal: 0 } } }
+  # Import statements of these files, each next to the imports that the same file had at the base.
+  - { id: headImports, type: query, onError: route, config: { op: select, label: MODULE_IMPORT, inDiffFiles: true, diffSide: head } }
+  - { id: baseImports, type: query, onError: route, config: { op: select, label: MODULE_IMPORT, inDiffFiles: true, diffSide: base } }
+  - { id: baseImportsByFile, type: group, onError: route, config: { key: { field: [ source, file ] } } }
+  - { id: filesWithBaseImports, type: join, onError: route, config: { leftKey: { field: [ oldPath ] }, rightKey: { field: [ key ] } } }
+  - { id: importsInFiles, type: join, onError: route, config: { leftKey: { field: [ left, file ] }, rightKey: { field: [ source, file ] } } }
+  # `uses` are the names an import binds at run time, or its kind when it binds none. `already` are the parts the file had from the same target, or through
+  # the same specifier when it moved together with the dependency. A type counts only if the profile has a `typeOnlyImportsCount` matcher.
+  - id: importRows
+    type: compose
+    onError: route
+    config:
+      inputs: { matchers: single }
+      fields:
+        file: { field: [ left, left, file ] }
+        scope: { field: [ left, left, scope ] }
+        source: { op: Coalesce, operands: [ { field: [ left, left, source ] }, { literal: "" } ] }
+        carried: { field: [ left, left, carried ] }
+        line: { field: [ right, source, lineStart ] }
+        kind: { field: [ right, fields, kind ] }
+        code: { field: [ right, fields, code ] }
+        specifier: { field: [ right, fields, specifier ] }
+        target: { field: [ right, fields, target ] }
+        loads:
+          op: Any
+          operands:
+            - { op: Equals, operands: [ { field: [ right, fields, kind ] }, { literal: unknown } ] }
+            - op: All
+              operands:
+                - { op: NotEquals, operands: [ { field: [ right, fields, specifier ] }, { literal: "" } ] }
+                - op: Any
+                  operands: [ { op: Not, operands: [ { field: [ right, fields, typeOnly ] } ] }, { op: In, operands: [ { literal: typeOnlyImportsCount }, { map: { over: { input: matchers }, to: { elem: [ kind ] } } } ] } ]
+        changed: { op: IntersectsHunks, operands: [ { field: [ right, source, lineStart ] }, { field: [ right, source, lineEnd ] }, { field: [ left, left, hunks ] } ] }
+        uses:
+          op: If
+          operands:
+            - { op: In, operands: [ { field: [ right, fields, kind ] }, { array: [ { literal: side-effect }, { literal: dynamic }, { literal: unknown } ] } ] }
+            - { array: [ { object: { name: { field: [ right, fields, kind ] }, imported: { field: [ right, fields, kind ] } } } ] }
+            - map:
+                over:
+                  filter:
+                    over: { field: [ right, fields, names ] }
+                    where: { op: Any, operands: [ { op: Not, operands: [ { elem: [ typeOnly ] } ] }, { op: In, operands: [ { literal: typeOnlyImportsCount }, { map: { over: { input: matchers }, to: { elem: [ kind ] } } } ] } ] }
+                to: { object: { name: { elem: [ local ] }, imported: { elem: [ imported ] } } }
+        already:
+          op: If
+          operands:
+            - { field: [ left, left, carried ] }
+            - { literal: [] }
+            - op: Flatten
+              operands:
+                - map:
+                    over:
+                      filter:
+                        over: { op: Coalesce, operands: [ { field: [ left, right, members ] }, { literal: [] } ] }
+                        where:
+                          op: All
+                          operands:
+                            - op: Any
+                              operands: [ { op: Not, operands: [ { elem: [ value, fields, typeOnly ] } ] }, { op: In, operands: [ { literal: typeOnlyImportsCount }, { map: { over: { input: matchers }, to: { elem: [ kind ] } } } ] } ]
+                            - op: Any
+                              operands:
+                                - { op: Equals, operands: [ { elem: [ value, fields, target ] }, { field: [ right, fields, target ] } ] }
+                                - op: Equals
+                                  operands:
+                                    - { op: RegexReplace, operands: [ { elem: [ value, fields, specifier ] }, { literal: "\\.[cm]?[jt]sx?$" }, { literal: "" } ] }
+                                    - { op: RegexReplace, operands: [ { field: [ right, fields, specifier ] }, { literal: "\\.[cm]?[jt]sx?$" }, { literal: "" } ] }
+                    to:
+                      op: If
+                      operands:
+                        - { op: In, operands: [ { elem: [ value, fields, kind ] }, { array: [ { literal: side-effect }, { literal: dynamic }, { literal: unknown } ] } ] }
+                        - { array: [ { elem: [ value, fields, kind ] } ] }
+                        - map:
+                            over:
+                              filter:
+                                over: { elem: [ value, fields, names ] }
+                                where:
+                                  op: Any
+                                  operands: [ { op: Not, operands: [ { elem: [ typeOnly ] } ] }, { op: In, operands: [ { literal: typeOnlyImportsCount }, { map: { over: { input: matchers }, to: { elem: [ kind ] } } } ] } ]
+                            to: { elem: [ imported ] }
+        prior:
+          op: If
+          operands:
+            - { field: [ left, left, carried ] }
+            - { literal: [] }
+            - map:
+                over:
+                  filter:
+                    over: { op: Coalesce, operands: [ { field: [ left, right, members ] }, { literal: [] } ] }
+                    where:
+                      op: Any
+                      operands: [ { op: Not, operands: [ { elem: [ value, fields, typeOnly ] } ] }, { op: In, operands: [ { literal: typeOnlyImportsCount }, { map: { over: { input: matchers }, to: { elem: [ kind ] } } } ] } ]
+                to:
+                  object:
+                    target: { elem: [ value, fields, target ] }
+                    kind: { elem: [ value, fields, kind ] }
+                    names:
+                      op: If
+                      operands:
+                        - { op: In, operands: [ { elem: [ value, fields, kind ] }, { array: [ { literal: side-effect }, { literal: dynamic }, { literal: unknown } ] } ] }
+                        - { array: [ { elem: [ value, fields, kind ] } ] }
+                        - map:
+                            over:
+                              filter:
+                                over: { elem: [ value, fields, names ] }
+                                where:
+                                  op: Any
+                                  operands: [ { op: Not, operands: [ { elem: [ typeOnly ] } ] }, { op: In, operands: [ { literal: typeOnlyImportsCount }, { map: { over: { input: matchers }, to: { elem: [ kind ] } } } ] } ]
+                            to: { elem: [ local ] }
+  # New means written on a changed line and not in the same file at the base, or in a file that was carried into the scope of the rule.
+  - id: newImports
+    type: filter
+    onError: route
+    config:
+      where:
+        op: All
+        operands:
+          - { field: [ loads ] }
+          - op: Any
+            operands:
+              - { op: Equals, operands: [ { field: [ kind ] }, { literal: unknown } ] }
+              - { field: [ carried ] }
+              - { op: All, operands: [ { field: [ changed ] }, { op: In, operands: [ { literal: false }, { map: { over: { field: [ uses ] }, to: { op: In, operands: [ { elem: [ imported ] }, { field: [ already ] } ] } } } ] } ] }
+  # An unread file hides its reads of the environment too.
+  - { id: importsOfApps, type: filter, onError: route, config: { where: { op: Any, operands: [ { field: [ scope, app ] }, { field: [ scope, worker ] }, { op: All, operands: [ { field: [ scope, environment ] }, { op: Equals, operands: [ { field: [ kind ] }, { literal: unknown } ] } ] } ] } } }
+  # A package the file already imports for something else is uncertain.
+  - id: importFacts
+    type: compose
+    onError: route
+    config:
+      fields:
+        file: { field: [ file ] }
+        line: { field: [ line ] }
+        kind: { field: [ kind ] }
+        code: { field: [ code ] }
+        target: { field: [ target ] }
+        names: { map: { over: { filter: { over: { field: [ uses ] }, where: { op: Not, operands: [ { op: In, operands: [ { elem: [ imported ] }, { field: [ already ] } ] } ] } } }, to: { elem: [ name ] } } }
+        known:
+          op: Any
+          operands:
+            - { op: In, operands: [ { literal: unknown }, { map: { over: { field: [ prior ] }, to: { elem: [ kind ] } } } ] }
+            - { op: In, operands: [ { field: [ target ] }, { map: { over: { field: [ prior ] }, to: { elem: [ target ] } } } ] }
+        legacy:
+          op: All
+          operands:
+            - { field: [ scope, app ] }
+            - { op: ContainsAny, operands: [ { op: Join, operands: [ { array: [ { literal: "\"" }, { field: [ target ] }, { literal: "\"" } ] }, { literal: "" } ] }, { field: [ scope, lists, legacyLogger ] } ] }
+        # A namespace, a default, or a load without names reaches every value of the module.
+        whole:
+          op: All
+          operands:
+            - { field: [ scope, worker ] }
+            - { op: ContainsAny, operands: [ { op: Join, operands: [ { array: [ { literal: "\"" }, { field: [ target ] }, { literal: "\"" } ] }, { literal: "" } ] }, { field: [ scope, lists, unsafeOrm ] } ] }
+            - op: In
+              operands:
+                - { literal: true }
+                - map:
+                    over: { filter: { over: { field: [ uses ] }, where: { op: Not, operands: [ { op: In, operands: [ { elem: [ imported ] }, { field: [ already ] } ] } ] } } }
+                    to: { op: In, operands: [ { elem: [ imported ] }, { array: [ { literal: "*" }, { literal: default }, { literal: side-effect }, { literal: dynamic } ] } ] }
+        unsafe:
+          op: All
+          operands:
+            - { field: [ scope, worker ] }
+            - { op: ContainsAny, operands: [ { op: Join, operands: [ { array: [ { literal: "\"" }, { field: [ target ] }, { literal: "\"" } ] }, { literal: "" } ] }, { field: [ scope, lists, unsafeOrm ] } ] }
+            - op: In
+              operands:
+                - { literal: true }
+                - map:
+                    over: { filter: { over: { field: [ uses ] }, where: { op: Not, operands: [ { op: In, operands: [ { elem: [ imported ] }, { field: [ already ] } ] } ] } } }
+                    to: { op: StartsWithAny, operands: [ { op: Join, operands: [ { array: [ { literal: "import { " }, { elem: [ imported ] } ] }, { literal: "" } ] }, { field: [ scope, lists, ormValues ] } ] }
+  - id: importVerdicts
+    type: compose
+    onError: route
+    config:
+      fields:
+        file: { field: [ file ] }
+        line: { field: [ line ] }
+        code: { field: [ code ] }
+        target: { field: [ target ] }
+        names: { field: [ names ] }
+        reason:
+          op: If
+          operands:
+            - { op: Equals, operands: [ { field: [ kind ] }, { literal: unknown } ] }
+            - { literal: unread-imports }
+            - op: If
+              operands:
+                - { op: Not, operands: [ { op: Any, operands: [ { field: [ legacy ] }, { field: [ unsafe ] }, { field: [ whole ] } ] } ] }
+                - { literal: allowed }
+                - { op: If, operands: [ { field: [ known ] }, { literal: known-dependency }, { op: If, operands: [ { field: [ legacy ] }, { literal: legacy-logger }, { op: If, operands: [ { field: [ unsafe ] }, { literal: unsafe-orm-module }, { literal: whole-orm-module } ] } ] } ] }
+  - id: importReports
+    type: compose
+    onError: route
+    config:
+      fields:
+        facts: { object: { file: { field: [ file ] }, import: { field: [ code ] }, target: { field: [ target ] }, names: { field: [ names ] }, reason: { field: [ reason ] } } }
+        report:
+          object:
+            ruleId: { literal: monorepo-logging-and-env-guard }
+            publicReasonCode: { literal: monorepo-logging-and-env-guard }
+            file: { field: [ file ] }
+            lineStart: { field: [ line ] }
+            lineEnd: { field: [ line ] }
+            subject: { field: [ file ] }
             bucket:
               op: If
               operands:
-                - { op: Exists, operands: [ { field: [ excludedIds, 0 ] } ] }
-                - { literal: excluded }
-                - { op: If, operands: [ { op: Any, operands: [ { field: [ legacyLoggerImport ] }, { field: [ unsafeOrmRuntimeImportInBundle ] }, { field: [ directProcessEnvAccess ] } ] }, { literal: finding }, { literal: clean } ] }
-            evidence:
-              array:
-                - object:
-                    label: { literal: source }
-                    text: { field: [ fileSource ] }
-        headLink: { object: { file: { field: [ file ] }, line: { literal: 0 } } }
+                - { op: Equals, operands: [ { field: [ reason ] }, { literal: allowed } ] }
+                - { literal: clean }
+                - op: If
+                  operands:
+                    - { op: Equals, operands: [ { field: [ reason ] }, { literal: unread-imports } ] }
+                    - { literal: unjudged }
+                    - { op: If, operands: [ { op: In, operands: [ { field: [ reason ] }, { array: [ { literal: legacy-logger }, { literal: unsafe-orm-module } ] } ] }, { literal: finding }, { literal: uncertain } ] }
+            evidence: { array: [ { object: { label: { literal: import }, text: { field: [ code ] } } } ] }
+        headLink: { object: { file: { field: [ file ] }, line: { field: [ line ] } } }
+  # Module-level reads of the environment.
+  - id: moduleHits
+    type: compose
+    onError: route
+    config:
+      fields:
+        file: { field: [ file ] }
+        scope: { field: [ scope ] }
+        hits:
+          filter:
+            over: { field: [ calls ] }
+            where:
+              op: All
+              operands:
+                - { field: [ scope, environment ] }
+                - { op: StartsWithAny, operands: [ { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] }, { field: [ scope, lists, environment ] } ] }
+                - op: Any
+                  operands:
+                    - { field: [ scope, environmentIsNew ] }
+                    - op: All
+                      operands:
+                        - { op: IntersectsHunks, operands: [ { op: Coalesce, operands: [ { elem: [ lineStart ] }, { literal: 0 } ] }, { op: Coalesce, operands: [ { elem: [ lineStart ] }, { literal: 0 } ] }, { field: [ hunks ] } ] }
+                        - { op: Not, operands: [ { op: In, operands: [ { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] }, { field: [ baseCodes ] } ] } ] }
+  - { id: moduleFindings, type: filter, onError: route, config: { where: { op: Exists, operands: [ { field: [ hits, 0 ] } ] } } }
+  - id: moduleReports
+    type: compose
+    onError: route
+    config:
+      fields:
+        facts: { object: { file: { field: [ file ] }, code: { field: [ hits, 0, code ] }, reason: { literal: direct-environment-access } } }
+        report:
+          object:
+            ruleId: { literal: monorepo-logging-and-env-guard }
+            publicReasonCode: { literal: monorepo-logging-and-env-guard }
+            file: { field: [ file ] }
+            lineStart: { op: Coalesce, operands: [ { field: [ hits, 0, lineStart ] }, { literal: 0 } ] }
+            lineEnd: { op: Coalesce, operands: [ { field: [ hits, 0, lineStart ] }, { literal: 0 } ] }
+            subject: { field: [ file ] }
+            bucket: { literal: finding }
+            evidence: { array: [ { object: { label: { literal: module }, text: { field: [ hits, 0, code ] } } } ] }
+        headLink: { object: { file: { field: [ file ] }, line: { op: Coalesce, operands: [ { field: [ hits, 0, lineStart ] }, { literal: 0 } ] } } }
+  - { id: reports, type: union, config: { inputs: [ functions, imports, modules ] } }
   - { id: findings, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: finding } ] } } }
   - { id: uncertain, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: uncertain } ] } } }
   - { id: excluded, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: excluded } ] } } }
   - { id: clean, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: clean } ] } } }
-  - { id: review, type: output, config: { name: review, inputs: { records: items, findings: items, uncertain: items, excluded: items, clean: items, deletionCoverage: items } } }
+  - { id: unjudged, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: unjudged } ] } } }
+  - { id: review, type: output, config: { name: review, inputs: { records: items, findings: items, uncertain: items, excluded: items, clean: items, unjudged: items, deletionCoverage: items } } }
+
 edges:
   - { from: repo.value, to: headTree.repo }
+  - { from: repo.value, to: baseTree.repo }
   - { from: repo.value, to: diff.repo }
+  - { from: head.value, to: headTree.revision }
+  - { from: base.value, to: baseTree.revision }
   - { from: base.value, to: diff.base }
   - { from: head.value, to: diff.head }
-  - { from: head.value, to: headTree.revision }
   - { from: headTree.dir, to: headGraph.dir }
+  - { from: baseTree.dir, to: baseGraph.dir }
+  - { from: diff.files, to: filePolicy.items }
+  - { from: matchers.value, to: filePolicy.matchers }
+  - { from: filePolicy.states, to: fileScopes.items }
+  - { from: fileScopes.states, to: scopedFiles.items }
+  - { from: headGraph.graph, to: headPrograms.graph }
+  - { from: diff.diff, to: headPrograms.diff }
+  - { from: baseGraph.graph, to: basePrograms.graph }
+  - { from: diff.diff, to: basePrograms.diff }
+  - { from: scopedFiles.matched, to: filesWithProgram.left }
+  - { from: headPrograms.nodes, to: filesWithProgram.right }
+  - { from: filesWithProgram.leftJoined, to: filesWithPrograms.left }
+  - { from: basePrograms.nodes, to: filesWithPrograms.right }
+  - { from: filesWithPrograms.leftJoined, to: files.items }
   - { from: headGraph.graph, to: headMethods.graph }
   - { from: diff.diff, to: headMethods.diff }
-  - { from: headMethods.nodes, to: headRows.items }
-  - { from: headRows.states, to: headGroups.items }
-  - { from: headGroups.groups, to: headFacts0.items }
-  - { from: matchers.value, to: headFacts0.matchers }
-  - { from: headFacts0.states, to: headFacts.items }
-  - { from: headFacts.states, to: headCandidates.items }
-  - { from: headCandidates.matched, to: evaluated.items }
-  - { from: evaluated.states, to: reports.items }
-  - { from: reports.states, to: findings.items }
-  - { from: reports.states, to: uncertain.items }
-  - { from: reports.states, to: excluded.items }
-  - { from: reports.states, to: clean.items }
-  - { from: reports.states, to: review.records }
+  - { from: headMethods.nodes, to: methodsByFile.items }
+  - { from: files.states, to: functionFiles.left }
+  - { from: methodsByFile.groups, to: functionFiles.right }
+  - { from: functionFiles.joined, to: functionTexts.items }
+  - { from: functionTexts.states, to: functionReports.items }
+  - { from: headGraph.graph, to: headImports.graph }
+  - { from: diff.diff, to: headImports.diff }
+  - { from: baseGraph.graph, to: baseImports.graph }
+  - { from: diff.diff, to: baseImports.diff }
+  - { from: baseImports.nodes, to: baseImportsByFile.items }
+  - { from: files.states, to: filesWithBaseImports.left }
+  - { from: baseImportsByFile.groups, to: filesWithBaseImports.right }
+  - { from: filesWithBaseImports.leftJoined, to: importsInFiles.left }
+  - { from: headImports.nodes, to: importsInFiles.right }
+  - { from: importsInFiles.joined, to: importRows.items }
+  - { from: matchers.value, to: importRows.matchers }
+  - { from: importRows.states, to: newImports.items }
+  - { from: newImports.matched, to: importsOfApps.items }
+  - { from: importsOfApps.matched, to: importFacts.items }
+  - { from: importFacts.states, to: importVerdicts.items }
+  - { from: importVerdicts.states, to: importReports.items }
+  - { from: files.states, to: moduleHits.items }
+  - { from: moduleHits.states, to: moduleFindings.items }
+  - { from: moduleFindings.matched, to: moduleReports.items }
+  - { from: functionReports.states, to: reports.functions }
+  - { from: importReports.states, to: reports.imports }
+  - { from: moduleReports.states, to: reports.modules }
+  - { from: reports.items, to: findings.items }
+  - { from: reports.items, to: uncertain.items }
+  - { from: reports.items, to: excluded.items }
+  - { from: reports.items, to: clean.items }
+  - { from: reports.items, to: unjudged.items }
+  - { from: reports.items, to: review.records }
   - { from: findings.matched, to: review.findings }
   - { from: uncertain.matched, to: review.uncertain }
   - { from: excluded.matched, to: review.excluded }
   - { from: clean.matched, to: review.clean }
+  - { from: unjudged.matched, to: review.unjudged }
   - { from: diff.files, to: review.deletionCoverage }
-  - { from: profile.value, to: headRows.profile }

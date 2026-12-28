@@ -12,7 +12,7 @@ import {
   type TypedConfig,
 } from "./catalog";
 import type { ValidationError } from "./errors";
-import type { GraphEdge, GraphNode, GraphSpec, OnError, PortMode, PortSpec, TypeSpec } from "./types";
+import type { GraphEdge, GraphNode, GraphSpec, OnError, PortMode, PortSpec, RuleScope, TypeSpec } from "./types";
 import { UNKNOWN, isAssignable, typeToString, type ValueType } from "./value-type";
 import { parseYamlProfile } from "./yaml";
 
@@ -96,12 +96,37 @@ export function parseGraphSpec(value: unknown): LoadResult {
     fail("$", "graph document must be a mapping");
     return { ok: false, errors };
   }
-  exactKeys(value, ["schemaVersion", "name", "inputs", "nodes", "edges"], "$");
+  exactKeys(value, ["schemaVersion", "name", "scope", "inputs", "nodes", "edges"], "$");
 
   const schemaVersion = get(value, "schemaVersion");
   if (typeof schemaVersion !== "string") fail("schemaVersion", "'schemaVersion' must be a string (quote it, e.g. \"1\")");
   const name = get(value, "name");
   if (name !== undefined && (typeof name !== "string" || name.length === 0)) fail("name", "'name' must be a non-empty string");
+
+  const parseStatements = (raw: unknown, path: string): string[] => {
+    if (!Array.isArray(raw) || raw.length === 0) {
+      fail(path, `'${path}' must be a non-empty list of statements`);
+      return [];
+    }
+    const statements: string[] = [];
+    raw.forEach((entry: unknown, index) => {
+      if (typeof entry === "string" && entry !== "" && entry === entry.trim() && !/[\r\n]/.test(entry)) statements.push(entry);
+      else fail(`${path}[${index}]`, "statement must be a non-empty single-line string without surrounding whitespace");
+    });
+    return statements;
+  };
+  const scopeValue = get(value, "scope");
+  let scope: RuleScope | undefined;
+  if (scopeValue !== undefined) {
+    if (!isPlainObject(scopeValue)) fail("scope", "'scope' must be { checks, doesNotCheck }");
+    else {
+      exactKeys(scopeValue, ["checks", "doesNotCheck"], "scope");
+      scope = {
+        checks: parseStatements(get(scopeValue, "checks"), "scope.checks"),
+        doesNotCheck: parseStatements(get(scopeValue, "doesNotCheck"), "scope.doesNotCheck"),
+      };
+    }
+  }
 
   const parseTypeSpec = (raw: unknown, path: string): TypeSpec | undefined => {
     if (raw === "string" || raw === "number" || raw === "boolean" || raw === "null") return raw;
@@ -221,6 +246,7 @@ export function parseGraphSpec(value: unknown): LoadResult {
   if (errors.length > 0 || typeof schemaVersion !== "string") return { ok: false, errors };
   const spec: GraphSpec = { schemaVersion, inputs, nodes, edges };
   if (typeof name === "string") spec.name = name;
+  if (scope !== undefined) spec.scope = scope;
   return { ok: true, spec };
 }
 

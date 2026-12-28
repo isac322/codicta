@@ -16,6 +16,8 @@ sources:
     claims:
       - "Domain code is independent of application and infrastructure concerns."
       - "Application code depends on ports, not direct infrastructure implementations."
+      - "Another module is reached through its published errors and the enums and constants of its dto entry."
+      - "Application code never calls the access module; an infrastructure adapter does."
   - id: billing-guidance
     kind: authored-doc
     path: packages/modules/billing/AGENTS.md
@@ -48,3 +50,12 @@ matchers:
   - { id: application-process-env, kind: applicationForbiddenPattern, certainty: documented, evidence: [layer-direction-guidance], pattern: "process.env." }
   - { id: application-openai, kind: applicationForbiddenPattern, certainty: documented, evidence: [layer-direction-guidance], pattern: "new OpenAI(" }
   - { id: application-anthropic, kind: applicationForbiddenPattern, certainty: documented, evidence: [layer-direction-guidance], pattern: "new Anthropic(" }
+  - { id: application-infrastructure, kind: applicationForbiddenPattern, certainty: documented, evidence: [layer-direction-guidance], pattern: "/infrastructure/" }
+  # Packages of other modules. `allows: runtime` permits any import of the entry, `allows: constants` its enums and constants.
+  # An entry without a matcher is uncertain, or a finding for a `closedContextPackage`.
+  - { id: module-packages, kind: contextPackage, certainty: documented, evidence: [layer-direction-guidance], prefix: "@modules/" }
+  - { id: module-test-kit, kind: sharedPackage, certainty: documented, evidence: [layer-direction-guidance], exact: "@modules/test-kit" }
+  - { id: errors-entry, kind: contextEntryPoint, certainty: documented, evidence: [layer-direction-guidance], layer: application, entry: errors, allows: runtime }
+  - { id: dto-entry, kind: contextEntryPoint, certainty: documented, evidence: [layer-direction-guidance], layer: application, entry: dto, allows: constants }
+  - { id: access-closed-to-application, kind: closedContextPackage, certainty: documented, evidence: [layer-direction-guidance], layer: application, prefix: "@modules/access" }
+  - { id: modules-closed-to-domain, kind: closedContextPackage, certainty: documented, evidence: [layer-direction-guidance], layer: domain, prefix: "@modules/" }

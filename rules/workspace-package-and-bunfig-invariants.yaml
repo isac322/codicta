@@ -1,6 +1,17 @@
 # Workspace package.json and bunfig.toml invariants.
 schemaVersion: "1"
 name: workspace-package-and-bunfig-invariants
+scope:
+  checks:
+    - "changed bunfig.toml files that contain a setting the profile forbids"
+    - "changed package.json files under the profile's workspace paths that contain a dependency protocol the profile forbids"
+    - "changed package.json files under the profile's bounded-context paths that contain an export the profile forbids"
+    - "changed package.json files under the profile's bounded-context paths that contain a package name prefix the profile forbids"
+  doesNotCheck:
+    - "missing, unused or mismatched dependencies, and the lockfile"
+    - "source imports that bypass a package's exports"
+    - "whether a match is new: the base revision is not compared, so an old match in changed files is reported too"
+    - "files the profile excludes, and files where the change only deletes lines"
 
 inputs:
   repo: { mode: single, type: string }

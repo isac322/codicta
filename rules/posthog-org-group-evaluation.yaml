@@ -1,6 +1,17 @@
 # Diff-scoped PostHog organization flag and attribution checks.
 schemaVersion: "1"
 name: posthog-org-group-evaluation
+scope:
+  checks:
+    - "changed code with a profile-listed feature-flag call that passes a profile-listed groups option while no changed function of the file sets a profile-listed group-properties option"
+    - "changed code that contains a profile-listed super-property call and a profile-listed campaign-attribution key"
+  doesNotCheck:
+    - "options after the first 1000 characters of a feature-flag call: the analyzer cuts longer calls"
+    - "feature-flag calls that pass no group at all"
+    - "whether the group key and group properties hold the right values"
+    - "module-level code: only the text of changed functions, classes and interfaces is read"
+    - "whether a match is new: the base revision is not compared, so an old match in changed code is reported too"
+    - "files the profile excludes, and functions where the change only deletes lines"
 
 inputs:
   repo: { mode: single, type: string }

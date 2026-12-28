@@ -2,6 +2,16 @@
 # Queue, span, guard and excluded-path patterns are profile data.
 schemaVersion: "1"
 name: webhook-and-queue-idempotency-lifecycle
+scope:
+  checks:
+    - "changed files that contain a profile-listed queue lookup and queue add but no profile-listed job id or deduplication delete"
+    - "changed files that contain a profile-listed manual span start and span end but no profile-listed finally or catch"
+  doesNotCheck:
+    - "webhook handling itself: duplicate deliveries, replays, acknowledgement order and signatures"
+    - "whether the job id is stable, or belongs to the matched queue call: its text anywhere in the file is enough"
+    - "spans that are never ended, and paths that skip the end of a span when the file has any finally or catch"
+    - "whether a match is new: the base revision is not compared, so an old match in changed files is reported too"
+    - "files the profile excludes, and files where the change only deletes lines"
 
 inputs:
   repo: { mode: single, type: string }

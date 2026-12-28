@@ -6,6 +6,15 @@
 
 schemaVersion: "1"
 name: parallel-adapter-failure-isolation
+scope:
+  checks:
+    - "profile-listed sibling adapter files where no failing profile-listed item operation is isolated, while another adapter of the same group isolates one (Promise.allSettled in the file, or a catch around the call that swallows the error or tests for a profile-listed fatal class)"
+  doesNotCheck:
+    - "an adapter that isolates one item operation and not another: one isolated call is enough for the file"
+    - "groups in which no adapter isolates the failure: all of them are reported clean"
+    - "adapters and item operations the profile does not list, and calls in module-level code"
+    - "whether an isolated failure is logged or handled correctly"
+    - "whether the change caused the difference: every listed adapter of the head revision is read, changed or not"
 
 inputs:
   repo: { mode: single, type: string }

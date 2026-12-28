@@ -31,6 +31,7 @@ export const OP_NAMES = [
   "Take",
   "SliceLines",
   "LineAnchor",
+  "NormalizeCode",
   "Join",
   "Flatten",
   "ContainsAny",

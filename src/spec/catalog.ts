@@ -54,6 +54,7 @@ export const IMPLEMENTED_NODE_TYPES = [
   "join",
   "group",
   "compare",
+  "match",
   "compose",
   "jev",
   "union",
@@ -66,6 +67,19 @@ export const CATALOG_ONLY_NODE_TYPES = ["aggregate", "switch"] as const;
 
 /** RFC §5.3 */
 export type ExecutionMode = "single" | "per-item" | "collection";
+
+/** `match`: how a site is recognised in both revisions. */
+export interface MatchConfig {
+  /** The code of the site, as a list. With a `null` in it the site is like no other. */
+  key: CheckedOperand;
+  file: CheckedOperand;
+  /** `null` when it has none. */
+  line: CheckedOperand;
+  /** The function it is in, named alike in both revisions. */
+  method: CheckedOperand;
+  /** Unordered list that differs only between different sites; ignored with a `null` in it. */
+  facts?: CheckedOperand;
+}
 
 /** A load-checked operand with its source and the tree used for inference and execution. */
 export interface CheckedOperand {
@@ -123,6 +137,7 @@ export type TypedConfig =
   | { type: "join"; config: { leftKey: CheckedOperand; rightKey: CheckedOperand } }
   | { type: "group"; config: { key: CheckedOperand } }
   | { type: "compare"; config: { leftKey: CheckedOperand; rightKey: CheckedOperand } }
+  | { type: "match"; config: MatchConfig }
   | { type: "compose"; config: FieldsConfig }
   | { type: "jev"; config: JevConfig }
   | { type: "union"; config: { inputs: string[] } }
@@ -337,6 +352,15 @@ export function parseNodeConfig(
       const rightKey = r.operand(config, "rightKey", { singleInputs: [] });
       if (leftKey === undefined || rightKey === undefined) return undefined;
       return { type, config: { leftKey, rightKey } };
+    }
+    case "match": {
+      if (!r.keys(config, ["key", "file", "line", "method", "facts"])) return undefined;
+      const read = (name: string): CheckedOperand | undefined => r.operand(config, name, { singleInputs: [] });
+      const [key, file, line, method] = [read("key"), read("file"), read("line"), read("method")];
+      const hasFacts = config.facts !== undefined;
+      const facts = hasFacts ? read("facts") : undefined;
+      if (key === undefined || file === undefined || line === undefined || method === undefined || (hasFacts && facts === undefined)) return undefined;
+      return { type, config: { key, file, line, method, ...(facts === undefined ? {} : { facts }) } };
     }
     case "group": {
       if (!r.keys(config, ["key"])) return undefined;
@@ -609,6 +633,7 @@ export function executionMode(typed: TypedConfig): ExecutionMode {
     case "join":
     case "group":
     case "compare":
+    case "match":
     case "union":
     case "output":
       return "collection";
@@ -653,6 +678,8 @@ export function inputPorts(typed: TypedConfig): InputPortContract[] {
     case "join":
     case "compare":
       return [ANY_ITEMS("left"), ANY_ITEMS("right")];
+    case "match":
+      return [ANY_ITEMS("head"), ANY_ITEMS("base"), { name: "diff", mode: "single", type: named("Diff"), required: true }];
     case "jev":
       return [ANY_ITEMS("states")];
     case "union":
@@ -741,6 +768,7 @@ function inferOpType(op: OpName, operands: OperandNode[], env: OperandEnv): Valu
       return arrayOf(elementOf(elementOf(operandType(0))));
     case "LineAnchor":
     case "MatchFirst":
+    case "NormalizeCode":
       return anyOf([STRING, NULL]);
     default:
       return BOOLEAN;
@@ -857,6 +885,24 @@ export function outputPorts(
       const item = inputType("items");
       const key = inferOperand(typed.config.key.tree, { item, input: inputType }).type;
       return [{ name: "groups", mode: "items", type: objectOf([["key", key], ["members", arrayOf(snapshotOf(item))]]) }];
+    }
+    case "match": {
+      const expected = { key: arrayOf(UNKNOWN), facts: arrayOf(UNKNOWN), file: STRING, method: STRING, line: anyOf([NUMBER, NULL]) };
+      for (const name of ["key", "facts", "file", "method", "line"] as const) {
+        const operand = typed.config[name];
+        if (operand === undefined) continue;
+        for (const port of ["head", "base"]) {
+          const type = inferOperand(operand.tree, { item: inputType(port), input: inputType }).type;
+          if (!isAssignable(type, expected[name])) {
+            report(`config.${name}`, `'${name}' of '${port}' must be ${typeToString(expected[name])}, but its type is ${typeToString(type)}`);
+          }
+        }
+      }
+      return [{
+        name: "matches",
+        mode: "items",
+        type: objectOf([["head", inputType("head")], ["state", STRING], ["bases", NUMBER]], [["base", inputType("base")]]),
+      }];
     }
     case "compare": {
       const base = inputType("left");

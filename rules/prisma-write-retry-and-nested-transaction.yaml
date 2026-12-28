@@ -2,6 +2,16 @@
 # Wrapper names, write patterns, transaction patterns and excluded paths are profile data.
 schemaVersion: "1"
 name: prisma-write-retry-and-nested-transaction
+scope:
+  checks:
+    - "profile-listed connection-retry calls in changed code whose text contains a profile-listed write pattern"
+    - "profile-listed transaction calls in changed code whose text contains a profile-listed nested-transaction pattern"
+  doesNotCheck:
+    - "writes and nested transactions inside functions that the callback calls"
+    - "retry and transaction calls in functions the change does not touch"
+    - "writes that need a retry but have none"
+    - "whether a match is new: the base revision is not compared, so an old match in changed code is reported too"
+    - "files the profile excludes, and files where the change only deletes lines"
 
 inputs:
   repo: { mode: single, type: string }
@@ -73,7 +83,7 @@ nodes:
     config:
       fields:
         file: { field: [ source, file ] }
-        nodeId: { field: [ id ] }
+        nodeId: { field: [ nodeId ] }
         method: { field: [ fields ] }
         lineStart: { field: [ fields, lineStart ] }
         lineEnd: { field: [ fields, lineEnd ] }
@@ -85,6 +95,31 @@ nodes:
         pf: { object: {} }
   - { id: headGroups, type: group, config: { key: { field: [ file ] } } }
 
+  # Joern names a callback argument `<lambda>N` and cuts code at 1000 characters, so callbacks are also read from their own source, changed or not.
+  - id: fileMethods
+    type: query
+    config:
+      op: select
+      label: METHOD
+      inDiffFiles: true
+      diffSide: head
+      where: { op: All, operands: [ { op: Exists, operands: [ { node: [ source, file ] } ] }, { op: Exists, operands: [ { node: [ fields, name ] } ] }, { op: NotEquals, operands: [ { node: [ fields, name ] }, { literal: ":program" } ] } ] }
+  - { id: sourcesByFile, type: group, config: { key: { field: [ source, file ] } } }
+  - { id: groupsWithSources, type: join, config: { leftKey: { field: [ key ] }, rightKey: { field: [ key ] } } }
+  - id: fileGroups
+    type: compose
+    config:
+      fields:
+        key: { field: [ left, key ] }
+        members: { field: [ left, members ] }
+        sources:
+          map:
+            over: { op: Coalesce, operands: [ { field: [ right, members ] }, { literal: [] } ] }
+            to:
+              object:
+                nodeId: { elem: [ value, nodeId ] }
+                inner: { op: RegexReplace, operands: [ { op: RegexReplace, operands: [ { op: Coalesce, operands: [ { elem: [ value, fields, sourceCode ] }, { literal: "" } ] }, { literal: "^[^\\n]*\\n?" }, { literal: "" } ] }, { literal: "\\n?[^\\n]*$" }, { literal: "" } ] }
+                edges: { op: RegexReplace, operands: [ { op: Coalesce, operands: [ { elem: [ value, fields, sourceCode ] }, { literal: "" } ] }, { literal: "^([^\\n]*)\\n[\\s\\S]*\\n([^\\n]*)$" }, { literal: "$1\n$2" } ] }
   - id: headFacts0
     type: compose
     config:
@@ -92,6 +127,7 @@ nodes:
       fields:
         file: { field: [ key ] }
         methods: { map: { over: { field: [ members ] }, to: { elem: [ value ] } } }
+        sources: { field: [ sources ] }
         allCallRows:
           op: Flatten
           operands:
@@ -168,12 +204,71 @@ nodes:
             to:
               object:
                 callName: { op: Coalesce, operands: [ { elem: [ callName ] }, { literal: "" } ] }
+                # Only the lines between the first and the last of a callback hold nothing but the callback.
                 code:
                   op: RegexReplace
                   operands:
-                    - { op: Coalesce, operands: [ { elem: [ code ] }, { elem: [ arguments, 0, code ] }, { literal: "" } ] }
+                    - op: Join
+                      operands:
+                        - array:
+                            - { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] }
+                            - { op: Join, operands: [ { map: { over: { op: Coalesce, operands: [ { elem: [ arguments ] }, { literal: [] } ] }, to: { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] } } }, { literal: "\n" } ] }
+                            - op: Join
+                              operands:
+                                - map:
+                                    over:
+                                      map:
+                                        over: { op: Coalesce, operands: [ { elem: [ arguments ] }, { literal: [] } ] }
+                                        to:
+                                          op: Coalesce
+                                          operands:
+                                            - { op: Find, operands: [ { field: [ sources ] }, { literal: nodeId }, { op: Coalesce, operands: [ { elem: [ callbackMethodId ] }, { literal: "" } ] } ] }
+                                            - { object: { inner: { literal: "" }, edges: { literal: "" } } }
+                                    to: { elem: [ inner ] }
+                                - { literal: "\n" }
+                        - { literal: "\n" }
                     - { literal: "//[^\\n]*|/\\*[\\s\\S]*?\\*/" }
                     - { literal: "" }
+                # A cut call is unsure if a function in it was not read, or if the match shares a line with code around the callback.
+                unsure:
+                  op: All
+                  operands:
+                    - { op: NotEquals, operands: [ { op: RegexReplace, operands: [ { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] }, { literal: "^[\\s\\S]{1000}" }, { literal: "" } ] }, { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] } ] }
+                    - op: Any
+                      operands:
+                        - op: ContainsAny
+                          operands:
+                            - op: RegexReplace
+                              operands:
+                                - op: Join
+                                  operands:
+                                    - map:
+                                        over:
+                                          map:
+                                            over: { op: Coalesce, operands: [ { elem: [ arguments ] }, { literal: [] } ] }
+                                            to:
+                                              op: Coalesce
+                                              operands:
+                                                - { op: Find, operands: [ { field: [ sources ] }, { literal: nodeId }, { op: Coalesce, operands: [ { elem: [ callbackMethodId ] }, { literal: "" } ] } ] }
+                                                - { object: { inner: { literal: "" }, edges: { literal: "" } } }
+                                        to: { elem: [ edges ] }
+                                    - { literal: "\n" }
+                                - { literal: "//[^\\n]*|/\\*[\\s\\S]*?\\*/" }
+                                - { literal: "" }
+                            - { field: [ pf, prismaWritePatterns ] }
+                        - op: In
+                          operands:
+                            - { literal: true }
+                            - map:
+                                over: { op: Coalesce, operands: [ { elem: [ arguments ] }, { literal: [] } ] }
+                                to:
+                                  op: All
+                                  operands:
+                                    - { op: Not, operands: [ { op: In, operands: [ { op: Coalesce, operands: [ { elem: [ callbackMethodId ] }, { literal: "" } ] }, { map: { over: { field: [ sources ] }, to: { elem: [ nodeId ] } } } ] } ] }
+                                    - op: Any
+                                      operands:
+                                        - { op: Contains, operands: [ { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] }, { literal: "<lambda>" } ] }
+                                        - { op: NotEquals, operands: [ { op: RegexReplace, operands: [ { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] }, { literal: "^[\\s\\S]{1000}" }, { literal: "" } ] }, { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] } ] }
         transactionCallRows:
           map:
             over:
@@ -183,19 +278,71 @@ nodes:
             to:
               object:
                 callName: { op: Coalesce, operands: [ { elem: [ callName ] }, { literal: "" } ] }
+                # Only the lines between the first and the last of a callback hold nothing but the callback.
                 code:
                   op: RegexReplace
                   operands:
-                    - op: Coalesce
+                    - op: Join
                       operands:
-                        - { elem: [ arguments, 0, code ] }
-                        - op: RegexReplace
-                          operands:
-                            - { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] }
-                            - { literal: "^[\\s\\S]*?\\$transaction\\s*\\(" }
-                            - { literal: "" }
+                        - array:
+                            - { op: RegexReplace, operands: [ { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] }, { literal: "^[\\s\\S]*?\\$transaction\\s*\\(" }, { literal: "" } ] }
+                            - { op: Join, operands: [ { map: { over: { op: Coalesce, operands: [ { elem: [ arguments ] }, { literal: [] } ] }, to: { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] } } }, { literal: "\n" } ] }
+                            - op: Join
+                              operands:
+                                - map:
+                                    over:
+                                      map:
+                                        over: { op: Coalesce, operands: [ { elem: [ arguments ] }, { literal: [] } ] }
+                                        to:
+                                          op: Coalesce
+                                          operands:
+                                            - { op: Find, operands: [ { field: [ sources ] }, { literal: nodeId }, { op: Coalesce, operands: [ { elem: [ callbackMethodId ] }, { literal: "" } ] } ] }
+                                            - { object: { inner: { literal: "" }, edges: { literal: "" } } }
+                                    to: { elem: [ inner ] }
+                                - { literal: "\n" }
+                        - { literal: "\n" }
                     - { literal: "//[^\\n]*|/\\*[\\s\\S]*?\\*/" }
                     - { literal: "" }
+                # A cut call is unsure if a function in it was not read, or if the match shares a line with code around the callback.
+                unsure:
+                  op: All
+                  operands:
+                    - { op: NotEquals, operands: [ { op: RegexReplace, operands: [ { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] }, { literal: "^[\\s\\S]{1000}" }, { literal: "" } ] }, { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] } ] }
+                    - op: Any
+                      operands:
+                        - op: ContainsAny
+                          operands:
+                            - op: RegexReplace
+                              operands:
+                                - op: Join
+                                  operands:
+                                    - map:
+                                        over:
+                                          map:
+                                            over: { op: Coalesce, operands: [ { elem: [ arguments ] }, { literal: [] } ] }
+                                            to:
+                                              op: Coalesce
+                                              operands:
+                                                - { op: Find, operands: [ { field: [ sources ] }, { literal: nodeId }, { op: Coalesce, operands: [ { elem: [ callbackMethodId ] }, { literal: "" } ] } ] }
+                                                - { object: { inner: { literal: "" }, edges: { literal: "" } } }
+                                        to: { op: RegexReplace, operands: [ { elem: [ edges ] }, { literal: "^[^\\n]*?\\$transaction\\s*\\(" }, { literal: "" } ] }
+                                    - { literal: "\n" }
+                                - { literal: "//[^\\n]*|/\\*[\\s\\S]*?\\*/" }
+                                - { literal: "" }
+                            - { field: [ pf, nestedTransactionPatterns ] }
+                        - op: In
+                          operands:
+                            - { literal: true }
+                            - map:
+                                over: { op: Coalesce, operands: [ { elem: [ arguments ] }, { literal: [] } ] }
+                                to:
+                                  op: All
+                                  operands:
+                                    - { op: Not, operands: [ { op: In, operands: [ { op: Coalesce, operands: [ { elem: [ callbackMethodId ] }, { literal: "" } ] }, { map: { over: { field: [ sources ] }, to: { elem: [ nodeId ] } } } ] } ] }
+                                    - op: Any
+                                      operands:
+                                        - { op: Contains, operands: [ { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] }, { literal: "<lambda>" } ] }
+                                        - { op: NotEquals, operands: [ { op: RegexReplace, operands: [ { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] }, { literal: "^[\\s\\S]{1000}" }, { literal: "" } ] }, { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] } ] }
         hasRetryWrapperCall:
           op: In
           operands:
@@ -256,6 +403,7 @@ nodes:
                         to: { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] }
                     - { literal: "\n" }
                 - { field: [ pf, nestedTransactionPatterns ] }
+        unsure: { op: In, operands: [ { literal: true }, { map: { over: { op: Concat, operands: [ { field: [ retryCallRows ] }, { field: [ transactionCallRows ] } ] }, to: { elem: [ unsure ] } } } ] }
         clean:
           op: Not
           operands:
@@ -309,7 +457,7 @@ nodes:
               operands:
                 - { op: Exists, operands: [ { field: [ excludedIds, 0 ] } ] }
                 - { literal: excluded }
-                - { op: If, operands: [ { field: [ clean ] }, { literal: clean }, { literal: finding } ] }
+                - { op: If, operands: [ { op: Not, operands: [ { field: [ clean ] } ] }, { literal: finding }, { op: If, operands: [ { field: [ unsure ] }, { literal: uncertain }, { literal: clean } ] } ] }
             evidence:
               array:
                 - object:
@@ -339,7 +487,13 @@ edges:
   - { from: headGraph.graph, to: headMethods.graph }
   - { from: headMethods.nodes, to: headRows.items }
   - { from: headRows.states, to: headGroups.items }
-  - { from: headGroups.groups, to: headFacts0.items }
+  - { from: headGraph.graph, to: fileMethods.graph }
+  - { from: diff.diff, to: fileMethods.diff }
+  - { from: fileMethods.nodes, to: sourcesByFile.items }
+  - { from: headGroups.groups, to: groupsWithSources.left }
+  - { from: sourcesByFile.groups, to: groupsWithSources.right }
+  - { from: groupsWithSources.leftJoined, to: fileGroups.items }
+  - { from: fileGroups.states, to: headFacts0.items }
   - { from: matchers.value, to: headFacts0.matchers }
   - { from: headFacts0.states, to: headFacts.items }
   - { from: headFacts.states, to: headCandidates.items }

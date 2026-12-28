@@ -2,6 +2,17 @@
 # are supplied by the profile; this graph contains only language-level shapes.
 schemaVersion: "1"
 name: prisma-tenant-isolation-and-upsert
+scope:
+  checks:
+    - "changed profile-listed unique lookups by one bare id, in a function that takes that id and a tenant field as parameters but neither compares the tenant field nor calls a profile-listed scoping helper"
+    - "changed profile-listed unique lookups and upserts whose where argument shows no tenant field, in a function that neither compares a tenant field nor calls a profile-listed scoping helper (uncertain)"
+  doesNotCheck:
+    - "whether the compared tenant field belongs to the looked-up record: any such comparison in the function is enough"
+    - "queries the profile does not list as a unique lookup or upsert, for example list queries, updates, deletes and raw SQL"
+    - "whether the tenant value belongs to the caller"
+    - "the create and update payloads of an upsert, and whether it is idempotent"
+    - "receivers the profile does not list, models it exempts, and queries in module-level code"
+    - "queries on lines the change does not touch, and files the profile excludes"
 
 inputs:
   repo: { mode: single, type: string }

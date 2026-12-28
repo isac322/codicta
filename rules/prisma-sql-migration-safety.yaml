@@ -1,6 +1,16 @@
 # Diff-scoped Prisma SQL migration safety checks.
 schemaVersion: "1"
 name: prisma-sql-migration-safety
+scope:
+  checks:
+    - "changed SQL files in a migrations directory that contain a profile-listed concurrent-index statement with IF NOT EXISTS"
+    - "changed SQL files in a migrations directory that contain a profile-listed destructive statement, unless the file has a codicta-allow-destructive comment or the profile lists it as reviewed"
+  doesNotCheck:
+    - "destructive statements the profile does not list"
+    - "locking or slow steps, for example an index built without CONCURRENTLY, a new NOT NULL column, a type change or a backfill"
+    - "whether an approved destructive statement is safe"
+    - "whether a match is new: the base revision is not compared, so an old match in a changed file is reported too"
+    - "files the profile excludes, and files where the change only deletes lines"
 
 inputs:
   repo: { mode: single, type: string }

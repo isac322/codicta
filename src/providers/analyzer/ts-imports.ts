@@ -1,6 +1,186 @@
-import { parseSync } from "oxc-parser";
+import * as path from "node:path";
+import {
+  parseSync, Visitor,
+  type Argument, type AssignmentTargetMaybeDefault, type BindingPattern, type CallExpression, type EcmaScriptModule, type Expression, type MemberExpression, type Program, type StaticExportEntry,
+} from "oxc-parser";
+import type { ModuleImportFields } from "../../spec/types";
 import type { ExportedNode } from "./export-schema";
 import { isRuntimeSource, TsModulePaths, type TsImportConfig } from "./ts-module-paths";
+
+/** Label of the records that `moduleImports` describes. */
+export const MODULE_IMPORT = "MODULE_IMPORT";
+
+type ImportNames = ModuleImportFields["names"];
+
+/** A module loaded by an expression, or by an `export {} from "x"`, which has no export entry. */
+interface ModuleLoad {
+  start: number;
+  end: number;
+  kind: "static" | "side-effect" | "dynamic";
+  /** Undefined if the path is computed. */
+  specifier: string | undefined;
+  typeOnly: boolean;
+  names: ImportNames;
+}
+
+interface ParsedModule {
+  module: EcmaScriptModule;
+  loads: readonly ModuleLoad[];
+  valid: boolean;
+}
+
+/** Import and export syntax of source files, parsed on first use and shared by all readers. */
+export class ModuleSyntax {
+  private readonly parsed = new Map<string, ParsedModule>();
+
+  of(file: string, text: string): ParsedModule {
+    let syntax = this.parsed.get(file);
+    if (syntax === undefined) {
+      const result = parseSync(file, text, { lang: file.endsWith(".js") ? "jsx" : undefined });
+      const { module, errors } = result;
+      // The tree is costly to read, and few files have such a load.
+      const loads = module.dynamicImports.length > 0 || /\brequire\b|\bexport\s*\{\s*\}\s*from\b/.test(text) ? moduleLoads(result.program) : [];
+      this.parsed.set(file, syntax = { module, loads, valid: errors.length === 0 });
+    }
+    return syntax;
+  }
+}
+
+/** The expression inside parentheses and type annotations. */
+function unwrapped(node: Expression): Expression {
+  switch (node.type) {
+    case "ParenthesizedExpression":
+    case "TSAsExpression":
+    case "TSSatisfiesExpression":
+    case "TSNonNullExpression":
+    case "ChainExpression":
+      return unwrapped(node.expression);
+    default:
+      return node;
+  }
+}
+
+function constantText(node: Argument | undefined): string | undefined {
+  if (node === undefined || node.type === "SpreadElement") return undefined;
+  const value = unwrapped(node);
+  if (value.type === "Literal") return typeof value.value === "string" ? value.value : undefined;
+  return value.type === "TemplateLiteral" && value.expressions.length === 0 ? value.quasis[0]?.value.cooked ?? undefined : undefined;
+}
+
+function isRequire(node: Expression): node is CallExpression {
+  if (node.type !== "CallExpression") return false;
+  const { callee } = node;
+  if (callee.type === "MemberExpression") return callee.object.type === "Identifier" && callee.object.name === "module" && memberName(callee) === "require";
+  return callee.type === "Identifier" && callee.name === "require";
+}
+
+function memberName(node: MemberExpression): string {
+  if (!node.computed) return node.property.name;
+  return node.property.type === "Literal" && typeof node.property.value === "string" ? node.property.value : "*";
+}
+
+/** Names that `target` binds to `imported`, which is a part of the module if `isPart`. */
+function boundNames(target: BindingPattern | AssignmentTargetMaybeDefault, imported: string, isPart: boolean): ImportNames {
+  if (target.type === "Identifier") return [{ imported, local: target.name, typeOnly: false }];
+  if (target.type === "AssignmentPattern") return boundNames(target.left, imported, isPart);
+  if (target.type !== "ObjectPattern") return [];
+  return target.properties.flatMap((property) => {
+    if (property.type === "RestElement") return boundNames(property.argument, imported, isPart);
+    const { key } = property;
+    const name = isPart ? imported : key.type === "Identifier" && !property.computed ? key.name : key.type === "Literal" && typeof key.value === "string" ? key.value : "*";
+    const names = boundNames(property.value, name, true);
+    return names.length > 0 ? names : [{ imported: name, local: name, typeOnly: false }];
+  });
+}
+
+/** Dynamic imports, `require` calls and empty re-exports of a module. */
+function moduleLoads(program: Program): ModuleLoad[] {
+  const loads: ModuleLoad[] = [];
+  /** Statement start and names of `require` calls whose result is bound. */
+  const bound = new Map<number, { start: number; names: ImportNames }>();
+  const bind = (start: number, target: BindingPattern | AssignmentTargetMaybeDefault, value: Expression | null): void => {
+    let node = value === null ? undefined : unwrapped(value);
+    let part: string | undefined;
+    while (node?.type === "MemberExpression") {
+      part = memberName(node);
+      node = unwrapped(node.object);
+    }
+    if (node !== undefined && isRequire(node)) bound.set(node.start, { start, names: boundNames(target, part ?? "*", part !== undefined) });
+  };
+  new Visitor({
+    VariableDeclarator: (node) => bind(node.start, node.id, node.init),
+    AssignmentExpression: (node) => bind(node.start, node.left, node.right),
+    CallExpression(node) {
+      if (!isRequire(node)) return;
+      const { start, names } = bound.get(node.start) ?? { start: node.start, names: [] };
+      loads.push({ start, end: node.end, kind: names.length > 0 ? "static" : "side-effect", specifier: constantText(node.arguments[0]), typeOnly: false, names });
+    },
+    ImportExpression(node) {
+      loads.push({ start: node.start, end: node.end, kind: "dynamic", specifier: constantText(node.source), typeOnly: false, names: [] });
+    },
+    TSImportEqualsDeclaration({ start, end, id, moduleReference, importKind }) {
+      if (moduleReference.type !== "TSExternalModuleReference") return;
+      const typeOnly = importKind === "type";
+      loads.push({ start, end, kind: "static", specifier: moduleReference.expression.value, typeOnly, names: [{ imported: "*", local: id.name, typeOnly }] });
+    },
+    ExportNamedDeclaration({ start, end, source, specifiers, exportKind }) {
+      if (source === null || specifiers.length > 0) return;
+      loads.push({ start, end, kind: "side-effect", specifier: source.value, typeOnly: exportKind === "type", names: [] });
+    },
+  }).visit(program);
+  return loads;
+}
+
+export interface ModuleImport extends ModuleImportFields {
+  /** Character offsets of the statement; `end` is exclusive. */
+  start: number;
+  end: number;
+}
+
+/** Lexical target of `specifier` in `file`; see `ModuleImportFields.target`. */
+export function importTarget(file: string, specifier: string): string {
+  return /^\.\.?(?:\/|$)/.test(specifier) ? path.posix.join(path.posix.dirname(file), specifier).replace(/\.[cm]?[jt]sx?$/, "") : specifier;
+}
+
+function exportedName({ importName }: StaticExportEntry): string | undefined {
+  if (importName.kind === "All" || importName.kind === "AllButDefault") return "*";
+  return importName.name ?? undefined;
+}
+
+/** Everything one parsed module loads, in source order. */
+export function moduleImports(file: string, text: string, { module, loads }: ParsedModule): ModuleImport[] {
+  const out: ModuleImport[] = [];
+  const add = (span: { start: number; end: number }, request: { value: string; start: number; end: number }, kind: ModuleImport["kind"], names: ModuleImport["names"]): void => {
+    const code = `${text.slice(span.start, request.start)}"${request.value}"${text.slice(request.end, span.end)}`.replace(/\s+/g, " ").replace(/ ?;$/, "");
+    out.push({
+      start: span.start, end: span.end, kind, specifier: request.value, target: importTarget(file, request.value),
+      typeOnly: names.length === 0 ? /^\w+ type\b ?\{/.test(code) : names.every((name) => name.typeOnly), names, code,
+    });
+  };
+  for (const statement of module.staticImports) {
+    const names = statement.entries.map(({ importName, localName, isType }) => ({
+      imported: importName.kind === "Default" ? "default" : importName.name ?? "*", local: localName.value, typeOnly: isType,
+    }));
+    add(statement, statement.moduleRequest, names.length === 0 ? "side-effect" : "static", names);
+  }
+  const importStarts = new Set(module.staticImports.map(({ start }) => start));
+  for (const statement of module.staticExports) {
+    const request = statement.entries.find((entry) => entry.moduleRequest !== null)?.moduleRequest;
+    // `import { a } from "x"; export { a }` is listed here too, under the statement of the import.
+    if (request === null || request === undefined || importStarts.has(statement.start)) continue;
+    add(statement, request, "re-export", statement.entries.flatMap((entry) => {
+      const imported = exportedName(entry);
+      return imported === undefined ? [] : [{ imported, local: entry.exportName.name ?? imported, typeOnly: entry.isType }];
+    }));
+  }
+  for (const { specifier = "", ...load } of loads) {
+    const callee = load.kind === "dynamic" ? "import" : "require";
+    // An empty path is a computed one.
+    const code = specifier === "" || text.startsWith("export", load.start) ? text.slice(load.start, load.end).replace(/\s+/g, " ").replace(/ ?;$/, "") : `${callee}("${specifier}")`;
+    out.push({ ...load, specifier, target: importTarget(file, specifier), code });
+  }
+  return out.sort((a, b) => a.start - b.start);
+}
 
 interface ImportGraph {
   node(id: string): ExportedNode | undefined;
@@ -45,6 +225,7 @@ export class TsImportResolver {
     methods: readonly string[],
     imports: readonly string[],
     config: TsImportConfig | undefined,
+    private readonly syntax: ModuleSyntax,
   ) {
     for (const id of imports) {
       const node = graph.node(id);
@@ -220,7 +401,7 @@ export class TsImportResolver {
       return start === undefined ? undefined : start + node.columnNumber;
     };
     const statements = this.graph.children(body);
-    const { staticImports, staticExports } = parseSync(file, source.text, { lang: file.endsWith(".js") ? "jsx" : undefined }).module;
+    const { staticImports, staticExports } = this.syntax.of(file, source.text).module;
     const bindings = new Map<string, ImportBinding[]>();
     for (const { start, moduleRequest, entries } of staticImports) {
       const specifier = moduleRequest.value;

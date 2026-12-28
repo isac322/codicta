@@ -14,6 +14,7 @@ Each rule separates mechanics from project conventions:
 - Project profiles supply repository-specific layer mappings, package boundaries, allowed helpers, and exclusion patterns as plain YAML inputs (`rules/profiles/`), keeping rule graphs generic.
 - Scoped AI judgments ask bounded multiple-choice questions over prepared evidence states (`HttpJevProvider` or `CloudflareClefProvider`) rather than sending full files for open-ended review.
 - Missing context, truncated traversals, or low-confidence answers route to `uncertain` or `incomplete` outputs so gaps remain visible instead of silently passing.
+- A rule file states what it decides and what it leaves open (`scope`), so "no violation" is never read as "the whole convention holds".
 
 ## Repository layout
 
@@ -145,6 +146,14 @@ Go VTA can be expensive on large projects. `vtaCandidateIds` lists possible targ
 
 The disk cache stores raw Joern exports, not Go or Python call evidence. An index rebuilt from disk runs the configured resolver again. Exports produced after dependency preparation use separate cache keys from exports produced without it.
 
+JavaScript and TypeScript graphs also have `MODULE_IMPORT` records, one per import statement, re-export, dynamic import, or `require` call:
+
+```yaml
+- { id: imports, type: query, config: { op: select, label: MODULE_IMPORT, inDiffFiles: true, diffSide: head } }
+```
+
+Their fields are `kind`, `specifier`, `target`, `typeOnly`, `names`, and `code`; see `ModuleImportFields` in the SDK types. `target` is the repository path of a relative specifier, not a resolved module. The select reads only the files it asks for, so it needs `inDiffFiles` or `intersectsDiff`. A file with a syntax error, or one that is missing from the graph, gives one record of kind `unknown`; report it as not judged. For other languages the select fails.
+
 Use `new ArtifactAnalyzerProvider()` in place of `JoernAnalyzerProvider` for rules whose `analyzer.build` nodes use `includeFiles` without a `language` (such as Terraform, Kubernetes, workflow, SQL migration, or Prisma schema rules); `ArtifactAnalyzerProvider` does not spawn Joern or a JVM, and `checkCodictaEnvironment({ requireJoern: false })` verifies that `git` is ready.
 
 Use `listBuiltinRules()` and `getBuiltinRulesDir()` to discover or load rules bundled in `rules/`.
@@ -194,6 +203,25 @@ CODICTA_PREBUILD_DIR=/var/cache/codicta JOERN_HOME=/path/to/joern \
 bun scripts/prebuild.ts --dir /path/to/checkout --revision <default-branch-sha>
 ```
 
+Report a rule by its scope, not by its name. A rule file states the scope in a header, which is `spec.scope` in the SDK:
+
+```yaml
+scope:
+  checks: # completes "no violation of: ..."
+    - "changed files that contain a profile-listed raw-SQL call and no profile-listed guard"
+  doesNotCheck: # completes "not checked: ..."
+    - "whether the guard covers the matched query"
+```
+
+If the header is present, both lists need at least one entry. A check that depends on profile patterns finds nothing when the profile lists none.
+
+Each entry of `rules` in the summary has:
+
+- `scope`: `{ "stated": true, "checks": [...], "doesNotCheck": [...] }`, or `{ "stated": false }` for a rule file without the header. Never report the latter as fully covered.
+- `evaluation`: `evaluated` if at least one site got a verdict, `noCandidates` if the change contains no site for the rule, or `notEvaluated` if no site got a verdict and some may have been missed. Only `evaluated` supports "no violation of".
+- `unreadFiles`: selected JavaScript and TypeScript files that are missing from the code graph or have a syntax error. The rule says nothing about them, even if it evaluated other files, so they also count as `incomplete`.
+- `counts.candidates` and `counts.evaluated`: the sites the rule selected and the sites that got a verdict. Whatever `evaluation` says, `counts.incomplete` above zero means that parts of the change, such as deleted code, were not judged.
+
 ### Inspect artifacts with the review viewer
 
 ```sh
@@ -202,6 +230,35 @@ bun run review:viewer -- --artifacts /path/to/artifacts
 ```
 
 See [scripts/review-viewer/README.md](scripts/review-viewer/README.md) for the expected `index.json` contract, HTTP endpoints, and UI details.
+
+## Recognise code that only moved
+
+A change that moves old code makes it look new. The `match` node tells a rule which sites have the same code as a place of the base revision:
+
+```yaml
+- id: origins
+  type: match            # input ports: head, base (items) and diff (git.diff)
+  config:
+    key: { array: [ { op: NormalizeCode, operands: [ { field: [ code ] }, { field: [ file ] } ] } ] }
+    file: { field: [ file ] }
+    line: { field: [ line ] }        # a number, or null
+    method: { field: [ method ] }    # the function, named alike in both revisions
+    facts: { field: [ work ] }       # optional
+```
+
+Each head site becomes one item of the `matches` port: `head`, `state`, `bases` (the number of base sites it may come from) and `base` when there is exactly one.
+
+| `state` | Meaning |
+|---|---|
+| `kept` | The base has this `key` on the same unchanged line, or in the same method of the same file |
+| `moved` | A base site with this `key` left its place in another method or file |
+| `new` | The base has no such site, or every one of them is still in its place, so this is a copy |
+
+`key` is a list. With a `null` in it, the site is like no other. `facts` is an unordered list; when it is fully known on both sides and differs, the two sites are different. Give `match` every site of the changed files on both sides, not only the sites you judge. Otherwise a base site that never moved looks gone, and a copy of it looks moved.
+
+`moved` says that the same code existed, not that it still does the same: a limit, a lock, an import or a helper around it may have changed. The bundled rules therefore never clear such a finding. They report it as `uncertain` with `reasonCode: moved` (or `kept`, where the rule cannot compare a site of the same function), `baseSite` (file and line, for a single candidate) and `baseSites` (the number of candidates).
+
+`NormalizeCode(code, file)` returns a text that is equal for equal programs. For JavaScript and TypeScript files, layout, comments, quote style, redundant parentheses and trailing commas do not count, while the contents of strings, templates and regular expressions do. Code of other languages, or code that does not parse, is compared exactly. It returns `null` for code the analyzer shortened.
 
 ## Contributing
 

@@ -1,6 +1,20 @@
-# Generic client-side tRPC mutation orchestration boundary guard.
+# Generic guard against server data access in client UI files.
 schemaVersion: "1"
 name: trpc-client-router-boundary-guard
+scope:
+  checks:
+    - "new runtime imports in the profile's client UI paths that match a data-layer import the profile forbids (static, side-effect, re-exported and dynamic imports, `require` calls)"
+    - "changed files in the profile's client UI paths that contain a server-action directive the profile forbids"
+  doesNotCheck:
+    - "type-only imports, unless the profile counts them"
+    - "dynamic imports and `require` calls whose path is computed, and `require` functions under another name"
+    - "an import that becomes active because the change only deletes the comment marks around it"
+    - "an import the file already had at the base, also after it moved within the file or the file was renamed"
+    - "how client code uses the routers, for example several mutations chained in the UI"
+    - "data-layer code reached through another module"
+    - "routers and other server code"
+    - "whether a server-action directive is new: the base revision is not compared for it"
+    - "files the profile excludes, and files where the change only deletes lines"
 
 inputs:
   repo: { mode: single, type: string }
@@ -40,12 +54,107 @@ nodes:
   - { id: head, type: input, config: { input: head } }
   - { id: profile, type: input, config: { input: profile } }
   - { id: matchers, type: input, config: { input: matchers } }
-  - { id: headTree, type: git.materialize, config: {} }
-  - { id: diff, type: git.diff, config: {} }
-  - { id: headGraph, type: analyzer.build, config: { provider: joern } }
-
+  - { id: headTree, type: "git.materialize", config: {} }
+  - { id: baseTree, type: "git.materialize", config: {} }
+  - { id: diff, type: "git.diff", config: {} }
+  - { id: headGraph, type: "analyzer.build", config: { provider: joern } }
+  - { id: baseGraph, type: "analyzer.build", config: { provider: joern } }
+  # Changed client UI files.
+  - id: fileScopes
+    type: compose
+    onError: route
+    config:
+      inputs: { matchers: single }
+      fields:
+        file: { field: [ path ] }
+        oldPath: { op: Coalesce, operands: [ { field: [ oldPath ] }, { field: [ path ] } ] }
+        hunks: { field: [ hunks ] }
+        excluded:
+          op: NotEquals
+          operands:
+            - op: Join
+              operands:
+                - map:
+                    over:
+                      filter:
+                        over: { input: matchers }
+                        where:
+                          op: All
+                          operands:
+                            - { op: Equals, operands: [ { elem: [ kind ] }, { literal: excluded } ] }
+                            - op: Any
+                              operands:
+                                - { op: Exists, operands: [ { elem: [ prefix ] } ] }
+                                - { op: Exists, operands: [ { elem: [ contains ] } ] }
+                                - { op: Exists, operands: [ { elem: [ suffix ] } ] }
+                                - { op: Exists, operands: [ { elem: [ exact ] } ] }
+                            - { op: If, operands: [ { op: Exists, operands: [ { elem: [ prefix ] } ] }, { op: StartsWith, operands: [ { field: [ path ] }, { elem: [ prefix ] } ] }, { literal: true } ] }
+                            - { op: If, operands: [ { op: Exists, operands: [ { elem: [ contains ] } ] }, { op: Contains, operands: [ { field: [ path ] }, { elem: [ contains ] } ] }, { literal: true } ] }
+                            - { op: If, operands: [ { op: Exists, operands: [ { elem: [ suffix ] } ] }, { op: EndsWith, operands: [ { field: [ path ] }, { elem: [ suffix ] } ] }, { literal: true } ] }
+                            - { op: If, operands: [ { op: Exists, operands: [ { elem: [ exact ] } ] }, { op: Equals, operands: [ { field: [ path ] }, { elem: [ exact ] } ] }, { literal: true } ] }
+                    to: { elem: [ id ] }
+                - { literal: " " }
+            - { literal: "" }
+        carried:
+          op: Any
+          operands:
+            - op: NotEquals
+              operands:
+                - op: Join
+                  operands:
+                    - map:
+                        over:
+                          filter:
+                            over: { input: matchers }
+                            where:
+                              op: All
+                              operands:
+                                - { op: Equals, operands: [ { elem: [ kind ] }, { literal: excluded } ] }
+                                - op: Any
+                                  operands:
+                                    - { op: Exists, operands: [ { elem: [ prefix ] } ] }
+                                    - { op: Exists, operands: [ { elem: [ contains ] } ] }
+                                    - { op: Exists, operands: [ { elem: [ suffix ] } ] }
+                                    - { op: Exists, operands: [ { elem: [ exact ] } ] }
+                                - { op: If, operands: [ { op: Exists, operands: [ { elem: [ prefix ] } ] }, { op: StartsWith, operands: [ { op: Coalesce, operands: [ { field: [ oldPath ] }, { field: [ path ] } ] }, { elem: [ prefix ] } ] }, { literal: true } ] }
+                                - { op: If, operands: [ { op: Exists, operands: [ { elem: [ contains ] } ] }, { op: Contains, operands: [ { op: Coalesce, operands: [ { field: [ oldPath ] }, { field: [ path ] } ] }, { elem: [ contains ] } ] }, { literal: true } ] }
+                                - { op: If, operands: [ { op: Exists, operands: [ { elem: [ suffix ] } ] }, { op: EndsWith, operands: [ { op: Coalesce, operands: [ { field: [ oldPath ] }, { field: [ path ] } ] }, { elem: [ suffix ] } ] }, { literal: true } ] }
+                                - { op: If, operands: [ { op: Exists, operands: [ { elem: [ exact ] } ] }, { op: Equals, operands: [ { op: Coalesce, operands: [ { field: [ oldPath ] }, { field: [ path ] } ] }, { elem: [ exact ] } ] }, { literal: true } ] }
+                        to: { elem: [ id ] }
+                    - { literal: " " }
+                - { literal: "" }
+            - op: Not
+              operands:
+                - op: ContainsAny
+                  operands:
+                    - { op: Coalesce, operands: [ { field: [ oldPath ] }, { field: [ path ] } ] }
+                    - map:
+                        over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: clientUiScope } ] }, { op: Exists, operands: [ { elem: [ prefix ] } ] } ] } } }
+                        to: { elem: [ prefix ] }
+        inScope:
+          op: ContainsAny
+          operands:
+            - { field: [ path ] }
+            - map:
+                over: { filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: clientUiScope } ] }, { op: Exists, operands: [ { elem: [ prefix ] } ] } ] } } }
+                to: { elem: [ prefix ] }
+        scope:
+          object:
+            imports:
+              map:
+                over:
+                  filter: { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: forbiddenClientDataImport } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] } }
+                to: { elem: [ pattern ] }
+            directives:
+              map:
+                over:
+                  filter:
+                    { over: { input: matchers }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: forbiddenServerActionDirective } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] } }
+                to: { elem: [ pattern ] }
+  - { id: scopedFiles, type: filter, onError: route, config: { where: { op: All, operands: [ { op: Not, operands: [ { field: [ excluded ] } ] }, { field: [ inScope ] } ] } } }
   - id: headMethods
     type: query
+    onError: route
     config:
       op: select
       label: METHOD
@@ -53,221 +162,304 @@ nodes:
       diffSide: head
       where:
         op: All
-        operands:
-          - { op: Exists, operands: [ { node: [ source, file ] } ] }
-          - { op: Exists, operands: [ { node: [ fields, isExternal ] } ] }
-          - { op: Equals, operands: [ { node: [ fields, isExternal ] }, { literal: false } ] }
-  - id: headRows
+        operands: [ { op: Exists, operands: [ { node: [ source, file ] } ] }, { op: Exists, operands: [ { node: [ fields, isExternal ] } ] }, { op: Equals, operands: [ { node: [ fields, isExternal ] }, { literal: false } ] } ]
+  - { id: methodsByFile, type: group, onError: route, config: { key: { field: [ source, file ] } } }
+  - { id: functionFiles, type: join, onError: route, config: { leftKey: { field: [ file ] }, rightKey: { field: [ key ] } } }
+  # The text of the module and of its changed functions.
+  - id: functionTexts
     type: compose
+    onError: route
     config:
       fields:
-        file: { field: [ source, file ] }
-        method: { field: [ fields ] }
-        lineStart: { field: [ source, lineStart ] }
-        lineEnd: { field: [ source, lineEnd ] }
-        code: { op: Coalesce, operands: [ { field: [ fields, sourceCode ] }, { field: [ fields, code ] }, { literal: "" } ] }
-        ownedCalls: { op: Coalesce, operands: [ { field: [ fields, ownedCalls ] }, { field: [ fields, calls ] }, { literal: [] } ] }
-        profile: { input: profile }
-  - { id: headGroups, type: group, config: { key: { field: [ file ] } } }
-
-  - id: headFacts0
-    type: compose
-    config:
-      inputs: { matchers: single }
-      fields:
-        file: { field: [ key ] }
-        profile: { field: [ members, 0, value, profile ] }
-        methods: { map: { over: { field: [ members ] }, to: { elem: [ value, method ] } } }
-        records: { map: { over: { field: [ members ] }, to: { elem: [ value ] } } }
-        fileSource:
+        file: { field: [ left, file ] }
+        source:
           op: Join
           operands:
-            - map:
-                over: { field: [ members ] }
-                to: { op: Coalesce, operands: [ { elem: [ value, sourceCode ] }, { elem: [ value, code ] }, { literal: "" } ] }
+            - map: { over: { field: [ right, members ] }, to: { op: Coalesce, operands: [ { elem: [ value, fields, sourceCode ] }, { elem: [ value, fields, ownedSourceCode ] }, { elem: [ value, fields, code ] }, { literal: "" } ] } }
             - { literal: "\n" }
-        pf:
-          object:
-            clientUiScopes:
-              map:
-                over:
-                  filter:
-                    over: { input: matchers }
-                    where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: clientUiScope } ] }, { op: Exists, operands: [ { elem: [ prefix ] } ] } ] }
-                to: { elem: [ prefix ] }
-            forbiddenClientDataImports:
-              map:
-                over:
-                  filter:
-                    over: { input: matchers }
-                    where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: forbiddenClientDataImport } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] }
-                to: { elem: [ pattern ] }
-            forbiddenServerActionDirectives:
-              map:
-                over:
-                  filter:
-                    over: { input: matchers }
-                    where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ kind ] }, { literal: forbiddenServerActionDirective } ] }, { op: Exists, operands: [ { elem: [ pattern ] } ] } ] }
-                to: { elem: [ pattern ] }
-        excludedIds:
+        # Where the directive stands: the functions with it, or else the module.
+        places:
           map:
             over:
               filter:
-                over: { input: matchers }
-                where:
-                  op: All
-                  operands:
-                    - { op: Equals, operands: [ { elem: [ kind ] }, { literal: excluded } ] }
-                    - { op: Any, operands: [ { op: Exists, operands: [ { elem: [ prefix ] } ] }, { op: Exists, operands: [ { elem: [ contains ] } ] }, { op: Exists, operands: [ { elem: [ suffix ] } ] }, { op: Exists, operands: [ { elem: [ exact ] } ] } ] }
-                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ prefix ] } ] }, { op: StartsWith, operands: [ { field: [ key ] }, { elem: [ prefix ] } ] }, { literal: true } ] }
-                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ contains ] } ] }, { op: Contains, operands: [ { field: [ key ] }, { elem: [ contains ] } ] }, { literal: true } ] }
-                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ suffix ] } ] }, { op: EndsWith, operands: [ { field: [ key ] }, { elem: [ suffix ] } ] }, { literal: true } ] }
-                    - { op: If, operands: [ { op: Exists, operands: [ { elem: [ exact ] } ] }, { op: Equals, operands: [ { field: [ key ] }, { elem: [ exact ] } ] }, { literal: true } ] }
-            to: { elem: [ id ] }
-  - id: headCandidates
-    type: filter
-    config:
-      where:
-        op: All
-        operands:
-          - { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ pf, clientUiScopes ] } ] }
-          - { op: Not, operands: [ { op: Exists, operands: [ { field: [ excludedIds, 0 ] } ] } ] }
-  - id: evaluated
+                over: { field: [ right, members ] }
+                where: { op: ContainsAny, operands: [ { op: RegexReplace, operands: [ { op: Coalesce, operands: [ { elem: [ value, fields, sourceCode ] }, { elem: [ value, fields, ownedSourceCode ] }, { elem: [ value, fields, code ] }, { literal: "" } ] }, { literal: "//[^\\n]*|/\\*[\\s\\S]*?\\*/" }, { literal: "" } ] }, { field: [ left, scope, directives ] } ] }
+            to: { object: { name: { elem: [ value, fields, name ] }, line: { elem: [ value, source, lineStart ] } } }
+  - id: functionPlaces
     type: compose
+    onError: route
     config:
       fields:
         file: { field: [ file ] }
-        profile: { field: [ profile ] }
-        pf: { field: [ pf ] }
-        methods: { field: [ methods ] }
-        records: { field: [ records ] }
-        excludedIds: { field: [ excludedIds ] }
-        fileSource: { field: [ fileSource ] }
-        commentFreeSource:
-          op: RegexReplace
-          operands:
-            - { field: [ fileSource ] }
-            - { literal: "//[^\\n]*|/\\*[\\s\\S]*?\\*/" }
-            - { literal: "" }
-        hasDirectDataBoundaryLeak:
-          op: ContainsAny
-          operands:
-            - op: RegexReplace
-              operands:
-                - { field: [ fileSource ] }
-                - { literal: "//[^\\n]*|/\\*[\\s\\S]*?\\*/" }
-                - { literal: "" }
-            - { field: [ pf, forbiddenClientDataImports ] }
-        hasDeprecatedUseServerAction:
-          op: ContainsAny
-          operands:
-            - op: RegexReplace
-              operands:
-                - { field: [ fileSource ] }
-                - { literal: "//[^\\n]*|/\\*[\\s\\S]*?\\*/" }
-                - { literal: "" }
-            - { field: [ pf, forbiddenServerActionDirectives ] }
-        isClientUiFile: { op: ContainsAny, operands: [ { field: [ file ] }, { field: [ pf, clientUiScopes ] } ] }
-        finding:
-          op: Any
-          operands:
-            - op: ContainsAny
-              operands:
-                - op: RegexReplace
-                  operands:
-                    - { field: [ fileSource ] }
-                    - { literal: "//[^\\n]*|/\\*[\\s\\S]*?\\*/" }
-                    - { literal: "" }
-                - { field: [ pf, forbiddenClientDataImports ] }
-            - op: ContainsAny
-              operands:
-                - op: RegexReplace
-                  operands:
-                    - { field: [ fileSource ] }
-                    - { literal: "//[^\\n]*|/\\*[\\s\\S]*?\\*/" }
-                    - { literal: "" }
-                - { field: [ pf, forbiddenServerActionDirectives ] }
-        clean:
-          op: Not
-          operands:
-            - op: Any
-              operands:
-                - op: ContainsAny
-                  operands:
-                    - op: RegexReplace
-                      operands:
-                        - { field: [ fileSource ] }
-                        - { literal: "//[^\\n]*|/\\*[\\s\\S]*?\\*/" }
-                        - { literal: "" }
-                    - { field: [ pf, forbiddenClientDataImports ] }
-                - op: ContainsAny
-                  operands:
-                    - op: RegexReplace
-                      operands:
-                        - { field: [ fileSource ] }
-                        - { literal: "//[^\\n]*|/\\*[\\s\\S]*?\\*/" }
-                        - { literal: "" }
-                    - { field: [ pf, forbiddenServerActionDirectives ] }
-  - id: reports
+        source: { field: [ source ] }
+        directive: { op: Exists, operands: [ { field: [ places, 0 ] } ] }
+        functions: { filter: { over: { field: [ places ] }, where: { op: NotEquals, operands: [ { elem: [ name ] }, { literal: ":program" } ] } } }
+        places: { field: [ places ] }
+  - id: functionReports
     type: compose
+    onError: route
     config:
       fields:
-        facts:
-          object:
-            file: { field: [ file ] }
-            isClientUiFile: { field: [ isClientUiFile ] }
-            hasDirectDataBoundaryLeak: { field: [ hasDirectDataBoundaryLeak ] }
-            hasDeprecatedUseServerAction: { field: [ hasDeprecatedUseServerAction ] }
-            clean: { field: [ clean ] }
+        facts: { object: { file: { field: [ file ] }, serverActionDirective: { field: [ directive ] } } }
         report:
           object:
             ruleId: { literal: trpc-client-router-boundary-guard }
             publicReasonCode: { literal: trpc-client-router-boundary-guard }
             file: { field: [ file ] }
-            lineStart: { field: [ records, 0, lineStart ] }
-            lineEnd: { field: [ records, 0, lineEnd ] }
+            lineStart: { op: Coalesce, operands: [ { field: [ functions, 0, line ] }, { field: [ places, 0, line ] }, { literal: 0 } ] }
+            lineEnd: { op: Coalesce, operands: [ { field: [ functions, 0, line ] }, { field: [ places, 0, line ] }, { literal: 0 } ] }
+            subject: { field: [ file ] }
+            bucket: { op: If, operands: [ { field: [ directive ] }, { literal: finding }, { literal: clean } ] }
+            evidence: { array: [ { object: { label: { literal: source }, text: { field: [ source ] } } } ] }
+        headLink: { object: { file: { field: [ file ] }, line: { op: Coalesce, operands: [ { field: [ functions, 0, line ] }, { field: [ places, 0, line ] }, { literal: 0 } ] } } }
+  # Import statements of these files, each next to the imports that the same file had at the base.
+  - { id: headImports, type: query, onError: route, config: { op: select, label: MODULE_IMPORT, inDiffFiles: true, diffSide: head } }
+  - { id: baseImports, type: query, onError: route, config: { op: select, label: MODULE_IMPORT, inDiffFiles: true, diffSide: base } }
+  - { id: baseImportsByFile, type: group, onError: route, config: { key: { field: [ source, file ] } } }
+  - { id: filesWithBaseImports, type: join, onError: route, config: { leftKey: { field: [ oldPath ] }, rightKey: { field: [ key ] } } }
+  - { id: importsInFiles, type: join, onError: route, config: { leftKey: { field: [ left, file ] }, rightKey: { field: [ source, file ] } } }
+  # `uses` are the names an import binds at run time, or its kind when it binds none. `already` are the parts the file had from the same target, or through
+  # the same specifier when it moved together with the dependency. A type counts only if the profile has a `typeOnlyImportsCount` matcher.
+  - id: importRows
+    type: compose
+    onError: route
+    config:
+      inputs: { matchers: single }
+      fields:
+        file: { field: [ left, left, file ] }
+        scope: { field: [ left, left, scope ] }
+        source: { op: Coalesce, operands: [ { field: [ left, left, source ] }, { literal: "" } ] }
+        carried: { field: [ left, left, carried ] }
+        line: { field: [ right, source, lineStart ] }
+        kind: { field: [ right, fields, kind ] }
+        code: { field: [ right, fields, code ] }
+        specifier: { field: [ right, fields, specifier ] }
+        target: { field: [ right, fields, target ] }
+        loads:
+          op: Any
+          operands:
+            - { op: Equals, operands: [ { field: [ right, fields, kind ] }, { literal: unknown } ] }
+            - op: All
+              operands:
+                - { op: NotEquals, operands: [ { field: [ right, fields, specifier ] }, { literal: "" } ] }
+                - op: Any
+                  operands: [ { op: Not, operands: [ { field: [ right, fields, typeOnly ] } ] }, { op: In, operands: [ { literal: typeOnlyImportsCount }, { map: { over: { input: matchers }, to: { elem: [ kind ] } } } ] } ]
+        changed: { op: IntersectsHunks, operands: [ { field: [ right, source, lineStart ] }, { field: [ right, source, lineEnd ] }, { field: [ left, left, hunks ] } ] }
+        uses:
+          op: If
+          operands:
+            - { op: In, operands: [ { field: [ right, fields, kind ] }, { array: [ { literal: side-effect }, { literal: dynamic }, { literal: unknown } ] } ] }
+            - { array: [ { object: { name: { field: [ right, fields, kind ] }, imported: { field: [ right, fields, kind ] } } } ] }
+            - map:
+                over:
+                  filter:
+                    over: { field: [ right, fields, names ] }
+                    where: { op: Any, operands: [ { op: Not, operands: [ { elem: [ typeOnly ] } ] }, { op: In, operands: [ { literal: typeOnlyImportsCount }, { map: { over: { input: matchers }, to: { elem: [ kind ] } } } ] } ] }
+                to: { object: { name: { elem: [ local ] }, imported: { elem: [ imported ] } } }
+        already:
+          op: If
+          operands:
+            - { field: [ left, left, carried ] }
+            - { literal: [] }
+            - op: Flatten
+              operands:
+                - map:
+                    over:
+                      filter:
+                        over: { op: Coalesce, operands: [ { field: [ left, right, members ] }, { literal: [] } ] }
+                        where:
+                          op: All
+                          operands:
+                            - op: Any
+                              operands: [ { op: Not, operands: [ { elem: [ value, fields, typeOnly ] } ] }, { op: In, operands: [ { literal: typeOnlyImportsCount }, { map: { over: { input: matchers }, to: { elem: [ kind ] } } } ] } ]
+                            - op: Any
+                              operands:
+                                - { op: Equals, operands: [ { elem: [ value, fields, target ] }, { field: [ right, fields, target ] } ] }
+                                - op: Equals
+                                  operands:
+                                    - { op: RegexReplace, operands: [ { elem: [ value, fields, specifier ] }, { literal: "\\.[cm]?[jt]sx?$" }, { literal: "" } ] }
+                                    - { op: RegexReplace, operands: [ { field: [ right, fields, specifier ] }, { literal: "\\.[cm]?[jt]sx?$" }, { literal: "" } ] }
+                    to:
+                      op: If
+                      operands:
+                        - { op: In, operands: [ { elem: [ value, fields, kind ] }, { array: [ { literal: side-effect }, { literal: dynamic }, { literal: unknown } ] } ] }
+                        - { array: [ { elem: [ value, fields, kind ] } ] }
+                        - map:
+                            over:
+                              filter:
+                                over: { elem: [ value, fields, names ] }
+                                where:
+                                  op: Any
+                                  operands: [ { op: Not, operands: [ { elem: [ typeOnly ] } ] }, { op: In, operands: [ { literal: typeOnlyImportsCount }, { map: { over: { input: matchers }, to: { elem: [ kind ] } } } ] } ]
+                            to: { elem: [ imported ] }
+        prior:
+          op: If
+          operands:
+            - { field: [ left, left, carried ] }
+            - { literal: [] }
+            - map:
+                over:
+                  filter:
+                    over: { op: Coalesce, operands: [ { field: [ left, right, members ] }, { literal: [] } ] }
+                    where:
+                      op: Any
+                      operands: [ { op: Not, operands: [ { elem: [ value, fields, typeOnly ] } ] }, { op: In, operands: [ { literal: typeOnlyImportsCount }, { map: { over: { input: matchers }, to: { elem: [ kind ] } } } ] } ]
+                to:
+                  object:
+                    target: { elem: [ value, fields, target ] }
+                    kind: { elem: [ value, fields, kind ] }
+                    names:
+                      op: If
+                      operands:
+                        - { op: In, operands: [ { elem: [ value, fields, kind ] }, { array: [ { literal: side-effect }, { literal: dynamic }, { literal: unknown } ] } ] }
+                        - { array: [ { elem: [ value, fields, kind ] } ] }
+                        - map:
+                            over:
+                              filter:
+                                over: { elem: [ value, fields, names ] }
+                                where:
+                                  op: Any
+                                  operands: [ { op: Not, operands: [ { elem: [ typeOnly ] } ] }, { op: In, operands: [ { literal: typeOnlyImportsCount }, { map: { over: { input: matchers }, to: { elem: [ kind ] } } } ] } ]
+                            to: { elem: [ local ] }
+  # New means written on a changed line and not in the same file at the base, or in a file that was carried into the scope of the rule.
+  - id: newImports
+    type: filter
+    onError: route
+    config:
+      where:
+        op: All
+        operands:
+          - { field: [ loads ] }
+          - op: Any
+            operands:
+              - { op: Equals, operands: [ { field: [ kind ] }, { literal: unknown } ] }
+              - { field: [ carried ] }
+              - { op: All, operands: [ { field: [ changed ] }, { op: In, operands: [ { literal: false }, { map: { over: { field: [ uses ] }, to: { op: In, operands: [ { elem: [ imported ] }, { field: [ already ] } ] } } } ] } ] }
+  # An import is also matched as if it were written `from "…"` or `import { name`, the forms the profile uses.
+  # A package the file already imports for something else is uncertain.
+  - id: importVerdicts
+    type: compose
+    onError: route
+    config:
+      fields:
+        file: { field: [ file ] }
+        line: { field: [ line ] }
+        code: { field: [ code ] }
+        target: { field: [ target ] }
+        names: { map: { over: { filter: { over: { field: [ uses ] }, where: { op: Not, operands: [ { op: In, operands: [ { elem: [ imported ] }, { field: [ already ] } ] } ] } } }, to: { elem: [ name ] } } }
+        reason:
+          op: If
+          operands:
+            - { op: Equals, operands: [ { field: [ kind ] }, { literal: unknown } ] }
+            - { literal: unread-imports }
+            - op: If
+              operands:
+                - op: Not
+                  operands:
+                    - op: ContainsAny
+                      operands:
+                        - op: Join
+                          operands:
+                            - array:
+                                - { field: [ code ] }
+                                - { op: Join, operands: [ { array: [ { literal: "from \"" }, { field: [ target ] }, { literal: "\"" } ] }, { literal: "" } ] }
+                                - { op: Join, operands: [ { array: [ { literal: "from '" }, { field: [ target ] }, { literal: "'" } ] }, { literal: "" } ] }
+                                - op: Join
+                                  operands:
+                                    - map:
+                                        over: { filter: { over: { field: [ uses ] }, where: { op: Not, operands: [ { op: In, operands: [ { elem: [ imported ] }, { field: [ already ] } ] } ] } } }
+                                        to: { op: Join, operands: [ { array: [ { literal: "import { " }, { elem: [ imported ] } ] }, { literal: "" } ] }
+                                    - { literal: "\n" }
+                            - { literal: "\n" }
+                        - { field: [ scope, imports ] }
+                - { literal: allowed }
+                - op: If
+                  operands:
+                    - op: Any
+                      operands:
+                        - { op: In, operands: [ { literal: unknown }, { map: { over: { field: [ prior ] }, to: { elem: [ kind ] } } } ] }
+                        - { op: In, operands: [ { field: [ target ] }, { map: { over: { field: [ prior ] }, to: { elem: [ target ] } } } ] }
+                    - { literal: known-dependency }
+                    - { literal: forbidden-import }
+  - id: importReports
+    type: compose
+    onError: route
+    config:
+      fields:
+        facts: { object: { file: { field: [ file ] }, import: { field: [ code ] }, target: { field: [ target ] }, names: { field: [ names ] }, reason: { field: [ reason ] } } }
+        report:
+          object:
+            ruleId: { literal: trpc-client-router-boundary-guard }
+            publicReasonCode: { literal: trpc-client-router-boundary-guard }
+            file: { field: [ file ] }
+            lineStart: { field: [ line ] }
+            lineEnd: { field: [ line ] }
             subject: { field: [ file ] }
             bucket:
               op: If
               operands:
-                - { field: [ finding ] }
-                - { literal: finding }
+                - { op: Equals, operands: [ { field: [ reason ] }, { literal: allowed } ] }
                 - { literal: clean }
-            evidence:
-              array:
-                - object:
-                    label: { literal: source }
-                    text: { field: [ records, 0, code ] }
-        headLink: { object: { file: { field: [ file ] }, line: { field: [ records, 0, lineStart ] } } }
+                - op: If
+                  operands:
+                    - { op: Equals, operands: [ { field: [ reason ] }, { literal: unread-imports } ] }
+                    - { literal: unjudged }
+                    - { op: If, operands: [ { op: In, operands: [ { field: [ reason ] }, { array: [ { literal: forbidden-import } ] } ] }, { literal: finding }, { literal: uncertain } ] }
+            evidence: { array: [ { object: { label: { literal: import }, text: { field: [ code ] } } } ] }
+        headLink: { object: { file: { field: [ file ] }, line: { field: [ line ] } } }
+  - { id: reports, type: union, config: { inputs: [ functions, imports ] } }
   - { id: findings, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: finding } ] } } }
   - { id: uncertain, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: uncertain } ] } } }
   - { id: excluded, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: excluded } ] } } }
   - { id: clean, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: clean } ] } } }
-  - { id: review, type: output, config: { name: review, inputs: { records: items, findings: items, uncertain: items, excluded: items, clean: items } } }
+  - { id: unjudged, type: filter, config: { where: { op: Equals, operands: [ { field: [ report, bucket ] }, { literal: unjudged } ] } } }
+  - { id: review, type: output, config: { name: review, inputs: { records: items, findings: items, uncertain: items, excluded: items, clean: items, unjudged: items } } }
 
 edges:
   - { from: repo.value, to: headTree.repo }
-  - { from: head.value, to: headTree.revision }
+  - { from: repo.value, to: baseTree.repo }
   - { from: repo.value, to: diff.repo }
+  - { from: head.value, to: headTree.revision }
+  - { from: base.value, to: baseTree.revision }
   - { from: base.value, to: diff.base }
   - { from: head.value, to: diff.head }
   - { from: headTree.dir, to: headGraph.dir }
-  - { from: diff.diff, to: headMethods.diff }
+  - { from: baseTree.dir, to: baseGraph.dir }
+  - { from: diff.files, to: fileScopes.items }
+  - { from: matchers.value, to: fileScopes.matchers }
+  - { from: fileScopes.states, to: scopedFiles.items }
   - { from: headGraph.graph, to: headMethods.graph }
-  - { from: headMethods.nodes, to: headRows.items }
-  - { from: headRows.states, to: headGroups.items }
-  - { from: profile.value, to: headRows.profile }
-  - { from: headGroups.groups, to: headFacts0.items }
-  - { from: matchers.value, to: headFacts0.matchers }
-  - { from: headFacts0.states, to: headCandidates.items }
-  - { from: headCandidates.matched, to: evaluated.items }
-  - { from: evaluated.states, to: reports.items }
-  - { from: reports.states, to: findings.items }
-  - { from: reports.states, to: uncertain.items }
-  - { from: reports.states, to: excluded.items }
-  - { from: reports.states, to: clean.items }
-  - { from: reports.states, to: review.records }
+  - { from: diff.diff, to: headMethods.diff }
+  - { from: headMethods.nodes, to: methodsByFile.items }
+  - { from: scopedFiles.matched, to: functionFiles.left }
+  - { from: methodsByFile.groups, to: functionFiles.right }
+  - { from: functionFiles.joined, to: functionTexts.items }
+  - { from: functionTexts.states, to: functionPlaces.items }
+  - { from: functionPlaces.states, to: functionReports.items }
+  - { from: headGraph.graph, to: headImports.graph }
+  - { from: diff.diff, to: headImports.diff }
+  - { from: baseGraph.graph, to: baseImports.graph }
+  - { from: diff.diff, to: baseImports.diff }
+  - { from: baseImports.nodes, to: baseImportsByFile.items }
+  - { from: scopedFiles.matched, to: filesWithBaseImports.left }
+  - { from: baseImportsByFile.groups, to: filesWithBaseImports.right }
+  - { from: filesWithBaseImports.leftJoined, to: importsInFiles.left }
+  - { from: headImports.nodes, to: importsInFiles.right }
+  - { from: importsInFiles.joined, to: importRows.items }
+  - { from: matchers.value, to: importRows.matchers }
+  - { from: importRows.states, to: newImports.items }
+  - { from: newImports.matched, to: importVerdicts.items }
+  - { from: importVerdicts.states, to: importReports.items }
+  - { from: functionReports.states, to: reports.functions }
+  - { from: importReports.states, to: reports.imports }
+  - { from: reports.items, to: findings.items }
+  - { from: reports.items, to: uncertain.items }
+  - { from: reports.items, to: excluded.items }
+  - { from: reports.items, to: clean.items }
+  - { from: reports.items, to: unjudged.items }
+  - { from: reports.items, to: review.records }
   - { from: findings.matched, to: review.findings }
   - { from: uncertain.matched, to: review.uncertain }
   - { from: excluded.matched, to: review.excluded }
   - { from: clean.matched, to: review.clean }
+  - { from: unjudged.matched, to: review.unjudged }

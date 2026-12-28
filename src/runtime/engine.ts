@@ -1,6 +1,7 @@
 import { disposeWorktree, diff as gitDiff, materialize } from "../nodes/git";
 import type { SnapshotLease } from "../nodes/git-snapshots";
 import { envelope, getItems, makeItem, snapshot } from "../nodes/items";
+import { executeMatch } from "../nodes/match";
 import { executeCollection } from "../nodes/records";
 import { MISSING, OperandError, canonicalKey, type OperandNode } from "../operand";
 import { evaluateOperandTree } from "../operand/evaluate";
@@ -768,6 +769,9 @@ export class Run {
       case "compare":
       case "union":
         for (const [port, items] of executeCollection(node, inputs)) state.ports.set(port, items);
+        return;
+      case "match":
+        state.ports.set("matches", executeMatch(node.id, typed.config, getItems(inputs.get("head")), getItems(inputs.get("base")), inputs.get("diff")));
         return;
       case "output": {
         const ports: Record<string, unknown> = {};

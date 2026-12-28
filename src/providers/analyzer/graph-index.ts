@@ -6,6 +6,7 @@ import { ProviderError } from "../../spec/errors";
 import type {
   AnalyzerRecord,
   Incomplete,
+  ModuleImportFields,
   QueryOp,
   TraverseRecord,
   TraverseResult,
@@ -19,8 +20,8 @@ import { LazyAdjacency, NONE, type ColumnarCpg, type Csr, type LabelBlock } from
 import { EXPORTED_PROPS, type ExportedNode } from "./export-schema";
 import type { SelectHints, SelectWhere } from "./boundary";
 import { extractClassMemberPair, StructuralFacts, type CallFacts } from "./structural-facts";
-import { TsImportResolver } from "./ts-imports";
-import type { TsImportConfig } from "./ts-module-paths";
+import { MODULE_IMPORT, moduleImports, ModuleSyntax, TsImportResolver, type ModuleImport } from "./ts-imports";
+import { isModuleSource, isRuntimeSource, type TsImportConfig } from "./ts-module-paths";
 
 /**
  * In-memory index over one validated Joern export. Pure: all filesystem reads
@@ -473,6 +474,9 @@ export class CpgIndex {
   private readonly callArguments = new Map<string, readonly string[]>();
   /** Resolves imported callees; absent when the graph has no imports to follow. */
   private readonly importResolver: (() => TsImportResolver) | undefined;
+  /** Present for JavaScript and TypeScript graphs. */
+  private readonly moduleSyntax: ModuleSyntax | undefined;
+  private readonly importRecords = new Map<string, readonly IndexedRecord[]>();
   private readonly importMisses = new Set<string>();
 
   constructor(input: CpgIndexInput) {
@@ -499,14 +503,16 @@ export class CpgIndex {
     this.rdInVars = g.csr("rdInVars");
     this.ownedRows = g.csr("owned");
     this.owned = new LazyAdjacency(g, this.ownedRows);
-    if (input.language === "JSSRC" && g.byLabel.has("IMPORT")) {
+    const syntax = input.language === "JSSRC" ? new ModuleSyntax() : undefined;
+    this.moduleSyntax = syntax;
+    if (syntax !== undefined && g.byLabel.has("IMPORT")) {
       this.importResolver = once(() => new TsImportResolver({
         node: (id) => g.get(id),
         children: (id) => this.astChildren(id),
         refs: (id) => this.refBoth.get(id) ?? [],
         file: (id) => this.methodFile(id),
         source: (file) => this.source(file),
-      }, g.idsWhere("METHOD", "name", (name) => name === ":program"), g.idsWhere("IMPORT", "importedAs", () => true), input.tsImportConfig));
+      }, g.idsWhere("METHOD", "name", (name) => name === ":program"), g.idsWhere("IMPORT", "importedAs", () => true), input.tsImportConfig, syntax));
     }
     this.facts = new StructuralFacts({
       node: (id) => this.node(id),
@@ -1325,8 +1331,11 @@ export class CpgIndex {
     if (op.rpc !== undefined) assertRpcSpec(op.rpc);
     switch (op.op) {
       case "select":
-        return this.select(op, labels, hints);
+        if (!labels.delete(MODULE_IMPORT)) return this.select(op, labels, hints);
+        // Import records have no place among the graph's ordinals, which the hints refer to.
+        return [...this.select(op, labels, {}), ...this.moduleImports(op)];
       case "enclosing": {
+        if (labels.has(MODULE_IMPORT)) throw new ProviderError("unsupported", `${MODULE_IMPORT} records can only be selected`);
         const out: AnalyzerRecord[] = [];
         for (const root of op.roots ?? []) {
           const found = this.enclosing(root.nodeId, labels);
@@ -1337,6 +1346,39 @@ export class CpgIndex {
       default:
         throw new ProviderError("unsupported", `query op ${JSON.stringify(op.op)} is not supported by the Joern provider`);
     }
+  }
+
+  /** Imports of the files `op` asks for. Only these files are parsed, at most once per index. */
+  private moduleImports({ scope, files }: QueryOp): IndexedRecord[] {
+    const syntax = this.moduleSyntax;
+    if (syntax === undefined) throw new ProviderError("unsupported", `${MODULE_IMPORT} records exist only for JavaScript and TypeScript graphs`);
+    const paths = files ?? (scope === undefined ? undefined : diffSidePaths(scope.diff, scope.side));
+    if (paths === undefined) throw new ProviderError("unsupported", `select of ${MODULE_IMPORT} needs inDiffFiles or intersectsDiff`);
+    const parsed = new Set([...this.nodesByFile("METHOD").keys()].filter((file) => paths.has(normalizePath(file))));
+    const known = new Set([...parsed].map(normalizePath));
+    // A source file the frontend dropped has no METHOD. It skips declaration files on purpose.
+    const wanted = [...parsed, ...[...paths].filter((file) => isRuntimeSource(file) && !known.has(file))].sort();
+    for (const file of wanted) {
+      if (this.importRecords.has(file)) continue;
+      // A file outside the graph is a gap for every other fact of a rule, so its text alone does not count as read.
+      const source = parsed.has(file) && isModuleSource(file) ? this.source(file) : undefined;
+      this.importRecords.set(file, this.importsOf(file, source, syntax));
+    }
+    const records = wanted.flatMap((file) => this.importRecords.get(file) ?? []);
+    return scope === undefined ? records : records.filter(({ source }) => sourceIntersectsDiff(source, scope.diff, scope.side));
+  }
+
+  private importsOf(file: string, source: SourceFile | undefined, syntax: ModuleSyntax): readonly IndexedRecord[] {
+    const parsed = source === undefined ? undefined : syntax.of(file, source.text);
+    if (source === undefined || parsed?.valid !== true) {
+      const lineEnd = this.source(file)?.lineStarts.length ?? 1;
+      const fields: ModuleImportFields = { kind: "unknown", specifier: "", target: "", typeOnly: false, names: [], code: "" };
+      return [{ nodeId: `${file}#imports`, label: MODULE_IMPORT, fields: { ...fields }, source: { file, lineStart: 1, lineEnd } }];
+    }
+    const record = ({ start, end, ...fields }: ModuleImport): IndexedRecord => ({
+      nodeId: `${file}#${start}`, label: MODULE_IMPORT, fields: { ...fields }, source: { file, lineStart: lineOf(source, start), lineEnd: lineOf(source, end - 1) },
+    });
+    return moduleImports(file, source.text, parsed).map(record);
   }
 
   private select({ scope, files, ...op }: QueryOp, labels: ReadonlySet<string>, { where, keys, recordOrdinal }: SelectHints): IndexedRecord[] {

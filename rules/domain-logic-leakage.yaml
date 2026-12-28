@@ -34,6 +34,19 @@
 
 schemaVersion: "1"
 name: domain-logic-leakage
+scope:
+  checks:
+    - "changed presentation and infrastructure functions that newly compose several use cases or domain queries into a business flow (AI judgment)"
+    - "changed presentation and infrastructure functions that newly select domain entities by business attributes (AI judgment)"
+    - "changed presentation and infrastructure functions that newly decide when a business step happens (AI judgment)"
+    - "changed presentation and infrastructure functions that newly define a domain policy, calculation, threshold or state transition (AI judgment)"
+  doesNotCheck:
+    - "functions in files the profile maps to the application or domain layer, or excludes"
+    - "a definite violation in files the profile maps to no layer: those functions are reported as uncertain at most"
+    - "what called helpers do: only the function's own code is judged"
+    - "whether an added function was moved from another file: it counts as new"
+    - "import direction, dependencies between bounded contexts, and module-level code"
+    - "questions the profile turns off, and functions where the change only deletes lines"
 
 inputs:
   repo: { mode: single, type: string }

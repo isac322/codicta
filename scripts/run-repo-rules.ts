@@ -8,21 +8,25 @@ import {
   GitSnapshots,
   HttpJevProvider,
   JoernAnalyzerProvider,
+  loadGraph,
   loadRepoRules,
   parseCloudflareCredential,
   runGraph,
+  type AnalyzerProvider,
   type ExecutionContext,
   type Item,
   type ItemSource,
   type JevJudgment,
   type JevProvider,
   type JevRequest,
+  type RuleScope,
   type RunResult,
 } from "../src/api";
 import { joernConfig, snapshotOptions } from "./joern-config";
 import { isItem } from "../src/nodes/items";
 import { isPlainObject } from "../src/operand/json";
 import { matchIncludePatterns } from "../src/providers/analyzer/artifact-index";
+import { isRuntimeSource } from "../src/providers/analyzer/ts-module-paths";
 
 const REPO_ROOT = fileURLToPath(new URL("../", import.meta.url));
 
@@ -275,6 +279,8 @@ interface IncompleteReviewItem {
 interface IncompleteScope {
   files(): readonly string[];
   locate(file: string): ItemSource;
+  /** Selected files that no rule could read. */
+  unread?: readonly string[];
   deletion?: {
     includes(baseFile: string): boolean;
     removed(file: string, baseFile: string, hunks: readonly unknown[]): ReadonlySet<number>;
@@ -318,6 +324,10 @@ export function summarizeIncomplete(result: RunResult, bindingId: string, ruleId
   for (const item of result.runtime.incomplete) {
     emit(`${item.nodeId}:${item.rootItemId ?? item.itemIds.join(",")}`, machineCode(item.reason) ?? "incomplete", item.source);
   }
+  const reported = new Set(entries.map(({ file }) => file));
+  for (const file of scope?.unread ?? []) {
+    if (!reported.has(file)) emit(`unread:${file}`, "unread", { file });
+  }
   if (scope?.deletion !== undefined) {
     for (const item of outputItems(result, "deletionCoverage")) {
       const diffFile = asObject(item.value);
@@ -342,6 +352,78 @@ export function summarizeIncomplete(result: RunResult, bindingId: string, ruleId
     }
   }
   return entries;
+}
+
+/** What the rule file says a result covers. A rule without a `scope` header must not read as fully covered. */
+export function summarizeScope(scope: RuleScope | undefined): { stated: false } | { stated: true; checks: string[]; doesNotCheck: string[] } {
+  return scope === undefined ? { stated: false } : { stated: true, checks: scope.checks, doesNotCheck: scope.doesNotCheck };
+}
+
+/**
+ * - `evaluated`: at least one site got a verdict.
+ * - `noCandidates`: the run lost nothing, every selected file was read, and no site in the change was a candidate.
+ * - `notEvaluated`: no site got a verdict, and the result cannot show that none was missed.
+ */
+export type RuleEvaluation = "evaluated" | "noCandidates" | "notEvaluated";
+
+export function summarizeEvaluation(result: RunResult, unreadFiles: readonly string[] = []): { evaluation: RuleEvaluation; candidates: number; evaluated: number } {
+  // `records` holds every site a rule reached. Without it, only reported sites are known.
+  const hasRecords = Array.isArray(result.outputs.review?.records);
+  let evaluated = 0;
+  for (const port of hasRecords ? ["records"] : ["findings", "uncertain", "clean"]) {
+    for (const item of outputItems(result, port)) {
+      const { bucket } = asObject(asObject(item.value).report);
+      if (bucket !== "excluded" && bucket !== "unjudged") evaluated++;
+    }
+  }
+  const candidates = evaluated + outputItems(result, "unjudged").length;
+  const { status, errors, incomplete } = result.runtime;
+  const complete = hasRecords && unreadFiles.length === 0 && status === "completed" && errors.length === 0 && incomplete.length === 0;
+  return { evaluation: evaluated > 0 ? "evaluated" : candidates === 0 && complete ? "noCandidates" : "notEvaluated", candidates, evaluated };
+}
+
+const UNREAD_FILES = `
+schemaVersion: "1"
+name: unread-files
+inputs:
+  repo: { mode: single, type: string }
+  base: { mode: single, type: string }
+  head: { mode: single, type: string }
+nodes:
+  - { id: repo, type: input, config: { input: repo } }
+  - { id: base, type: input, config: { input: base } }
+  - { id: head, type: input, config: { input: head } }
+  - { id: tree, type: git.materialize, config: {} }
+  - { id: diff, type: git.diff, config: {} }
+  - { id: graph, type: analyzer.build, config: { provider: joern } }
+  - { id: gaps, type: query, config: { op: select, label: MODULE_IMPORT, inDiffFiles: true, diffSide: head, where: { op: Equals, operands: [ { node: [ fields, kind ] }, { literal: unknown } ] } } }
+  - { id: out, type: output, config: { name: unread, inputs: { files: items } } }
+edges:
+  - { from: repo.value, to: tree.repo }
+  - { from: head.value, to: tree.revision }
+  - { from: repo.value, to: diff.repo }
+  - { from: base.value, to: diff.base }
+  - { from: head.value, to: diff.head }
+  - { from: tree.dir, to: graph.dir }
+  - { from: graph.graph, to: gaps.graph }
+  - { from: diff.diff, to: gaps.diff }
+  - { from: gaps.nodes, to: out.files }
+`;
+
+/**
+ * Changed JavaScript and TypeScript files of the head that are missing from the graph or have a syntax error. No fact
+ * query returns anything for the former, so a rule alone cannot tell them from files without a site.
+ */
+export async function findUnreadFiles(inputs: { repo: string; base: string; head: string }, providers: { analyzer: AnalyzerProvider; git?: GitSnapshots }): Promise<string[]> {
+  const loaded = loadGraph(UNREAD_FILES);
+  if (!loaded.ok) throw new Error(JSON.stringify(loaded.errors));
+  const result = await runGraph(loaded.spec, inputs, { providers });
+  const items = result.outputs.unread?.files;
+  if (result.runtime.status !== "completed" || !Array.isArray(items)) throw new Error(`cannot list the unread files: ${result.runtime.errors.map((error) => error.message).join("; ")}`);
+  return items.filter(isItem).flatMap(({ value }) => {
+    const { file } = asObject(asObject(value).source);
+    return typeof file === "string" ? [file] : [];
+  });
 }
 
 async function main(): Promise<void> {
@@ -464,6 +546,10 @@ async function main(): Promise<void> {
   };
   // Every rule reads the same two commits.
   const git = new GitSnapshots(snapshotOptions());
+  let gaps: Promise<string[]> | undefined;
+  const unreadFiles = (): Promise<string[]> => gaps ??=
+    // Without a graph no file was read.
+    findUnreadFiles({ repo: absDir, base, head }, { analyzer, git }).catch(() => changedFiles.filter((file) => isRuntimeSource(file)));
   try {
     for (const entry of loaded.rules) {
       const r0 = performance.now();
@@ -490,9 +576,15 @@ async function main(): Promise<void> {
       const graphIncludes = entry.spec.nodes
         .filter((node) => node.type === "analyzer.build")
         .map((node) => asObject(node.config.options).includeFiles);
+      // Rules with file patterns read the text of the files instead of the graph.
+      const readsGraph = graphIncludes.length > 0 && graphIncludes.every((patterns) => patterns === undefined);
+      const skipped = readsGraph && changedFiles.some((file) => isRuntimeSource(file)) ? await unreadFiles() : [];
+      const unread = skipped.filter((file) => scopedFiles.has(file) && matchIncludePatterns(file, entry.binding.filePatterns) && !excludesPath(file, entry.matchers));
+      const { evaluation, candidates, evaluated } = summarizeEvaluation(res, unread);
       const incomplete = summarizeIncomplete(res, entry.binding.id, entry.spec.name ?? entry.binding.rule, {
         files: () => [...new Set(changedFiles.filter((file) => matchIncludePatterns(file, entry.binding.filePatterns)))].sort(),
         locate,
+        unread,
         deletion: {
           includes: (file) => matchIncludePatterns(file, entry.binding.filePatterns) && !excludesPath(file, entry.matchers) &&
             graphIncludes.some((patterns) => !Array.isArray(patterns) ||
@@ -511,8 +603,13 @@ async function main(): Promise<void> {
         rule: entry.binding.rule,
         profile: entry.binding.profile,
         status: res.runtime.status,
+        scope: summarizeScope(entry.spec.scope),
+        evaluation,
+        unreadFiles: unread,
         elapsedMs: Math.round(performance.now() - r0),
         counts: {
+          candidates,
+          evaluated,
           findings: findings.length,
           uncertain: uncertain.length,
           clean: clean.length,

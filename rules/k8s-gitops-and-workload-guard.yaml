@@ -1,6 +1,20 @@
 # Generic Kubernetes GitOps manifest, workload sizing, and bootstrap script guard.
 schemaVersion: "1"
 name: k8s-gitops-and-workload-guard
+scope:
+  checks:
+    - "changed bootstrap scripts that contain a profile-listed pin target and no profile-listed pin"
+    - "changed bootstrap scripts that contain a profile-listed silent exit on failed authentication and no profile-listed fail-closed message"
+    - "changed manifests that contain a script pattern the profile forbids"
+    - "changed AGENTS.md and CLAUDE.md files that name a missing file in backticks, with its path and extension, if the path is relative (`./`, `../`) or starts with a usual source directory such as apps, packages, src or deploy"
+    - "changes that break a policy claim of the profile, in files that contain a profile-listed review pattern or have a hunk that removes more lines than it adds (AI judgment)"
+  doesNotCheck:
+    - "document references in other forms: links, plain text, directories, and paths that start with another directory such as docs or manifests"
+    - "policy claims in all other changed files: they are reported clean without an AI judgment, or not at all"
+    - "rendered charts and the state of the cluster"
+    - "effects on other files, and anything the changed lines and the 24 lines around them do not show"
+    - "whether a pattern match is new: only the AI judgment sees the base revision"
+    - "files the profile excludes, and files outside the path list of the rule"
 
 inputs:
   repo: { mode: single, type: string }

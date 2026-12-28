@@ -1,4 +1,5 @@
 import { MISSING, OperandError } from "./errors";
+import { normalizeCode } from "./code";
 import { globMatches } from "./glob";
 import { defineOwn, describe, isPlainObject, ownValue, type JsonObject } from "./json";
 import { parseOperand, type OpName, type OperandNode, type Segment } from "./parse";
@@ -372,6 +373,8 @@ function evaluateOp(op: OpName, operands: OperandNode[], context: OperandContext
       }
       return lineAnchor(files, path, line, side, op);
     }
+    case "NormalizeCode":
+      return normalizeCode(requireString(at(0), op, 0), requireString(at(1), op, 1));
     case "Join": {
       const array = present(at(0), op, 0);
       if (!Array.isArray(array)) throw new OperandError("type", `Join operand 0 must be an array, got ${describe(array)}`);
@@ -514,7 +517,7 @@ function readFileHunks(file: JsonObject, op: OpName): DiffHunkFields[] {
  * (`oldLines: 0`, `oldStart` normalized to the first line after the gap) only
  * shifts the gap line and everything below it. Absent file → unchanged.
  */
-function mapLine(files: unknown[], path: string, baseLine: number, op: OpName): number | null {
+export function mapLine(files: unknown[], path: string, baseLine: number, op: OpName): number | null {
   const target = findDiffFile(files, path);
   if (target === undefined) return baseLine;
   if (fileIsAddedOrDeleted(target)) return null;
@@ -525,6 +528,13 @@ function mapLine(files: unknown[], path: string, baseLine: number, op: OpName): 
     delta += hunk.newLines - hunk.oldLines;
   }
   return baseLine + delta;
+}
+
+/** Head path of a base file: its new name when the change renames it. */
+export function headPathOf(files: unknown[], path: string): string {
+  const target = findDiffFile(files, path);
+  const head = target === undefined ? undefined : ownValue(target, "path");
+  return head !== undefined && head.found && typeof head.value === "string" ? head.value : path;
 }
 
 /**
@@ -550,7 +560,7 @@ function lineAnchor(files: unknown[], path: string, line: number, side: string, 
   return headLine === null ? null : `L${headLine}`;
 }
 
-const ANNOTATED_LINE = /^([+ ]) (\d+)\| (.*)$/;
+const ANNOTATED_LINE = /^([+ ]) (\d+)\| ([^\n]*)$/;
 
 /**
  * Keeps the lines of `annotated` (AnnotateLines format) whose number is within

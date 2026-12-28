@@ -41,9 +41,22 @@ export interface GraphEdge {
   to: string;
 }
 
+/**
+ * What a rule decides and what it leaves open, in plain text for the readers of its results.
+ * Descriptive only: execution never depends on it.
+ */
+export interface RuleScope {
+  /** Each entry completes "no violation of: …". */
+  checks: string[];
+  /** Each entry completes "not checked: …". */
+  doesNotCheck: string[];
+}
+
 export interface GraphSpec {
   schemaVersion: string;
   name?: string;
+  /** Absent when the rule file does not state its scope. */
+  scope?: RuleScope;
   inputs: Record<string, PortSpec>;
   nodes: GraphNode[];
   edges: GraphEdge[];
@@ -138,6 +151,25 @@ export interface AnalyzerRecord {
   source?: { file: string; lineStart: number; lineEnd: number };
 }
 
+/**
+ * `fields` of a `MODULE_IMPORT` record: one import statement, re-export, dynamic import or `require` call.
+ * They are read from the files a `select` asks for, so it needs `inDiffFiles` or `intersectsDiff`.
+ */
+export interface ModuleImportFields {
+  /** A `require` call is `static`, or `side-effect` if its result has no name. `unknown`: the file has a syntax error or is not in the graph, so the imports of this file could not be read, which is a gap and never "no imports". */
+  kind: "static" | "side-effect" | "re-export" | "dynamic" | "unknown";
+  /** Empty for `unknown` and for a dynamic import of a computed path. */
+  specifier: string;
+  /** Repository path of a relative specifier, without its extension; otherwise the specifier. Lexical, not resolved. */
+  target: string;
+  /** No binding of the statement exists at run time. */
+  typeOnly: boolean;
+  /** `default` and `*` name a default and a namespace import. A re-export has its exported name as `local`. */
+  names: Array<{ imported: string; local: string; typeOnly: boolean }>;
+  /** The statement on one line, with double quotes around the specifier and no final semicolon. */
+  code: string;
+}
+
 /** RFC §6.6: `path` is root→node analyzer node ids along one BFS path. */
 export interface TraverseRecord extends AnalyzerRecord {
   depth: number;
@@ -179,6 +211,16 @@ export interface PairedValue<B = unknown, H = unknown> {
 export interface GroupValue<T = unknown> {
   key: JsonValue;
   members: Array<ItemSnapshot<T>>;
+}
+
+/** `match.matches` value: a head site and whether the base revision has the same code. */
+export interface MatchValue<T = unknown> {
+  head: T;
+  state: "new" | "kept" | "moved";
+  /** The base site; absent when there is none or more than one candidate. */
+  base?: T;
+  /** Number of base sites it may come from. */
+  bases: number;
 }
 
 // ---------------------------------------------------------------------------

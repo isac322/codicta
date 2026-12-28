@@ -32,6 +32,7 @@ import { JoernAnalyzerProvider } from "../src/providers/analyzer/joern";
 import { parseYamlProfile } from "../src/spec/yaml";
 import { summarizeIncomplete } from "../scripts/run-repo-rules";
 import { emptyExport, graphFile, graphNode } from "./helpers/columns";
+import { discardedCall } from "./helpers/discarded";
 
 const ROWS = [
   { name: "a", n: 1 },
@@ -1720,6 +1721,7 @@ describe("runtime: example rule catalog suite", () => {
     const cases = [
       {
         name: "reports an introduced discarded promise at the call",
+        discarded: { id: "c1", line: 2 },
         base: work,
         head: `${work}export function run() { void work(); }\n`,
         lineStart: 2,
@@ -1740,6 +1742,7 @@ describe("runtime: example rule catalog suite", () => {
       },
       {
         name: "ignores a pre-existing discarded promise in the changed function",
+        discarded: { id: "c1", line: 3 },
         base: `${work}export function run() {\n  void work();\n  return 0;\n}\n`,
         head: `${work}export function run() {\n  void work();\n  return 1;\n}\n`,
         lineStart: 2,
@@ -1750,6 +1753,7 @@ describe("runtime: example rule catalog suite", () => {
       },
       {
         name: "does not borrow a rejection handler from a different call",
+        discarded: { id: "c3", line: 4 },
         base: work,
         head: `${work}export function run() {\n  work().catch(() => {});\n  void work();\n}\n`,
         lineStart: 2,
@@ -1764,6 +1768,7 @@ describe("runtime: example rule catalog suite", () => {
       },
       {
         name: "recognizes a terminal catch on a multiline call chain",
+        discarded: { id: "c2", line: 3 },
         base: work,
         head: `${work}export function run() {\n  void work()\n    .catch((err) => runDetached(() => console.error(err)));\n}\n`,
         lineStart: 2,
@@ -1784,6 +1789,7 @@ describe("runtime: example rule catalog suite", () => {
       },
       {
         name: "reports raw diagnostics inside the terminal handler",
+        discarded: { id: "c2", line: 2 },
         base: work,
         head: `${work}export function run() { void work().catch((err) => console.error(err)); }\n`,
         lineStart: 2,
@@ -1804,6 +1810,7 @@ describe("runtime: example rule catalog suite", () => {
       },
       {
         name: "does not treat catch without a callback as rejection handling",
+        discarded: { id: "c2", line: 2 },
         base: work,
         head: `${work}export function run() { void work().catch(undefined); }\n`,
         lineStart: 2,
@@ -1842,7 +1849,10 @@ describe("runtime: example rule catalog suite", () => {
           git(repo, "commit", "-qam", "head");
           const head = git(repo, "rev-parse", "HEAD");
           const methodSource = scenario.head.split("\n").slice(scenario.lineStart - 1, scenario.lineEnd).join("\n");
-          const analyzer = new FakeAnalyzer([
+          const call = scenario.ownedCalls.find(({ id }) => id === scenario.discarded?.id);
+          const discarded = call === undefined || scenario.discarded === undefined ? undefined : discardedCall("m1", file, call, scenario.discarded.line);
+          const records: AnalyzerRecord[] = [
+            ...(discarded === undefined ? [] : [discarded.record]),
             {
               nodeId: "m1",
               label: "METHOD",
@@ -1852,10 +1862,16 @@ describe("runtime: example rule catalog suite", () => {
                 fullName: `${file}::program:run`,
                 isExternal: false,
                 sourceCode: methodSource,
-                ownedCalls: scenario.ownedCalls,
+                ownedCalls: discarded === undefined ? scenario.ownedCalls : [...scenario.ownedCalls, discarded.row],
               },
             },
-          ]);
+          ];
+          const analyzer = new FakeAnalyzer();
+          analyzer.query = async (_ctx, graph, op) => {
+            const dir = analyzer.built[Number(graph.id.slice(1))] ?? "";
+            const isHead = readFileSync(join(dir, file), "utf8") === scenario.head;
+            return isHead && op.op === "select" ? records.filter(({ label }) => op.label.includes(label)) : [];
+          };
           const result = await runGraph(loaded.spec, { repo, base, head, profile, matchers: profile.matchers }, {
             providers: { analyzer },
           });
@@ -2021,18 +2037,18 @@ describe("runtime: example rule catalog suite", () => {
     {
       rule: "monorepo-logging-and-env-guard",
       profile: "example-monorepo-logging-and-env",
-      file: "services/worker/src/index.ts",
+      file: "apps/web/src/index.ts",
       cases: [
         {
-          name: "importing @acme/legacy-logger or ORM runtime value from @acme/db/runtime in worker is a finding",
-          code: "import { log } from '@acme/legacy-logger';\nimport { Db } from '@acme/db/runtime';\nexport function run() { log.info('hi', Db.NullValue); }\n",
-          calls: [{ id: "c1", callName: "info", code: "log.info('hi', Db.NullValue)" }],
+          name: "reading process.env outside the environment module is a finding",
+          code: "export function apiUrl() { return process.env.API_URL; }\n",
+          calls: [{ id: "c1", callName: "<operator>.fieldAccess", code: "process.env.API_URL" }],
           finding: true,
         },
         {
-          name: "using @acme/logging and @acme/db/values in worker is clean",
-          code: "import { log } from '@acme/logging';\nimport { Db } from '@acme/db/values';\nexport function run() { log({ msg: 'hi', nullVal: Db.NullValue }); }\n",
-          calls: [{ id: "c1", callName: "log", code: "log({ msg: 'hi', nullVal: Db.NullValue })" }],
+          name: "using the validated environment is clean",
+          code: "import { env } from './config/env';\nexport function apiUrl() { return env.API_URL; }\n",
+          calls: [{ id: "c1", callName: "<operator>.fieldAccess", code: "env.API_URL" }],
           finding: false,
         },
       ],
@@ -2163,8 +2179,8 @@ describe("runtime: example rule catalog suite", () => {
       file: "apps/web/app/(app)/inbox/page.tsx",
       cases: [
         {
-          name: "importing @acme/db directly in apps/web is a finding",
-          code: "import { prisma } from '@acme/db';\nexport default async function Page() { return null; }\n",
+          name: "a server action directive in apps/web is a finding",
+          code: "export default async function Page() { 'use server'; return null; }\n",
           calls: [],
           finding: true,
         },
@@ -2231,7 +2247,7 @@ describe("runtime: example rule catalog suite", () => {
             snapshots.set(graph.id, readFileSync(join(dir, group.file), "utf8") === scenario.code ? [method] : []);
             return graph;
           };
-          analyzer.query = async (_ctx, graph) => snapshots.get(graph.id) ?? [];
+          analyzer.query = async (_ctx, graph, op) => (snapshots.get(graph.id) ?? []).filter(({ label }) => [op.label].flat().includes(label));
           const result = await runGraph(loaded.spec, { repo, base, head, profile, matchers: profile.matchers }, { providers: { analyzer } });
           expect(result.runtime.errors).toEqual([]);
           expect(result.runtime.status).toBe("completed");

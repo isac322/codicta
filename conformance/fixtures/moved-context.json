@@ -1,0 +1,2701 @@
+{
+ "fire-and-forget-error-containment": [
+  {
+   "name": "c1 string text",
+   "base": {
+    "old.ts": "export async function run(prisma, ids) {\n  void send(\"a b\");\n}\n"
+   },
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void send(\"ab\");\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "c2 other binding",
+   "base": {
+    "old.ts": "import { publish } from \"./pub\";\nexport async function run(prisma, ids) {\n  void publish(ids);\n}\n"
+   },
+   "head": {
+    "new.ts": "import { publish } from \"@acme/pub\";\nexport async function run(prisma, ids) {\n  void publish(ids);\n}\n"
+   },
+   "reported": [
+    "new.ts:3"
+   ]
+  },
+  {
+   "name": "Promise.all over re-imported work",
+   "base": {
+    "old.ts": "import { publish } from \"@acme/one\";\nexport async function run(prisma, ids) {\n  void Promise.all(ids.map((id) => publish(id, 1)));\n}\n"
+   },
+   "head": {
+    "new.ts": "import { publish } from \"@acme/two\";\nexport async function run(prisma, ids) {\n  void Promise.all(ids.map((id) => publish(id, 1)));\n}\n"
+   },
+   "reported": [
+    "new.ts:3"
+   ]
+  },
+  {
+   "name": "local fn same body, re-imported inside",
+   "base": {
+    "old.ts": "import { publish } from \"@acme/one\";\nfunction flush(ids) {\n  return publish(ids);\n}\nexport async function run(prisma, ids) {\n  void flush(ids);\n}\n"
+   },
+   "head": {
+    "new.ts": "import { publish } from \"@acme/two\";\nfunction flush(ids) {\n  return publish(ids);\n}\nexport async function run(prisma, ids) {\n  void flush(ids);\n}\n"
+   },
+   "reported": [
+    "new.ts:6"
+   ]
+  },
+  {
+   "name": "IIFE re-imported inside",
+   "base": {
+    "old.ts": "import { publish } from \"@acme/one\";\nexport async function run(prisma, ids) {\n  void (async () => {\n    await publish(ids, 2);\n  })();\n}\n"
+   },
+   "head": {
+    "new.ts": "import { publish } from \"@acme/two\";\nexport async function run(prisma, ids) {\n  void (async () => {\n    await publish(ids, 2);\n  })();\n}\n"
+   },
+   "reported": [
+    "new.ts:3"
+   ]
+  },
+  {
+   "name": "then callback re-imported",
+   "base": {
+    "old.ts": "import { publish } from \"@acme/one\";\nexport async function run(prisma, ids) {\n  void Promise.resolve().then(() => publish(ids, 3));\n}\n"
+   },
+   "head": {
+    "new.ts": "import { publish } from \"@acme/two\";\nexport async function run(prisma, ids) {\n  void Promise.resolve().then(() => publish(ids, 3));\n}\n"
+   },
+   "reported": [
+    "new.ts:3"
+   ]
+  },
+  {
+   "name": "const client = other factory",
+   "base": {
+    "old.ts": "import { createA } from \"@acme/one\";\nexport async function run(prisma, ids) {\n  const client = createA();\n  void client.send(ids, 4);\n}\n"
+   },
+   "head": {
+    "new.ts": "import { createB } from \"@acme/two\";\nexport async function run(prisma, ids) {\n  const client = createB();\n  void client.send(ids, 4);\n}\n"
+   },
+   "reported": [
+    "new.ts:4"
+   ]
+  },
+  {
+   "name": "module const client, other factory",
+   "base": {
+    "old.ts": "import { createA } from \"@acme/one\";\nconst client = createA();\nexport async function run(prisma, ids) {\n  void client.send(ids, 5);\n}\n"
+   },
+   "head": {
+    "new.ts": "import { createB } from \"@acme/two\";\nconst client = createB();\nexport async function run(prisma, ids) {\n  void client.send(ids, 5);\n}\n"
+   },
+   "reported": [
+    "new.ts:4"
+   ]
+  },
+  {
+   "name": "class with other this.client type",
+   "base": {
+    "old.ts": "import { One } from \"@acme/one\";\nexport class A {\n  constructor(private readonly client: One) {}\n  run(ids: string[]) {\n    void this.client.send(ids, 6);\n  }\n}\n"
+   },
+   "head": {
+    "new.ts": "import { Two } from \"@acme/two\";\nexport class B {\n  constructor(private readonly client: Two) {}\n  run(ids: string[]) {\n    void this.client.send(ids, 6);\n  }\n}\n"
+   },
+   "reported": [
+    "new.ts:5"
+   ]
+  },
+  {
+   "name": "class this.flush, other this.client",
+   "base": {
+    "old.ts": "import { One } from \"@acme/one\";\nexport class A {\n  constructor(private readonly client: One) {}\n  flush(ids: string[]) {\n    return this.client.send(ids, 7);\n  }\n  run(ids: string[]) {\n    void this.flush(ids);\n  }\n}\n"
+   },
+   "head": {
+    "new.ts": "import { Two } from \"@acme/two\";\nexport class B {\n  constructor(private readonly client: Two) {}\n  flush(ids: string[]) {\n    return this.client.send(ids, 7);\n  }\n  run(ids: string[]) {\n    void this.flush(ids);\n  }\n}\n"
+   },
+   "reported": [
+    "new.ts:8"
+   ]
+  },
+  {
+   "name": "dynamic import, other module",
+   "base": {
+    "old.ts": "export async function run(prisma, ids) {\n  const { push } = await import(\"@acme/one\");\n  void push(ids, 8);\n}\n"
+   },
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  const { push } = await import(\"@acme/two\");\n  void push(ids, 8);\n}\n"
+   },
+   "reported": [
+    "new.ts:3"
+   ]
+  },
+  {
+   "name": "namespace import, other module",
+   "base": {
+    "old.ts": "import * as api from \"@acme/one\";\nexport async function run(prisma, ids) {\n  void api.send(ids, 9);\n}\n"
+   },
+   "head": {
+    "new.ts": "import * as api from \"@acme/two\";\nexport async function run(prisma, ids) {\n  void api.send(ids, 9);\n}\n"
+   },
+   "reported": [
+    "new.ts:3"
+   ]
+  },
+  {
+   "name": "new Job, other module",
+   "base": {
+    "old.ts": "import { Job } from \"@acme/one\";\nexport async function run(prisma, ids) {\n  void new Job(ids).run(10);\n}\n"
+   },
+   "head": {
+    "new.ts": "import { Job } from \"@acme/two\";\nexport async function run(prisma, ids) {\n  void new Job(ids).run(10);\n}\n"
+   },
+   "reported": [
+    "new.ts:3"
+   ]
+  },
+  {
+   "name": "require, other module",
+   "base": {
+    "old.ts": "const { post } = require(\"@acme/one\");\nexport async function run(prisma, ids) {\n  void post(ids, 11);\n}\n"
+   },
+   "head": {
+    "new.ts": "const { post } = require(\"@acme/two\");\nexport async function run(prisma, ids) {\n  void post(ids, 11);\n}\n"
+   },
+   "reported": [
+    "new.ts:3"
+   ]
+  },
+  {
+   "name": "ts to tsx",
+   "base": {
+    "old.ts": "export async function run(prisma, ids) {\n  void prisma.s1a12.touch(ids);\n}\n"
+   },
+   "head": {
+    "new.tsx": "export async function run(prisma, ids) {\n  void prisma.s1a12.touch(ids);\n}\n"
+   },
+   "reported": [
+    "new.tsx:2"
+   ]
+  },
+  {
+   "name": "jsx handler moved",
+   "base": {
+    "old.tsx": "import { save } from \"@acme/one\";\nexport function Old({ id }) {\n  return <button onClick={() => void save(id, 13)}>Save</button>;\n}\n"
+   },
+   "head": {
+    "new.tsx": "import { save } from \"@acme/one\";\nexport function New({ id }) {\n  return <a onClick={() => void save(id, 13)}>Save it</a>;\n}\n"
+   },
+   "reported": [
+    "new.tsx:3"
+   ]
+  },
+  {
+   "name": "CRLF to LF",
+   "base": {
+    "old.ts": "export async function run(prisma, ids) {\n  void prisma.s1a14.touch(\n    ids,\n    `a\n  b`,\n  );\n}\n"
+   },
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void prisma.s1a14.touch(\n    ids,\n    `a\n  b`,\n  );\n}\n"
+   },
+   "crlf": {
+    "base": true
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "three identical, two gone, one copy elsewhere",
+   "base": {
+    "a.ts": "export async function one(prisma, ids) {\n  void prisma.s1a15.touch(ids);\n}\nexport async function two(prisma, ids) {\n  void prisma.s1a15.touch(ids);\n}\nexport async function three(prisma, ids) {\n  void prisma.s1a15.touch(ids);\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function one(prisma, ids) {\n  void prisma.s1a15.touch(ids);\n}\n",
+    "b.ts": "export async function four(prisma, ids) {\n  void prisma.s1a15.touch(ids);\n}\n"
+   },
+   "reported": [
+    "b.ts:2"
+   ]
+  },
+  {
+   "name": "three identical, one gone, two copies elsewhere",
+   "base": {
+    "a.ts": "export async function one(prisma, ids) {\n  void prisma.s1a16.touch(ids);\n}\nexport async function two(prisma, ids) {\n  void prisma.s1a16.touch(ids);\n}\nexport async function three(prisma, ids) {\n  void prisma.s1a16.touch(ids);\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function one(prisma, ids) {\n  void prisma.s1a16.touch(ids);\n}\nexport async function two(prisma, ids) {\n  void prisma.s1a16.touch(ids);\n}\n",
+    "b.ts": "export async function four(prisma, ids) {\n  void prisma.s1a16.touch(ids);\n  void prisma.s1a16.touch(ids);\n}\n"
+   },
+   "reported": [
+    "b.ts:2"
+   ]
+  },
+  {
+   "name": "decorated class method",
+   "base": {
+    "old.ts": "import { Job } from \"@acme/x\";\nexport class A {\n  @Job(\"a\")\n  run(ids: string[]) {\n    void prisma.s1a17.touch(ids);\n  }\n}\n"
+   },
+   "head": {
+    "new.ts": "import { Job } from \"@acme/x\";\nexport class B {\n  @Job(\"b\")\n  run(ids: string[]) {\n    void prisma.s1a17.touch(ids);\n  }\n}\n"
+   },
+   "reported": [
+    "new.ts:5"
+   ]
+  },
+  {
+   "name": "plain new file",
+   "base": {
+    "old.ts": ""
+   },
+   "head": {
+    "new.ts": "import { send } from \"@acme/one\";\nexport async function run(prisma, ids) {\n  void send(ids, 18);\n}\n"
+   },
+   "reported": [
+    "new.ts:3"
+   ]
+  },
+  {
+   "name": "base sync local, param",
+   "base": {
+    "old.ts": "export function run(send: (x: string[]) => void, ids: string[]) {\n  void send(ids, 19);\n}\n"
+   },
+   "head": {
+    "new.ts": "export function run(send: (x: string[]) => Promise<void>, ids: string[]) {\n  void send(ids, 19);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "control: direct",
+   "base": {
+    "old.ts": "import { publish } from \"./publisher\";\nexport async function run(prisma, ids) {\n  void publish(ids);\n}\n",
+    "publisher.ts": "export function publish(ids) {\n  return ids.length;\n}\n"
+   },
+   "head": {
+    "new.ts": "import { publish } from \"@acme/publisher\";\nexport async function run(prisma, ids) {\n  void publish(ids);\n}\n",
+    "publisher.ts": "export function publish(ids) {\n  return ids.length;\n}\n"
+   },
+   "reported": [
+    "new.ts:3"
+   ]
+  },
+  {
+   "name": "Promise.all",
+   "base": {
+    "old.ts": "import { publish } from \"./publisher\";\nexport async function run(prisma, ids) {\n  void Promise.all(ids.map((id) => publish(id, 1)));\n}\n",
+    "publisher.ts": "export function publish(ids) {\n  return ids.length;\n}\n"
+   },
+   "head": {
+    "new.ts": "import { publish } from \"@acme/publisher\";\nexport async function run(prisma, ids) {\n  void Promise.all(ids.map((id) => publish(id, 1)));\n}\n",
+    "publisher.ts": "export function publish(ids) {\n  return ids.length;\n}\n"
+   },
+   "reported": [
+    "new.ts:3"
+   ]
+  },
+  {
+   "name": "IIFE",
+   "base": {
+    "old.ts": "import { publish } from \"./publisher\";\nexport async function run(prisma, ids) {\n  void (async () => {\n    await publish(ids, 2);\n  })();\n}\n",
+    "publisher.ts": "export function publish(ids) {\n  return ids.length;\n}\n"
+   },
+   "head": {
+    "new.ts": "import { publish } from \"@acme/publisher\";\nexport async function run(prisma, ids) {\n  void (async () => {\n    await publish(ids, 2);\n  })();\n}\n",
+    "publisher.ts": "export function publish(ids) {\n  return ids.length;\n}\n"
+   },
+   "reported": [
+    "new.ts:3"
+   ]
+  },
+  {
+   "name": "local wrapper",
+   "base": {
+    "old.ts": "import { publish } from \"./publisher\";\nfunction flush(ids) {\n  return publish(ids);\n}\nexport async function run(prisma, ids) {\n  void flush(ids);\n}\n",
+    "publisher.ts": "export function publish(ids) {\n  return ids.length;\n}\n"
+   },
+   "head": {
+    "new.ts": "import { publish } from \"@acme/publisher\";\nfunction flush(ids) {\n  return publish(ids);\n}\nexport async function run(prisma, ids) {\n  void flush(ids);\n}\n",
+    "publisher.ts": "export function publish(ids) {\n  return ids.length;\n}\n"
+   },
+   "reported": [
+    "new.ts:6"
+   ]
+  },
+  {
+   "name": "argument call",
+   "base": {
+    "old.ts": "import { publish } from \"./publisher\";\nexport async function run(prisma, ids) {\n  void prisma.s2f4.touch(publish(ids));\n}\n",
+    "publisher.ts": "export function publish(ids) {\n  return ids.length;\n}\n"
+   },
+   "head": {
+    "new.ts": "import { publish } from \"@acme/publisher\";\nexport async function run(prisma, ids) {\n  void prisma.s2f4.touch(publish(ids));\n}\n",
+    "publisher.ts": "export function publish(ids) {\n  return ids.length;\n}\n"
+   },
+   "reported": [
+    "new.ts:3"
+   ]
+  },
+  {
+   "name": "local wrapper calls another local fn that became async",
+   "base": {
+    "old.ts": "const inner = (ids) => ids.length;\nfunction flush(ids) {\n  return inner(ids);\n}\nexport async function run(prisma, ids) {\n  void flush(ids, 5);\n}\n"
+   },
+   "head": {
+    "new.ts": "const inner = async (ids) => fetch(\"https://x.y/\" + ids);\nfunction flush(ids) {\n  return inner(ids);\n}\nexport async function run(prisma, ids) {\n  void flush(ids, 5);\n}\n"
+   },
+   "reported": [
+    "new.ts:6"
+   ]
+  },
+  {
+   "name": "import assertion oxc may reject",
+   "base": {
+    "old.ts": "import data from \"./x.json\" assert { type: \"json\" };\nimport { send } from \"@acme/one\";\nexport async function run(prisma, ids) {\n  void send(data, 6);\n}\n"
+   },
+   "head": {
+    "new.ts": "import data from \"./x.json\" assert { type: \"json\" };\nimport { send } from \"@acme/one\";\nexport async function run(prisma, ids) {\n  void send(data, 6);\n}\n"
+   },
+   "reported": [
+    "new.ts:4"
+   ]
+  },
+  {
+   "name": "js to mjs",
+   "base": {
+    "old.js": "import { send } from \"@acme/one\";\nexport async function run(prisma, ids) {\n  void send(ids, 9);\n}\n"
+   },
+   "head": {
+    "new.mjs": "import { send } from \"@acme/one\";\nexport async function run(prisma, ids) {\n  void send(ids, 9);\n}\n"
+   },
+   "reported": [
+    "new.mjs:3"
+   ]
+  },
+  {
+   "name": "shadowed by local const",
+   "base": {
+    "old.ts": "import { send } from \"@acme/one\";\nexport async function run(prisma, ids) {\n  void send(ids, 10);\n}\n"
+   },
+   "head": {
+    "new.ts": "import { send } from \"@acme/one\";\nexport async function run(prisma, ids) {\n  const send = async (x) => fetch(x);\n  void send(ids, 10);\n}\n"
+   },
+   "reported": [
+    "new.ts:4"
+   ]
+  },
+  {
+   "name": "void f(1);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void f(1);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void (f(1));",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void (f(1));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void (f(1) as any);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void (f(1) as any);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void f(1)!;",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void f(1)!;\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void (f(1) satisfies unknown);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void (f(1) satisfies unknown);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void (<any>f(1));",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void (<any>f(1));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void (f(1) ?? g(1));",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void (f(1) ?? g(1));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void (a && f(1));",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void (a && f(1));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void (a ? f(1) : g(1));",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void (a ? f(1) : g(1));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void (f(1), g(1));",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void (f(1), g(1));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void f?.(1);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void f?.(1);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void ids?.f(1);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void ids?.f(1);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void new Foo(1);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void new Foo(1);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void import('x');",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void import('x');\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void sql`a`;",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void sql`a`;\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void f(void g(1));",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void f(void g(1));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "return void f(1);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  return void f(1);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "const h = () => void f(1);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  const h = () => void f(1);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "if (a) void f(1);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  if (a) void f(1);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void f(1).then(() => 1);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void f(1).then(() => 1);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void f(1).catch(() => {}).finally(() => {});",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void f(1).catch(() => {}).finally(() => {});\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void f(1).value;",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void f(1).value;\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void f(1)[0];",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void f(1)[0];\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void (async () => { await f(1); })();",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void (async () => { await f(1); })();\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void (function () { return f(1); })();",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void (function () { return f(1); })();\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void\\n  f(1);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void\n    f(1);\n}\n"
+   },
+   "reported": [
+    "new.ts:3"
+   ]
+  },
+  {
+   "name": "void (\\n  f(1)\\n);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void (\n    f(1)\n  );\n}\n"
+   },
+   "reported": [
+    "new.ts:3"
+   ]
+  },
+  {
+   "name": "void f(1).catch(null);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void f(1).catch(null);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void f(1).catch(undefined);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void f(1).catch(undefined);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "ids.forEach((id) => void f(id));",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  ids.forEach((id) => void f(id));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void f(1), g(2);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void f(1), g(2);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "const x = [void f(1), void g(2)];",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  const x = [void f(1), void g(2)];\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void (await f(1)).g(2);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void (await f(1)).g(2);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void (x = f(1));",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void (x = f(1));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void ids.map((id) => f(id));",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void ids.map((id) => f(id));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void (() => f(1))();",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void (() => f(1))();\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "for (const a of ids) void f(a);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  for (const a of ids) void f(a);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void f(1); void f(1);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void f(1); void f(1);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void f(1).catch(handler); void g(1);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void f(1).catch(handler); void g(1);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "module level",
+   "base": {},
+   "head": {
+    "new.ts": "void f(1);\n"
+   },
+   "reported": [
+    "new.ts:1"
+   ]
+  },
+  {
+   "name": "class property",
+   "base": {},
+   "head": {
+    "new.ts": "export class A {\n  p = void f(1);\n  static { void g(1); }\n}\n"
+   },
+   "reported": [
+    "new.ts:2",
+    "new.ts:3"
+   ]
+  },
+  {
+   "name": "default param",
+   "base": {},
+   "head": {
+    "new.ts": "export function run(a = void f(1)) {\n  return a;\n}\n"
+   },
+   "reported": [
+    "new.ts:1"
+   ]
+  },
+  {
+   "name": "tsx handler",
+   "base": {},
+   "head": {
+    "new.tsx": "export function C() {\n  return <a onClick={() => void f(1)}>x</a>;\n}\n"
+   },
+   "reported": [
+    "new.tsx:2"
+   ]
+  },
+  {
+   "name": "tsx effect",
+   "base": {},
+   "head": {
+    "new.tsx": "export function C() {\n  useEffect(() => {\n    void f(1);\n  }, []);\n  return null;\n}\n"
+   },
+   "reported": [
+    "new.tsx:3"
+   ]
+  },
+  {
+   "name": "two functions",
+   "base": {},
+   "head": {
+    "new.ts": "export async function one(prisma, ids) {\n  void f(1);\n}\nexport async function two(prisma, ids) {\n  void f(2).catch(() => {});\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "object method",
+   "base": {},
+   "head": {
+    "new.ts": "export const o = {\n  run() {\n    void f(1);\n  },\n  go: () => void g(1),\n};\n"
+   },
+   "reported": [
+    "new.ts:3",
+    "new.ts:5"
+   ]
+  },
+  {
+   "name": "js",
+   "base": {},
+   "head": {
+    "new.js": "export async function run(prisma, ids) {\n  void f(1);\n}\n"
+   },
+   "reported": [
+    "new.js:2"
+   ]
+  },
+  {
+   "name": "in place: catch removed",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  void f(1).catch(() => {});\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  void f(1);\n}\n"
+   },
+   "reported": [
+    "a.ts:2"
+   ]
+  },
+  {
+   "name": "in place: await to void",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  await f(1);\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  void f(1);\n}\n"
+   },
+   "reported": [
+    "a.ts:2"
+   ]
+  },
+  {
+   "name": "new: guarded by a flag",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  console.info(1);\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  console.info(1);\n  void (ids.length > 0 && refresh(ids));\n}\n"
+   },
+   "reported": [
+    "a.ts:3"
+   ]
+  },
+  {
+   "name": "edited: cast added to an uncontained call, catch dropped",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  void refresh(ids).catch(() => {});\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  void (refresh(ids) as Promise<unknown>);\n}\n"
+   },
+   "reported": [
+    "a.ts:2"
+   ]
+  },
+  {
+   "name": "new: ternary",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  console.info(1);\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  console.info(1);\n  void (ids.length ? refresh(ids) : reset());\n}\n"
+   },
+   "reported": [
+    "a.ts:3"
+   ]
+  },
+  {
+   "name": "void [1, 2].map((x) => f(x));",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void [1, 2].map((x) => f(x));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void [f(1), f(2)].map((x) => x);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void [f(1), f(2)].map((x) => x);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void { a: f }.a(1);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void { a: f }.a(1);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void ({ a: f }).a(1);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void ({ a: f }).a(1);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void ([f(1)] as any);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void ([f(1)] as any);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void `a`.concat(f(1));",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void `a`.concat(f(1));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void (f(1) instanceof Promise && g(1));",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void (f(1) instanceof Promise && g(1));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void (!a || f(1));",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void (!a || f(1));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void (await f(1), g(1));",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void (await f(1), g(1));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void (await f(1) || g(1));",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void (await f(1) || g(1));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void (typeof a === 'x' ? f(1) : 0);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void (typeof a === 'x' ? f(1) : 0);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void (f(1) === 1);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void (f(1) === 1);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void (f(1) + 1);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void (f(1) + 1);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void -f(1);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void -f(1);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void delete f(1).x;",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void delete f(1).x;\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void (a ||= f(1));",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void (a ||= f(1));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void (a.b = f(1));",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void (a.b = f(1));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void (await f)(1);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void (await f)(1);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void (await import('x')).run(1);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void (await import('x')).run(1);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void (f(1), await g(1));",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void (f(1), await g(1));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void (await g(1), !f(1));",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void (await g(1), !f(1));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void f(1)?.then(() => 1);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void f(1)?.then(() => 1);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void f(1).then(null, null);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void f(1).then(null, null);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void f(1).catch(wrap((e) => console.error(e)));",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void f(1).catch(wrap((e) => console.error(e)));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void f(1).catch(console.error('x'));",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void f(1).catch(console.error('x'));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void (f(1).catch(() => {}) as any);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void (f(1).catch(() => {}) as any);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void f(1).catch(() => {}).then(() => g(1));",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void f(1).catch(() => {}).then(() => g(1));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void (a ? f(1).catch(() => 1) : g(1));",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void (a ? f(1).catch(() => 1) : g(1));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void (a ?? (await f(1)));",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void (a ?? (await f(1)));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void new Foo(1);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void new Foo(1);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void f(1)['x'](2);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void f(1)['x'](2);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void tag`a${f(1)}`;",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void tag`a${f(1)}`;\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void f(\\n  1,\\n);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void f(\n    1,\n  );\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "void (\\n  a &&\\n  f(1)\\n);",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void (\n    a &&\n    f(1)\n  );\n}\n"
+   },
+   "reported": [
+    "new.ts:3"
+   ]
+  },
+  {
+   "name": "fresh beside excluded-like",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  void f(1).catch(() => {});\n  void g(2);\n}\n"
+   },
+   "reported": [
+    "new.ts:3"
+   ]
+  },
+  {
+   "name": "array map",
+   "base": {},
+   "head": {
+    "new.ts": "import { send } from \"@acme/one\";\nexport async function run(prisma, ids) {\n  void [ids[0], ids[1]].map((id) => send(id));\n}\n"
+   },
+   "reported": [
+    "new.ts:3"
+   ]
+  },
+  {
+   "name": "array map chained",
+   "base": {},
+   "head": {
+    "new.ts": "import { send } from \"@acme/one\";\nexport async function run(prisma, ids) {\n  void [...ids].map(async (id) => {\n    await send(id);\n  }).at(0);\n}\n"
+   },
+   "reported": [
+    "new.ts:3"
+   ]
+  },
+  {
+   "name": "catch dropped from array map",
+   "base": {
+    "a.ts": "import { send } from \"@acme/one\";\nexport async function run(prisma, ids) {\n  void [send].map((f) => f(ids))[0].catch(() => {});\n}\n"
+   },
+   "head": {
+    "a.ts": "import { send } from \"@acme/one\";\nexport async function run(prisma, ids) {\n  void [send].map((f) => f(ids))[0];\n}\n"
+   },
+   "reported": [
+    "a.ts:3"
+   ]
+  },
+  {
+   "name": "array of handlers called",
+   "base": {},
+   "head": {
+    "new.ts": "import { a, b } from \"@acme/one\";\nexport async function run(prisma, ids) {\n  void [a, b][ids.length](ids);\n}\n"
+   },
+   "reported": [
+    "new.ts:3"
+   ]
+  },
+  {
+   "name": "array find then",
+   "base": {},
+   "head": {
+    "new.ts": "import { a, b } from \"@acme/one\";\nexport async function run(prisma, ids) {\n  void [a, b].reduce((p, f) => p.then(f), Promise.resolve());\n}\n"
+   },
+   "reported": [
+    "new.ts:3"
+   ]
+  }
+ ],
+ "bounded-fan-out": [
+  {
+   "name": "c5 guard lost",
+   "base": {
+    "old.ts": "export async function run(prisma, ids) {\n  if (ids.length > 5) return;\n  await Promise.all(\n    ids.map((id) => prisma.s1n0.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  await Promise.all(\n    ids.map((id) => prisma.s1n0.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "cap const value 5 -> 5000",
+   "base": {
+    "old.ts": "const LIMIT = 5;\nexport async function run(prisma, ids) {\n  const some = ids.slice(0, LIMIT);\n  await Promise.all(\n    some.map((id) => prisma.s1n1.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "head": {
+    "new.ts": "const LIMIT = 5000;\nexport async function run(prisma, ids) {\n  const some = ids.slice(0, LIMIT);\n  await Promise.all(\n    some.map((id) => prisma.s1n1.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "reported": [
+    "new.ts:4"
+   ]
+  },
+  {
+   "name": "cap imported under the same local name",
+   "base": {
+    "old.ts": "import { SMALL as LIMIT } from \"@acme/limits\";\nexport async function run(prisma, ids) {\n  const some = ids.slice(0, LIMIT);\n  await Promise.all(\n    some.map((id) => prisma.s1n2.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "head": {
+    "new.ts": "import { HUGE as LIMIT } from \"@acme/limits\";\nexport async function run(prisma, ids) {\n  const some = ids.slice(0, LIMIT);\n  await Promise.all(\n    some.map((id) => prisma.s1n2.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "reported": [
+    "new.ts:4"
+   ]
+  },
+  {
+   "name": "two-hop cap lost",
+   "base": {
+    "old.ts": "export async function run(prisma, ids) {\n  const some = ids.slice(0, 5);\n  const real = some.filter(Boolean);\n  await Promise.all(\n    real.map((id) => prisma.s1n3.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  const some = ids;\n  const real = some.filter(Boolean);\n  await Promise.all(\n    real.map((id) => prisma.s1n3.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "reported": [
+    "new.ts:4"
+   ]
+  },
+  {
+   "name": "invariant lost",
+   "base": {
+    "old.ts": "import { invariant } from \"@acme/x\";\nexport async function run(prisma, ids) {\n  invariant(ids.length <= 5, \"too many\");\n  await Promise.all(\n    ids.map((id) => prisma.s1n4.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "head": {
+    "new.ts": "import { invariant } from \"@acme/x\";\nexport async function run(prisma, ids) {\n  await Promise.all(\n    ids.map((id) => prisma.s1n4.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "reported": [
+    "new.ts:3"
+   ]
+  },
+  {
+   "name": "reassign cap lost",
+   "base": {
+    "old.ts": "export async function run(prisma, ids) {\n  let list = ids;\n  if (list.length > 5) list = list.slice(0, 5);\n  await Promise.all(\n    list.map((id) => prisma.s1n5.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  let list = ids;\n  await Promise.all(\n    list.map((id) => prisma.s1n5.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "reported": [
+    "new.ts:3"
+   ]
+  },
+  {
+   "name": "batch const 5 -> 5000",
+   "base": {
+    "old.ts": "import { chunk } from \"@acme/x\";\nconst BATCH = 5;\nexport async function run(prisma, ids) {\n  for (const batch of chunk(ids, BATCH)) {\n    await Promise.all(\n      batch.map((id) => prisma.s1n6.findUnique({ where: { id } })),\n    );\n  }\n}\n"
+   },
+   "head": {
+    "new.ts": "import { chunk } from \"@acme/x\";\nconst BATCH = 5000;\nexport async function run(prisma, ids) {\n  for (const batch of chunk(ids, BATCH)) {\n    await Promise.all(\n      batch.map((id) => prisma.s1n6.findUnique({ where: { id } })),\n    );\n  }\n}\n"
+   },
+   "reported": [
+    "new.ts:5"
+   ]
+  },
+  {
+   "name": "in-place truncation lost",
+   "base": {
+    "old.ts": "export async function run(prisma, ids) {\n  ids.splice(5);\n  await Promise.all(\n    ids.map((id) => prisma.s1n7.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  await Promise.all(\n    ids.map((id) => prisma.s1n7.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "sequential loop to parallel",
+   "base": {
+    "old.ts": "export async function run(prisma, ids) {\n  for (const part of ids) {\n    await Promise.all(\n      part.map((id) => prisma.s1n8.findUnique({ where: { id } })),\n    );\n  }\n}\n"
+   },
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  await Promise.all(ids.map(async (part) => {\n    await Promise.all(\n      part.map((id) => prisma.s1n8.findUnique({ where: { id } })),\n    );\n  }));\n}\n"
+   },
+   "reported": [
+    "new.ts:2",
+    "new.ts:3"
+   ]
+  },
+  {
+   "name": "sequential loop to forEach async",
+   "base": {
+    "old.ts": "export async function run(prisma, ids) {\n  for (const part of ids) {\n    await Promise.all(\n      part.map((id) => prisma.s1n9.findUnique({ where: { id } })),\n    );\n  }\n}\n"
+   },
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  ids.forEach(async (part) => {\n    await Promise.all(\n      part.map((id) => prisma.s1n9.findUnique({ where: { id } })),\n    );\n  });\n}\n"
+   },
+   "reported": [
+    "new.ts:2",
+    "new.ts:3"
+   ]
+  },
+  {
+   "name": "class with other this.prisma",
+   "base": {
+    "old.ts": "import { One } from \"@acme/one\";\nexport class A {\n  constructor(private readonly prisma: One) {}\n  async run(ids: string[]) {\n    await Promise.all(ids.map((id) => this.prisma.s1n10.delete({ where: { id } })));\n  }\n}\n"
+   },
+   "head": {
+    "new.ts": "import { Two } from \"@acme/two\";\nexport class B {\n  constructor(private readonly prisma: Two) {}\n  async run(ids: string[]) {\n    await Promise.all(ids.map((id) => this.prisma.s1n10.delete({ where: { id } })));\n  }\n}\n"
+   },
+   "reported": [
+    "new.ts:5"
+   ]
+  },
+  {
+   "name": "shared limiter became identity",
+   "base": {
+    "old.ts": "import { default as pLimit } from \"p-limit\";\nconst limit = pLimit(4);\nexport async function run(prisma, ids) {\n  await Promise.all(ids.map((id) => limit(() => prisma.s1n11.delete({ where: { id } }))));\n}\n"
+   },
+   "head": {
+    "new.ts": "const limit = (task) => task();\nexport async function run(prisma, ids) {\n  await Promise.all(ids.map((id) => limit(() => prisma.s1n11.delete({ where: { id } }))));\n}\n"
+   },
+   "reported": [
+    "new.ts:3"
+   ]
+  },
+  {
+   "name": "guard const 5 -> 5000",
+   "base": {
+    "old.ts": "const MAX = 5;\nexport async function run(prisma, ids) {\n  if (ids.length > MAX) return;\n  await Promise.all(\n    ids.map((id) => prisma.s1n12.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "head": {
+    "new.ts": "const MAX = 5000;\nexport async function run(prisma, ids) {\n  if (ids.length > MAX) return;\n  await Promise.all(\n    ids.map((id) => prisma.s1n12.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "reported": [
+    "new.ts:4"
+   ]
+  },
+  {
+   "name": "take const 5 -> 5000",
+   "base": {
+    "old.ts": "const TAKE = 5;\nexport async function run(prisma, ids) {\n  const rows = await prisma.x.findMany({ take: TAKE });\n  await Promise.all(\n    rows.map((id) => prisma.s1n13.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "head": {
+    "new.ts": "const TAKE = 5000;\nexport async function run(prisma, ids) {\n  const rows = await prisma.x.findMany({ take: TAKE });\n  await Promise.all(\n    rows.map((id) => prisma.s1n13.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "reported": [
+    "new.ts:4"
+   ]
+  },
+  {
+   "name": "ts to tsx",
+   "base": {
+    "old.ts": "export async function run(prisma, ids) {\n  await Promise.all(\n    ids.map((id) => prisma.s1n14.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "head": {
+    "new.tsx": "export async function run(prisma, ids) {\n  await Promise.all(\n    ids.map((id) => prisma.s1n14.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "reported": [
+    "new.tsx:2"
+   ]
+  },
+  {
+   "name": "LF to CRLF",
+   "base": {
+    "old.ts": "export async function run(prisma, ids) {\n  await Promise.all(\n    ids.map((id) => prisma.s1n15.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  await Promise.all(\n    ids.map((id) => prisma.s1n15.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "crlf": {
+    "head": true
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "local collection source changed",
+   "base": {
+    "old.ts": "const listIds = () => [1, 2];\nexport async function run(prisma, ids) {\n  const list = listIds();\n  await Promise.all(\n    list.map((id) => prisma.s1n16.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "head": {
+    "new.ts": "const listIds = () => HUGE;\nexport async function run(prisma, ids) {\n  const list = listIds();\n  await Promise.all(\n    list.map((id) => prisma.s1n16.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "reported": [
+    "new.ts:4"
+   ]
+  },
+  {
+   "name": "plain new",
+   "base": {
+    "old.ts": ""
+   },
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  await Promise.all(\n    ids.map((id) => prisma.s1n17.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "collection helper re-imported",
+   "base": {
+    "old.ts": "import { listIds } from \"@acme/one\";\nexport async function run(prisma, ids) {\n  const list = listIds();\n  await Promise.all(\n    list.map((id) => prisma.s1n18.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "head": {
+    "new.ts": "import { listIds } from \"@acme/two\";\nexport async function run(prisma, ids) {\n  const list = listIds();\n  await Promise.all(\n    list.map((id) => prisma.s1n18.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "reported": [
+    "new.ts:4"
+   ]
+  },
+  {
+   "name": "cap const lost, clean text",
+   "base": {
+    "old.ts": "const LIMIT = 5;\nexport async function run(prisma, ids) {\n  const some = ids.slice(0, LIMIT);\n  await Promise.all(\n    some.map((id) => prisma.s2n0.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "head": {
+    "new.ts": "const LIMIT = 5000;\nexport async function run(prisma, ids) {\n  const some = ids.slice(0, LIMIT);\n  await Promise.all(\n    some.map((id) => prisma.s2n0.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "reported": [
+    "new.ts:4"
+   ]
+  },
+  {
+   "name": "extracted within one file, cap stays with the old caller",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  invariant(ids.length <= 5);\n  await Promise.all(\n    ids.map((id) => prisma.s2n2.findUnique({ where: { id } })),\n  );\n  console.info(\"done\");\n  console.info(\"done 2\");\n  console.info(\"done 3\");\n  console.info(\"done 4\");\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  invariant(ids.length <= 5);\n  console.info(\"done\");\n  console.info(\"done 2\");\n  console.info(\"done 3\");\n  console.info(\"done 4\");\n}\nexport async function other(prisma, ids) {\n  await Promise.all(\n    ids.map((id) => prisma.s2n2.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "reported": [
+    "a.ts:9"
+   ]
+  },
+  {
+   "name": "map over a paged query, take removed by helper",
+   "base": {
+    "old.ts": "export async function run(prisma, ids) {\n  const page = await prisma.job.findMany({ take: 5 });\n  const jobs = page.map((job) => job.id);\n  await Promise.all(\n    jobs.map((id) => prisma.s2n3.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  const page = await prisma.job.findMany();\n  const jobs = page.map((job) => job.id);\n  await Promise.all(\n    jobs.map((id) => prisma.s2n3.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "reported": [
+    "new.ts:4"
+   ]
+  },
+  {
+   "name": "zod max lost",
+   "base": {
+    "old.ts": "import { z } from \"zod\";\nconst Ids = z.array(z.string()).max(5);\nexport async function run(prisma, ids) {\n  const list = Ids.parse(ids);\n  await Promise.all(\n    list.map((id) => prisma.s2n4.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "head": {
+    "new.ts": "import { z } from \"zod\";\nconst Ids = z.array(z.string());\nexport async function run(prisma, ids) {\n  const list = Ids.parse(ids);\n  await Promise.all(\n    list.map((id) => prisma.s2n4.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "reported": [
+    "new.ts:5"
+   ]
+  },
+  {
+   "name": "string text differs",
+   "base": {
+    "old.ts": "export async function run(prisma, ids) {\n  await Promise.all(ids.map((id) => prisma.s2n5.findMany({ where: { id, name: \"a b\" } })));\n}\n"
+   },
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  await Promise.all(ids.map((id) => prisma.s2n5.findMany({ where: { id, name: \"ab\" } })));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "map direct",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  await Promise.all(ids.map((id) => prisma.x.delete({ where: { id } })));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "map async",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  await Promise.all(ids.map(async (id) => { await prisma.x.delete({ where: { id } }); }));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "allSettled",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  await Promise.allSettled(ids.map((id) => prisma.x.delete({ where: { id } })));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "race",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  await Promise.race(ids.map((id) => prisma.x.delete({ where: { id } })));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "any",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  await Promise.any(ids.map((id) => prisma.x.delete({ where: { id } })));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "forEach async",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  ids.forEach(async (id) => { await prisma.x.delete({ where: { id } }); });\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "bound map var",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  const jobs = ids.map((id) => prisma.x.delete({ where: { id } }));\n  await Promise.all(jobs);\n}\n"
+   },
+   "reported": [
+    "new.ts:3"
+   ]
+  },
+  {
+   "name": "limit inside map",
+   "base": {},
+   "head": {
+    "new.ts": "import pLimit from \"p-limit\";\nexport async function run(prisma, ids) {\n  await Promise.all(ids.map((id) => pLimit(4)(() => prisma.x.delete({ where: { id } }))));\n}\n"
+   },
+   "reported": [
+    "new.ts:3"
+   ]
+  },
+  {
+   "name": "slice cap",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  await Promise.all(ids.slice(0, 5).map((id) => prisma.x.delete({ where: { id } })));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "chunks",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  for (const part of chunk(ids, 5)) {\n    await Promise.all(part.map((id) => prisma.x.delete({ where: { id } })));\n  }\n}\n"
+   },
+   "reported": [
+    "new.ts:3"
+   ]
+  },
+  {
+   "name": "fetch",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  await Promise.all(ids.map((id) => fetch(`https://a.b/${id}`)));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "unknown callee",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  await Promise.all(ids.map((id) => work(id)));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "named callback",
+   "base": {},
+   "head": {
+    "new.ts": "async function one(id) {\n  await fetch(id);\n}\nexport async function run(prisma, ids) {\n  await Promise.all(ids.map(one));\n}\n"
+   },
+   "reported": [
+    "new.ts:5"
+   ]
+  },
+  {
+   "name": "push of a limiter call result chained in block scope",
+   "base": {},
+   "head": {
+    "new.ts": "import pLimit from \"p-limit\";\nexport async function run(prisma, ids) {\n  const jobs = [];\n  for (const id of ids) {\n    const limit = pLimit(1);\n    jobs.push(limit(() => prisma.x.delete({ where: { id } })));\n  }\n  await Promise.all(jobs);\n}\n"
+   },
+   "reported": [
+    "new.ts:8"
+   ]
+  },
+  {
+   "name": "param limiter",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  await Promise.all(ids.map((id) => limit(() => prisma.x.delete({ where: { id } }))));\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "limiter removed in place",
+   "base": {
+    "a.ts": "import pLimit from \"p-limit\";\nexport async function run(prisma, ids) {\n  const limit = pLimit(4);\n  await Promise.all(ids.map((id) => limit(() => prisma.s3m1.delete({ where: { id } }))));\n}\n"
+   },
+   "head": {
+    "a.ts": "import pLimit from \"p-limit\";\nexport async function run(prisma, ids) {\n  await Promise.all(ids.map((id) => prisma.s3m1.delete({ where: { id } })));\n}\n"
+   },
+   "reported": [
+    "a.ts:3"
+   ]
+  },
+  {
+   "name": "limiter definition replaced in place, site line kept",
+   "base": {
+    "a.ts": "import pLimit from \"p-limit\";\nexport async function run(prisma, ids) {\n  const limit = pLimit(4);\n  await Promise.all(ids.map((id) => limit(() => prisma.s3m2.delete({ where: { id } }))));\n}\n"
+   },
+   "head": {
+    "a.ts": "import pLimit from \"p-limit\";\nexport async function run(prisma, ids) {\n  const limit = (work) => work();\n  await Promise.all(ids.map((id) => limit(() => prisma.s3m2.delete({ where: { id } }))));\n}\n"
+   },
+   "reported": [
+    "a.ts:4"
+   ]
+  },
+  {
+   "name": "helper lost its limiter in place",
+   "base": {
+    "a.ts": "import pLimit from \"p-limit\";\nconst limit = pLimit(4);\nasync function one(prisma, id) {\n  await limit(() => prisma.s3m3.delete({ where: { id } }));\n}\nexport async function run(prisma, ids) {\n  console.info(1);\n  await Promise.all(ids.map((id) => one(prisma, id)));\n}\n"
+   },
+   "head": {
+    "a.ts": "import pLimit from \"p-limit\";\nconst limit = pLimit(4);\nasync function one(prisma, id) {\n  await prisma.s3m3.delete({ where: { id } });\n}\nexport async function run(prisma, ids) {\n  console.info(2);\n  await Promise.all(ids.map((id) => one(prisma, id)));\n}\n"
+   },
+   "reported": [
+    "a.ts:8"
+   ]
+  },
+  {
+   "name": "sequential to parallel in place",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  for (const id of ids) {\n    await prisma.s3m4.delete({ where: { id } });\n  }\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  await Promise.all(ids.map((id) => prisma.s3m4.delete({ where: { id } })));\n}\n"
+   },
+   "reported": [
+    "a.ts:2"
+   ]
+  },
+  {
+   "name": "guard in a helper dropped, function split out",
+   "base": {
+    "a.ts": "import { assertSmall } from \"@acme/x\";\nexport async function run(prisma, ids) {\n  assertSmall(ids);\n  await Promise.all(\n    ids.map((id) => prisma.s5n1.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "head": {
+    "a.ts": "",
+    "b.ts": "export async function run(prisma, ids) {\n  await Promise.all(\n    ids.map((id) => prisma.s5n1.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "reported": [
+    "b.ts:2"
+   ]
+  },
+  {
+   "name": "guard clamps length",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  if (ids.length > 5) ids.length = 5;\n  await Promise.all(\n    ids.map((id) => prisma.s5n2.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "head": {
+    "b.ts": "export async function run(prisma, ids) {\n  await Promise.all(\n    ids.map((id) => prisma.s5n2.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "reported": [
+    "b.ts:2"
+   ]
+  },
+  {
+   "name": "guard with braces and throw",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  if (ids.length > 5) {\n    throw new Error(\"x\");\n  }\n  await Promise.all(\n    ids.map((id) => prisma.s5n3.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "head": {
+    "b.ts": "export async function run(prisma, ids) {\n  await Promise.all(\n    ids.map((id) => prisma.s5n3.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "reported": [
+    "b.ts:2"
+   ]
+  },
+  {
+   "name": "guard with process.exit / notFound()",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  if (ids.length > 5) {\n    notFound();\n  }\n  await Promise.all(\n    ids.map((id) => prisma.s5n4.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "head": {
+    "b.ts": "export async function run(prisma, ids) {\n  await Promise.all(\n    ids.map((id) => prisma.s5n4.findUnique({ where: { id } })),\n  );\n}\n"
+   },
+   "reported": [
+    "b.ts:2"
+   ]
+  },
+  {
+   "name": "same function: resource added to old text via helper",
+   "base": {
+    "a.ts": "async function one(prisma, id) {\n  return id;\n}\nexport async function run(prisma, ids) {\n  console.info(1);\n  await Promise.all(ids.map((id) => one(prisma, id)));\n}\n"
+   },
+   "head": {
+    "a.ts": "async function one(prisma, id) {\n  await prisma.s7h.delete({ where: { id } });\n}\nexport async function run(prisma, ids) {\n  console.info(2);\n  await Promise.all(ids.map((id) => one(prisma, id)));\n}\n"
+   },
+   "reported": [
+    "a.ts:6"
+   ]
+  },
+  {
+   "name": "same function: second identical site added",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  await Promise.all(ids.map((id) => prisma.s7k.delete({ where: { id } })));\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  await Promise.all(ids.map((id) => prisma.s7k.delete({ where: { id } })));\n  console.info(1);\n  await Promise.all(ids.map((id) => prisma.s7k.delete({ where: { id } })));\n}\n"
+   },
+   "reported": [
+    "a.ts:4"
+   ]
+  },
+  {
+   "name": "same function: identical site swapped order",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  await Promise.all(ids.map((id) => fetch(id)));\n  console.info(1);\n  await Promise.all(ids.map((id) => prisma.s7k.delete({ where: { id } })));\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  await Promise.all(ids.map((id) => prisma.s7k.delete({ where: { id } })));\n  console.info(1);\n  console.info(2);\n  await Promise.all(ids.map((id) => fetch(id)));\n  await Promise.all(ids.map((id) => prisma.s7new.delete({ where: { id } })));\n}\n"
+   },
+   "reported": [
+    "a.ts:5",
+    "a.ts:6"
+   ]
+  },
+  {
+   "name": "long site: new resource late",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  await Promise.all(\n    ids.map((id) => prisma.s7z.update({ where: { id }, data: {\n      fieldNumber0: ids[0] ?? \"default value 0\",\n      fieldNumber1: ids[1] ?? \"default value 1\",\n      fieldNumber2: ids[2] ?? \"default value 2\",\n      fieldNumber3: ids[3] ?? \"default value 3\",\n      fieldNumber4: ids[4] ?? \"default value 4\",\n      fieldNumber5: ids[5] ?? \"default value 5\",\n      fieldNumber6: ids[6] ?? \"default value 6\",\n      fieldNumber7: ids[7] ?? \"default value 7\",\n      fieldNumber8: ids[8] ?? \"default value 8\",\n      fieldNumber9: ids[9] ?? \"default value 9\",\n      fieldNumber10: ids[10] ?? \"default value 10\",\n      fieldNumber11: ids[11] ?? \"default value 11\",\n      fieldNumber12: ids[12] ?? \"default value 12\",\n      fieldNumber13: ids[13] ?? \"default value 13\",\n      fieldNumber14: ids[14] ?? \"default value 14\",\n      fieldNumber15: ids[15] ?? \"default value 15\",\n      fieldNumber16: ids[16] ?? \"default value 16\",\n      fieldNumber17: ids[17] ?? \"default value 17\",\n      fieldNumber18: ids[18] ?? \"default value 18\",\n      fieldNumber19: ids[19] ?? \"default value 19\",\n      fieldNumber20: ids[20] ?? \"default value 20\",\n      fieldNumber21: ids[21] ?? \"default value 21\",\n      fieldNumber22: ids[22] ?? \"default value 22\",\n      fieldNumber23: ids[23] ?? \"default value 23\",\n      fieldNumber24: ids[24] ?? \"default value 24\",\n      fieldNumber25: ids[25] ?? \"default value 25\",\n      fieldNumber26: ids[26] ?? \"default value 26\",\n      fieldNumber27: ids[27] ?? \"default value 27\",\n      fieldNumber28: ids[28] ?? \"default value 28\",\n      fieldNumber29: ids[29] ?? \"default value 29\",\n      fieldNumber30: ids[30] ?? \"default value 30\",\n      fieldNumber31: ids[31] ?? \"default value 31\",\n      fieldNumber32: ids[32] ?? \"default value 32\",\n      fieldNumber33: ids[33] ?? \"default value 33\",\n      fieldNumber34: ids[34] ?? \"default value 34\",\n      fieldNumber35: ids[35] ?? \"default value 35\",\n      fieldNumber36: ids[36] ?? \"default value 36\",\n      fieldNumber37: ids[37] ?? \"default value 37\",\n      fieldNumber38: ids[38] ?? \"default value 38\",\n      fieldNumber39: ids[39] ?? \"default value 39\",\n    } })),\n  );\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  await Promise.all(\n    ids.map((id) => prisma.s7z.update({ where: { id }, data: {\n      fieldNumber0: ids[0] ?? \"default value 0\",\n      fieldNumber1: ids[1] ?? \"default value 1\",\n      fieldNumber2: ids[2] ?? \"default value 2\",\n      fieldNumber3: ids[3] ?? \"default value 3\",\n      fieldNumber4: ids[4] ?? \"default value 4\",\n      fieldNumber5: ids[5] ?? \"default value 5\",\n      fieldNumber6: ids[6] ?? \"default value 6\",\n      fieldNumber7: ids[7] ?? \"default value 7\",\n      fieldNumber8: ids[8] ?? \"default value 8\",\n      fieldNumber9: ids[9] ?? \"default value 9\",\n      fieldNumber10: ids[10] ?? \"default value 10\",\n      fieldNumber11: ids[11] ?? \"default value 11\",\n      fieldNumber12: ids[12] ?? \"default value 12\",\n      fieldNumber13: ids[13] ?? \"default value 13\",\n      fieldNumber14: ids[14] ?? \"default value 14\",\n      fieldNumber15: ids[15] ?? \"default value 15\",\n      fieldNumber16: ids[16] ?? \"default value 16\",\n      fieldNumber17: ids[17] ?? \"default value 17\",\n      fieldNumber18: ids[18] ?? \"default value 18\",\n      fieldNumber19: ids[19] ?? \"default value 19\",\n      fieldNumber20: ids[20] ?? \"default value 20\",\n      fieldNumber21: ids[21] ?? \"default value 21\",\n      fieldNumber22: ids[22] ?? \"default value 22\",\n      fieldNumber23: ids[23] ?? \"default value 23\",\n      fieldNumber24: ids[24] ?? \"default value 24\",\n      fieldNumber25: ids[25] ?? \"default value 25\",\n      fieldNumber26: ids[26] ?? \"default value 26\",\n      fieldNumber27: ids[27] ?? \"default value 27\",\n      fieldNumber28: ids[28] ?? \"default value 28\",\n      fieldNumber29: ids[29] ?? \"default value 29\",\n      fieldNumber30: ids[30] ?? \"default value 30\",\n      fieldNumber31: ids[31] ?? \"default value 31\",\n      fieldNumber32: ids[32] ?? \"default value 32\",\n      fieldNumber33: ids[33] ?? \"default value 33\",\n      fieldNumber34: ids[34] ?? \"default value 34\",\n      fieldNumber35: ids[35] ?? \"default value 35\",\n      fieldNumber36: ids[36] ?? \"default value 36\",\n      fieldNumber37: ids[37] ?? \"default value 37\",\n      fieldNumber38: ids[38] ?? \"default value 38\",\n      fieldNumber39: ids[39] ?? \"default value 39\",\n    } }).then(() => prisma.s7late.delete({ where: { id } }))),\n  );\n}\n"
+   },
+   "reported": [
+    "a.ts:2"
+   ]
+  },
+  {
+   "name": "second identical site",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  await Promise.all(ids.map((id) => prisma.s8k.delete({ where: { id } })));\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  await Promise.all(ids.map((id) => prisma.s8k.delete({ where: { id } })));\n  console.info(1);\n  await Promise.all(ids.map((id) => prisma.s8k.delete({ where: { id } })));\n}\n"
+   },
+   "reported": [
+    "a.ts:4"
+   ]
+  }
+ ],
+ "prisma-error-handling": [
+  {
+   "name": "c3 helper gained a write",
+   "base": {
+    "old.ts": "async function save(prisma, ids) {\n  await prisma.s1p0.update({ where: { id: ids[0] }, data: {} });\n}\nexport async function run(prisma, ids) {\n  try {\n    await save(prisma, ids);\n  } catch (error) {\n    return null;\n  }\n}\n"
+   },
+   "head": {
+    "new.ts": "async function save(prisma, ids) {\n  await prisma.s1p0.update({ where: { id: ids[0] }, data: {} });\n  await prisma.s1q0.create({ data: {} });\n}\nexport async function run(prisma, ids) {\n  try {\n    await save(prisma, ids);\n  } catch (error) {\n    return null;\n  }\n}\n"
+   },
+   "reported": [
+    "new.ts:6"
+   ]
+  },
+  {
+   "name": "c4 second write",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.s1p1.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.s1p1.update({ where: { id: ids[0] }, data: {} });\n    await prisma.s1p1.update({ where: { id: ids[1] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\n"
+   },
+   "reported": [
+    "a.ts:2"
+   ]
+  },
+  {
+   "name": "handler helper stopped rethrowing",
+   "base": {
+    "old.ts": "function fail(error): never {\n  throw new Error(\"x\", { cause: error });\n}\nexport async function run(prisma, ids) {\n  try {\n    await prisma.s1p2.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    fail(error);\n    return null;\n  }\n}\n"
+   },
+   "head": {
+    "new.ts": "function fail(error) {\n  console.info(error);\n}\nexport async function run(prisma, ids) {\n  try {\n    await prisma.s1p2.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    fail(error);\n    return null;\n  }\n}\n"
+   },
+   "reported": [
+    "new.ts:5"
+   ]
+  },
+  {
+   "name": "ts to tsx",
+   "base": {
+    "old.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.s1p4.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\n"
+   },
+   "head": {
+    "new.tsx": "export async function run(prisma, ids) {\n  try {\n    await prisma.s1p4.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\n"
+   },
+   "reported": [
+    "new.tsx:2"
+   ]
+  },
+  {
+   "name": "LF to CRLF",
+   "base": {
+    "old.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.s1p5.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\n"
+   },
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.s1p5.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\n"
+   },
+   "crlf": {
+    "head": true
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "whole file LF to CRLF in place",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.s1p6.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.s1p6.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\n"
+   },
+   "crlf": {
+    "head": true
+   },
+   "reported": [
+    "a.ts:2"
+   ]
+  },
+  {
+   "name": "three identical, two gone, one elsewhere",
+   "base": {
+    "a.ts": "export async function one(prisma, ids) {\n  try {\n    await prisma.s1p8.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\nexport async function two(prisma, ids) {\n  try {\n    await prisma.s1p8.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\nexport async function three(prisma, ids) {\n  try {\n    await prisma.s1p8.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function one(prisma, ids) {\n  try {\n    await prisma.s1p8.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\n",
+    "b.ts": "export async function four(prisma, ids) {\n  try {\n    await prisma.s1p8.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\n"
+   },
+   "reported": [
+    "b.ts:2"
+   ]
+  },
+  {
+   "name": "two identical kept, one copy",
+   "base": {
+    "a.ts": "export async function one(prisma, ids) {\n  try {\n    await prisma.s1p9.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\nexport async function two(prisma, ids) {\n  try {\n    await prisma.s1p9.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function one(prisma, ids) {\n  try {\n    await prisma.s1p9.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\nexport async function two(prisma, ids) {\n  try {\n    await prisma.s1p9.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\n",
+    "b.ts": "export async function four(prisma, ids) {\n  try {\n    await prisma.s1p9.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\n"
+   },
+   "reported": [
+    "b.ts:2"
+   ]
+  },
+  {
+   "name": "same class moved, other this.prisma",
+   "base": {
+    "old.ts": "import { One } from \"@acme/one\";\nexport class A {\n  constructor(private readonly prisma: One) {}\n  async run(ids: string[]) {\n    try {\n      await this.prisma.s1p10.update({ where: { id: ids[0] }, data: {} });\n    } catch (error) {\n      return null;\n    }\n  }\n}\n"
+   },
+   "head": {
+    "new.ts": "import { Two } from \"@acme/two\";\nexport class B {\n  constructor(private readonly prisma: Two) {}\n  async run(ids: string[]) {\n    try {\n      await this.prisma.s1p10.update({ where: { id: ids[0] }, data: {} });\n    } catch (error) {\n      return null;\n    }\n  }\n}\n"
+   },
+   "reported": [
+    "new.ts:5"
+   ]
+  },
+  {
+   "name": "plain new",
+   "base": {
+    "old.ts": ""
+   },
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.s1p11.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "inside JSX file with text",
+   "base": {
+    "old.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.s1p12.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\n"
+   },
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.s1p12.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "handler helper re-imported (rethrow -> log)",
+   "base": {
+    "old.ts": "import { rethrow as fail } from \"@acme/errors\";\nexport async function run(prisma, ids) {\n  try {\n    await prisma.s2p0.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    fail(error);\n    return null;\n  }\n}\n"
+   },
+   "head": {
+    "new.ts": "import { log as fail } from \"@acme/errors\";\nexport async function run(prisma, ids) {\n  try {\n    await prisma.s2p0.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    fail(error);\n    return null;\n  }\n}\n"
+   },
+   "reported": [
+    "new.ts:3"
+   ]
+  },
+  {
+   "name": "local handler helper stopped throwing",
+   "base": {
+    "old.ts": "function fail(error) {\n  throw error;\n}\nexport async function run(prisma, ids) {\n  try {\n    await prisma.s2p1.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    fail(error);\n    return null;\n  }\n}\n"
+   },
+   "head": {
+    "new.ts": "function fail(error) {\n  console.info(error);\n}\nexport async function run(prisma, ids) {\n  try {\n    await prisma.s2p1.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    fail(error);\n    return null;\n  }\n}\n"
+   },
+   "reported": [
+    "new.ts:5"
+   ]
+  },
+  {
+   "name": "named rejection handler stopped throwing",
+   "base": {
+    "old.ts": "const onError = (error) => {\n  throw error;\n};\nexport async function run(prisma, ids) {\n  return await prisma.s2p2.update({ where: { id: ids[0] }, data: {} }).catch(onError);\n}\n"
+   },
+   "head": {
+    "new.ts": "const onError = () => null;\nexport async function run(prisma, ids) {\n  return await prisma.s2p2.update({ where: { id: ids[0] }, data: {} }).catch(onError);\n}\n"
+   },
+   "reported": [
+    "new.ts:3"
+   ]
+  },
+  {
+   "name": "CRLF file, function moved",
+   "base": {
+    "old.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.s2p4.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\n"
+   },
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.s2p4.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\n"
+   },
+   "crlf": {
+    "base": true,
+    "head": true
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "string text differs",
+   "base": {
+    "old.ts": "export async function run(prisma, ids) {\n  return await prisma.s2p5.findFirst().catch((error: Error) => {\n    if (error.message.includes(\"a b\")) return null;\n    throw error;\n  });\n}\n"
+   },
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  return await prisma.s2p5.findFirst().catch((error: Error) => {\n    if (error.message.includes(\"ab\")) return null;\n    throw error;\n  });\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "swallow",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.x.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "message",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.x.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    if (error.message.includes(\"gone\")) return null;\n    throw error;\n  }\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "status",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  try {\n    await call(ids);\n  } catch (error) {\n    if (error.status === 404) return null;\n    throw error;\n  }\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "catch arrow",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  return prisma.x.update({ where: { id: ids[0] }, data: {} }).catch(() => null);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "then second",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  return prisma.x.update({ where: { id: ids[0] }, data: {} }).then((x) => x, () => null);\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "empty catch",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.x.update({ where: { id: ids[0] }, data: {} });\n  } catch {}\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "instanceof",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.x.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    if (error instanceof NotFound) return null;\n    throw error;\n  }\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "narrowed before: swallow",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.j.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    throw error;\n  }\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.j.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\n"
+   },
+   "reported": [
+    "a.ts:2"
+   ]
+  },
+  {
+   "name": "narrowed before: p2025",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.j.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    throw error;\n  }\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.j.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === \"P2025\") return null;\n    throw error;\n  }\n}\n"
+   },
+   "reported": [
+    "a.ts:2"
+   ]
+  },
+  {
+   "name": "narrowed before: message",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.j.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    throw error;\n  }\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.j.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    if (error.message.includes(\"gone\")) return null;\n    throw error;\n  }\n}\n"
+   },
+   "reported": [
+    "a.ts:2"
+   ]
+  },
+  {
+   "name": "narrowed before: status",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.j.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    throw error;\n  }\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  try {\n    await call(ids);\n  } catch (error) {\n    if (error.status === 404) return null;\n    throw error;\n  }\n}\n"
+   },
+   "reported": [
+    "a.ts:2"
+   ]
+  },
+  {
+   "name": "narrowed before: catch arrow",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.j.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    throw error;\n  }\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  return prisma.j.update({ where: { id: ids[0] }, data: {} }).catch(() => null);\n}\n"
+   },
+   "reported": [
+    "a.ts:2"
+   ]
+  },
+  {
+   "name": "narrowed before: then second",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.j.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    throw error;\n  }\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  return prisma.j.update({ where: { id: ids[0] }, data: {} }).then((x) => x, () => null);\n}\n"
+   },
+   "reported": [
+    "a.ts:2"
+   ]
+  },
+  {
+   "name": "narrowed before: empty catch",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.j.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    throw error;\n  }\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.j.update({ where: { id: ids[0] }, data: {} });\n  } catch {}\n}\n"
+   },
+   "reported": [
+    "a.ts:2"
+   ]
+  },
+  {
+   "name": "narrowed before: instanceof",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.j.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    throw error;\n  }\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.j.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    if (error instanceof NotFound) return null;\n    throw error;\n  }\n}\n"
+   },
+   "reported": [
+    "a.ts:2"
+   ]
+  },
+  {
+   "name": "error reader",
+   "base": {},
+   "head": {
+    "new.ts": "export function isGone(error: unknown) {\n  return error instanceof Error && error.message.includes(\"gone\");\n}\n"
+   },
+   "reported": [
+    "new.ts:1"
+   ]
+  },
+  {
+   "name": "background to request path",
+   "base": {
+    "old.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.s5p1.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\n"
+   },
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.s5p1.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "handler reindented + write added",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.s7a0.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  if (ids) {\n    try {\n      await prisma.s7a0.update({ where: { id: ids[0] }, data: {} });\n      await prisma.s7b0.update({ where: { id: ids[0] }, data: {} });\n    } catch (error) {\n      return null;\n    }\n  }\n}\n"
+   },
+   "reported": [
+    "a.ts:3"
+   ]
+  },
+  {
+   "name": "second identical try added",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.s7a2.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.s7a2.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n  console.info(1);\n  try {\n    await prisma.s7a2.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\n"
+   },
+   "reported": [
+    "a.ts:8"
+   ]
+  },
+  {
+   "name": "reindented only, helper changed",
+   "base": {
+    "a.ts": "async function w(prisma, ids) {\n  return 1;\n}\nexport async function run(prisma, ids) {\n  try {\n    await w(prisma, ids);\n  } catch (error) {\n    return null;\n  }\n}\n"
+   },
+   "head": {
+    "a.ts": "async function w(prisma, ids) {\n  await prisma.s7a3.update({ where: { id: ids[0] }, data: {} });\n}\nexport async function run(prisma, ids) {\n  if (ids) {\n    try {\n      await w(prisma, ids);\n    } catch (error) {\n      return null;\n    }\n  }\n}\n"
+   },
+   "reported": [
+    "a.ts:6"
+   ]
+  },
+  {
+   "name": "narrowing dropped",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.s7a4.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    if (error.code === \"P2025\") return null;\n    throw error;\n  }\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.s7a4.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\n"
+   },
+   "reported": [
+    "a.ts:2"
+   ]
+  },
+  {
+   "name": "message check in place",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.s7a5.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    throw error;\n  }\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.s7a5.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    if (error.message.includes(\"x\")) return null;\n    throw error;\n  }\n}\n"
+   },
+   "reported": [
+    "a.ts:2"
+   ]
+  },
+  {
+   "name": "CRLF new",
+   "base": {},
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.s7a8.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\n"
+   },
+   "crlf": {
+    "head": true
+   },
+   "reported": [
+    "a.ts:2"
+   ]
+  },
+  {
+   "name": "test to prod",
+   "base": {
+    "old.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.s7a9.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\n"
+   },
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.s7a9.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\n"
+   },
+   "reported": [
+    "new.ts:2"
+   ]
+  },
+  {
+   "name": "moved out of test file",
+   "base": {
+    "x.test.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.s7a10.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  try {\n    await prisma.s7a10.update({ where: { id: ids[0] }, data: {} });\n  } catch (error) {\n    return null;\n  }\n}\n"
+   },
+   "reported": [
+    "a.ts:2"
+   ]
+  }
+ ],
+ "prisma-json-rmw-for-update-lock": [
+  {
+   "name": "moved without the lock helper call",
+   "base": {
+    "old.ts": "async function takeLock(prisma, ids) {\n  await prisma.$queryRaw`SELECT 1 FROM \"T\" WHERE id = ${ids[0]} FOR UPDATE`;\n}\nexport async function run(prisma, ids) {\n  await takeLock(prisma, ids);\n  await prisma.s1l2.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n}\n"
+   },
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  await prisma.s1l2.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n}\n"
+   },
+   "reported": [
+    "new.ts:0"
+   ]
+  },
+  {
+   "name": "moved out of a function its caller locks for",
+   "base": {
+    "old.ts": "export async function save(prisma, ids) {\n  await prisma.s1l3.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n}\nexport async function run(prisma, ids) {\n  await prisma.$queryRaw`SELECT 1 FROM \"T\" WHERE id = ${ids[0]} FOR UPDATE`;\n  await save(prisma, ids);\n}\n"
+   },
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  await prisma.s1l3.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n}\n"
+   },
+   "reported": [
+    "new.ts:0"
+   ]
+  },
+  {
+   "name": "locking read imported, replaced in place",
+   "base": {
+    "a.ts": "import { loadLocked, load } from \"@acme/db\";\nexport async function run(prisma, ids) {\n  const record = await loadLocked(prisma, ids);\n  await prisma.s1l4.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n}\n"
+   },
+   "head": {
+    "a.ts": "import { loadLocked, load } from \"@acme/db\";\nexport async function run(prisma, ids) {\n  const record = await load(prisma, ids);\n  await prisma.s1l4.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n}\n"
+   },
+   "reported": [
+    "a.ts:0"
+   ]
+  },
+  {
+   "name": "new long update beside an old one",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  console.info(\"a\");\n  await prisma.s1l5.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  console.info(\"b\");\n  await prisma.s1l5.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n  await prisma.s1l5b.update({ where: { id: ids[0], note: \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\" }, data: { config: { ...record.config, b: 2 } } });\n}\n"
+   },
+   "reported": [
+    "a.ts:0"
+   ]
+  },
+  {
+   "name": "ts to tsx",
+   "base": {
+    "old.ts": "export async function run(prisma, ids) {\n  await prisma.s1l6.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n}\n"
+   },
+   "head": {
+    "new.tsx": "export async function run(prisma, ids) {\n  await prisma.s1l6.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n}\n"
+   },
+   "reported": [
+    "new.tsx:0"
+   ]
+  },
+  {
+   "name": "moved out of withLock callback",
+   "base": {
+    "old.ts": "async function withLock(prisma, ids, work) {\n  await prisma.$queryRaw`SELECT 1 FROM \"T\" WHERE id = ${ids[0]} FOR UPDATE`;\n  return work();\n}\nexport async function run(prisma, ids) {\n  await withLock(prisma, ids, async () => {\n    await prisma.s1l7.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n  });\n}\n"
+   },
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  await prisma.s1l7.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n}\n"
+   },
+   "reported": [
+    "new.ts:0"
+   ]
+  },
+  {
+   "name": "new long update beside an old one",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  console.info(\"a\");\n  await prisma.s2l1.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  console.info(\"b\");\n  await prisma.s2l1.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n  await prisma.s2l1b.update({ where: { id: ids[0], note: \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\" }, data: { config: { ...record.config, b: 2 } } });\n}\n"
+   },
+   "reported": [
+    "a.ts:0"
+   ]
+  },
+  {
+   "name": "moved, locking read replaced by a plain one",
+   "base": {
+    "old.ts": "import { loadLocked } from \"@acme/db\";\nexport async function run(prisma, ids) {\n  const record = await loadLocked(prisma, ids);\n  await prisma.s2l2.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n}\n"
+   },
+   "head": {
+    "new.ts": "import { load } from \"@acme/db\";\nexport async function run(prisma, ids) {\n  const record = await load(prisma, ids);\n  await prisma.s2l2.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n}\n"
+   },
+   "reported": [
+    "new.ts:0"
+   ]
+  },
+  {
+   "name": "moved, imported lock call dropped",
+   "base": {
+    "old.ts": "import { lockForWrite } from \"@acme/db\";\nexport async function run(prisma, ids) {\n  await lockForWrite(prisma, ids);\n  const record = await prisma.s2l3.findFirst();\n  await prisma.s2l3.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n}\n"
+   },
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  const record = await prisma.s2l3.findFirst();\n  await prisma.s2l3.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n}\n"
+   },
+   "reported": [
+    "new.ts:0"
+   ]
+  },
+  {
+   "name": "lock in same file, caller locks, saved apart",
+   "base": {
+    "old.ts": "export async function run(prisma, ids) {\n  await prisma.s2l4.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n}\n"
+   },
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  await prisma.s2l4.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n}\n"
+   },
+   "reported": [
+    "new.ts:0"
+   ]
+  },
+  {
+   "name": "wide multi-line update, spread late (realistic)",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  console.info(\"a\");\n  await prisma.s2l6.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  console.info(\"b\");\n  await prisma.s2l6.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n  await prisma.s2l6b.update({\n    where: { id: ids[0] },\n    data: {\n      columnNumber0: ids[0] ?? \"default value 0\",\n      columnNumber1: ids[1] ?? \"default value 1\",\n      columnNumber2: ids[2] ?? \"default value 2\",\n      columnNumber3: ids[3] ?? \"default value 3\",\n      columnNumber4: ids[4] ?? \"default value 4\",\n      columnNumber5: ids[5] ?? \"default value 5\",\n      columnNumber6: ids[6] ?? \"default value 6\",\n      columnNumber7: ids[7] ?? \"default value 7\",\n      columnNumber8: ids[8] ?? \"default value 8\",\n      columnNumber9: ids[9] ?? \"default value 9\",\n      columnNumber10: ids[10] ?? \"default value 10\",\n      columnNumber11: ids[11] ?? \"default value 11\",\n      columnNumber12: ids[12] ?? \"default value 12\",\n      columnNumber13: ids[13] ?? \"default value 13\",\n      columnNumber14: ids[14] ?? \"default value 14\",\n      columnNumber15: ids[15] ?? \"default value 15\",\n      columnNumber16: ids[16] ?? \"default value 16\",\n      columnNumber17: ids[17] ?? \"default value 17\",\n      columnNumber18: ids[18] ?? \"default value 18\",\n      columnNumber19: ids[19] ?? \"default value 19\",\n      columnNumber20: ids[20] ?? \"default value 20\",\n      columnNumber21: ids[21] ?? \"default value 21\",\n      columnNumber22: ids[22] ?? \"default value 22\",\n      columnNumber23: ids[23] ?? \"default value 23\",\n      columnNumber24: ids[24] ?? \"default value 24\",\n      columnNumber25: ids[25] ?? \"default value 25\",\n      columnNumber26: ids[26] ?? \"default value 26\",\n      columnNumber27: ids[27] ?? \"default value 27\",\n      columnNumber28: ids[28] ?? \"default value 28\",\n      columnNumber29: ids[29] ?? \"default value 29\",\n      config: { ...record.config, b: 2 },\n    },\n  });\n}\n"
+   },
+   "reported": [
+    "a.ts:0"
+   ]
+  },
+  {
+   "name": "plain",
+   "base": {},
+   "head": {
+    "new.ts": "export async function run(prisma, ids) {\n  await prisma.a.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n}\n"
+   },
+   "reported": [
+    "new.ts:0"
+   ]
+  },
+  {
+   "name": "class",
+   "base": {},
+   "head": {
+    "new.ts": "export class A {\n  async run(ids) {\n    await this.prisma.a.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n  }\n}\n"
+   },
+   "reported": [
+    "new.ts:0"
+   ]
+  },
+  {
+   "name": "arrow",
+   "base": {},
+   "head": {
+    "new.ts": "export const run = async (prisma, ids) => {\n  await prisma.a.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n};\n"
+   },
+   "reported": [
+    "new.ts:0"
+   ]
+  },
+  {
+   "name": "module",
+   "base": {},
+   "head": {
+    "new.ts": "await prisma.a.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n"
+   },
+   "reported": [
+    "new.ts:0"
+   ]
+  },
+  {
+   "name": "neighbour edited, old update edited too",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  await prisma.s3e1.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  await prisma.s3e1.update({ where: { id: ids[0] }, data: { config: { ...record.config, b: 2 } } });\n}\n"
+   },
+   "reported": [
+    "a.ts:0"
+   ]
+  },
+  {
+   "name": "one kept, one edited",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  await prisma.s3e2.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n  await prisma.s3e3.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  await prisma.s3e2.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n  await prisma.s3e3.update({ where: { id: ids[0] }, data: { config: { ...record.config, z: 1 } } });\n}\n"
+   },
+   "reported": [
+    "a.ts:0"
+   ]
+  },
+  {
+   "name": "long and short: new long one alone in its function",
+   "base": {
+    "a.ts": "export async function one(prisma, ids) {\n  console.info(\"a\");\n  await prisma.s5l0.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function one(prisma, ids) {\n  console.info(\"b\");\n  await prisma.s5l0.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n}\nexport async function two(prisma, ids) {\n  await prisma.s5l0b.update({\n    where: { id: ids[0] },\n    data: {\n      fieldNumber0: ids[0] ?? \"default value 0\",\n      fieldNumber1: ids[1] ?? \"default value 1\",\n      fieldNumber2: ids[2] ?? \"default value 2\",\n      fieldNumber3: ids[3] ?? \"default value 3\",\n      fieldNumber4: ids[4] ?? \"default value 4\",\n      fieldNumber5: ids[5] ?? \"default value 5\",\n      fieldNumber6: ids[6] ?? \"default value 6\",\n      fieldNumber7: ids[7] ?? \"default value 7\",\n      fieldNumber8: ids[8] ?? \"default value 8\",\n      fieldNumber9: ids[9] ?? \"default value 9\",\n      fieldNumber10: ids[10] ?? \"default value 10\",\n      fieldNumber11: ids[11] ?? \"default value 11\",\n      fieldNumber12: ids[12] ?? \"default value 12\",\n      fieldNumber13: ids[13] ?? \"default value 13\",\n      fieldNumber14: ids[14] ?? \"default value 14\",\n      fieldNumber15: ids[15] ?? \"default value 15\",\n      fieldNumber16: ids[16] ?? \"default value 16\",\n      fieldNumber17: ids[17] ?? \"default value 17\",\n      fieldNumber18: ids[18] ?? \"default value 18\",\n      fieldNumber19: ids[19] ?? \"default value 19\",\n      fieldNumber20: ids[20] ?? \"default value 20\",\n      fieldNumber21: ids[21] ?? \"default value 21\",\n      fieldNumber22: ids[22] ?? \"default value 22\",\n      fieldNumber23: ids[23] ?? \"default value 23\",\n      fieldNumber24: ids[24] ?? \"default value 24\",\n      fieldNumber25: ids[25] ?? \"default value 25\",\n      fieldNumber26: ids[26] ?? \"default value 26\",\n      fieldNumber27: ids[27] ?? \"default value 27\",\n      fieldNumber28: ids[28] ?? \"default value 28\",\n      fieldNumber29: ids[29] ?? \"default value 29\",\n      fieldNumber30: ids[30] ?? \"default value 30\",\n      fieldNumber31: ids[31] ?? \"default value 31\",\n      fieldNumber32: ids[32] ?? \"default value 32\",\n      fieldNumber33: ids[33] ?? \"default value 33\",\n      fieldNumber34: ids[34] ?? \"default value 34\",\n      fieldNumber35: ids[35] ?? \"default value 35\",\n      fieldNumber36: ids[36] ?? \"default value 36\",\n      fieldNumber37: ids[37] ?? \"default value 37\",\n      fieldNumber38: ids[38] ?? \"default value 38\",\n      fieldNumber39: ids[39] ?? \"default value 39\",\n      config: { ...record.config, b: 2 },\n    },\n  });\n}\n"
+   },
+   "reported": [
+    "a.ts:0"
+   ]
+  },
+  {
+   "name": "same, spread first",
+   "base": {
+    "a.ts": "export async function one(prisma, ids) {\n  console.info(\"a\");\n  await prisma.s5l1.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function one(prisma, ids) {\n  console.info(\"b\");\n  await prisma.s5l1.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n}\nexport async function two(prisma, ids) {\n  await prisma.s5l1b.update({\n    where: { id: ids[0] },\n    data: {\n      config: { ...record.config, b: 2 },\n      fieldNumber0: ids[0] ?? \"default value 0\",\n      fieldNumber1: ids[1] ?? \"default value 1\",\n      fieldNumber2: ids[2] ?? \"default value 2\",\n      fieldNumber3: ids[3] ?? \"default value 3\",\n      fieldNumber4: ids[4] ?? \"default value 4\",\n      fieldNumber5: ids[5] ?? \"default value 5\",\n      fieldNumber6: ids[6] ?? \"default value 6\",\n      fieldNumber7: ids[7] ?? \"default value 7\",\n      fieldNumber8: ids[8] ?? \"default value 8\",\n      fieldNumber9: ids[9] ?? \"default value 9\",\n      fieldNumber10: ids[10] ?? \"default value 10\",\n      fieldNumber11: ids[11] ?? \"default value 11\",\n      fieldNumber12: ids[12] ?? \"default value 12\",\n      fieldNumber13: ids[13] ?? \"default value 13\",\n      fieldNumber14: ids[14] ?? \"default value 14\",\n      fieldNumber15: ids[15] ?? \"default value 15\",\n      fieldNumber16: ids[16] ?? \"default value 16\",\n      fieldNumber17: ids[17] ?? \"default value 17\",\n      fieldNumber18: ids[18] ?? \"default value 18\",\n      fieldNumber19: ids[19] ?? \"default value 19\",\n      fieldNumber20: ids[20] ?? \"default value 20\",\n      fieldNumber21: ids[21] ?? \"default value 21\",\n      fieldNumber22: ids[22] ?? \"default value 22\",\n      fieldNumber23: ids[23] ?? \"default value 23\",\n      fieldNumber24: ids[24] ?? \"default value 24\",\n      fieldNumber25: ids[25] ?? \"default value 25\",\n      fieldNumber26: ids[26] ?? \"default value 26\",\n      fieldNumber27: ids[27] ?? \"default value 27\",\n      fieldNumber28: ids[28] ?? \"default value 28\",\n      fieldNumber29: ids[29] ?? \"default value 29\",\n      fieldNumber30: ids[30] ?? \"default value 30\",\n      fieldNumber31: ids[31] ?? \"default value 31\",\n      fieldNumber32: ids[32] ?? \"default value 32\",\n      fieldNumber33: ids[33] ?? \"default value 33\",\n      fieldNumber34: ids[34] ?? \"default value 34\",\n      fieldNumber35: ids[35] ?? \"default value 35\",\n      fieldNumber36: ids[36] ?? \"default value 36\",\n      fieldNumber37: ids[37] ?? \"default value 37\",\n      fieldNumber38: ids[38] ?? \"default value 38\",\n      fieldNumber39: ids[39] ?? \"default value 39\",\n    },\n  });\n}\n"
+   },
+   "reported": [
+    "a.ts:0"
+   ]
+  },
+  {
+   "name": "old kept, second merge other callee style",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  await prisma.s7a.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  await prisma.s7a.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n  const u = prisma.b;\n  await u.update({ data: { config: { ...record.config, b: 1 } } });\n}\n"
+   },
+   "reported": [
+    "a.ts:0"
+   ]
+  },
+  {
+   "name": "comment inside spread",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  console.info(\"a\");\n  await prisma.s7c.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  console.info(\"b\");\n  await prisma.s7c.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n  await prisma.s7d.update({ data: { config: {/* x */ ...record.config, b: 1 } } });\n}\n"
+   },
+   "reported": [
+    "a.ts:0"
+   ]
+  },
+  {
+   "name": "optional call",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  console.info(\"a\");\n  await prisma.s7e.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  console.info(\"b\");\n  await prisma.s7e.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n  await prisma?.f?.update({ data: { config: { ...record.config, b: 1 } } });\n}\n"
+   },
+   "reported": [
+    "a.ts:0"
+   ]
+  },
+  {
+   "name": "module level",
+   "base": {
+    "a.ts": "await prisma.s7g.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n"
+   },
+   "head": {
+    "a.ts": "await prisma.s7g.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\nawait prisma.s7h.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n"
+   },
+   "reported": [
+    "a.ts:0"
+   ]
+  },
+  {
+   "name": "identical second",
+   "base": {
+    "a.ts": "export async function run(prisma, ids) {\n  await prisma.s7i.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n}\n"
+   },
+   "head": {
+    "a.ts": "export async function run(prisma, ids) {\n  await prisma.s7i.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n  console.info(1);\n  await prisma.s7i.update({ where: { id: ids[0] }, data: { config: { ...record.config, a: 1 } } });\n}\n"
+   },
+   "reported": [
+    "a.ts:0"
+   ]
+  }
+ ]
+}

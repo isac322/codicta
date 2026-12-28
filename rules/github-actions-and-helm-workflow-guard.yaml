@@ -6,6 +6,17 @@
 # through a different path.
 schemaVersion: "1"
 name: github-actions-and-helm-workflow-guard
+scope:
+  checks:
+    - "changed workflow and action files with a run step that contain a profile-listed untrusted event expression, except as the one-line value of another key"
+    - "changed Chart.yaml files under the profile's chart paths whose chart directory name is missing from a profile-listed registry file"
+  doesNotCheck:
+    - "charts the profile lists as registered"
+    - "untrusted values that reach a script through env, inputs, step outputs or a called script"
+    - "other workflow defects, for example permissions, unpinned actions, triggers and secret use"
+    - "whether a chart's registry entry is correct: the directory name anywhere in the registry file is enough"
+    - "whether a match is new: the base revision is not compared, so an old match in changed files is reported too"
+    - "files where the change only deletes lines"
 
 inputs:
   repo: { mode: single, type: string }

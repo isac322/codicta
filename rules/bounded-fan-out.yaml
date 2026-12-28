@@ -42,6 +42,9 @@
 #     "worsened", also a finding, when the base site was already an unbounded
 #     resource fan-out and the change adds an unbounded call). Unpaired
 #     question.
+#     A finding whose text (call, mapped or pushed calls, collection) left another
+#     function of the base is uncertain, reason `moved`, unless it now runs other
+#     unbounded calls. A base site that is still there explains nothing: a copy is new.
 #  8. Jev is called only for sites that need one of the three semantic
 #     questions; answers are kept verbatim. Probabilities < 0.7, missing
 #     answers, incomplete coverage and unresolved shapes route to `uncertain`,
@@ -57,6 +60,15 @@
 
 schemaVersion: "1"
 name: bounded-fan-out
+scope:
+  checks:
+    - "a Promise.all, allSettled, any or race over mapped or pushed work, or an async forEach, that a changed function newly runs without a shared limiter and whose per-item work reaches a scarce resource (the profile's patterns, or the judge for calls they do not list)"
+    - "such a fan-out whose code left another function of the base (uncertain, reason `moved`: whether the move dropped a bound is not checked)"
+  doesNotCheck:
+    - "module-level code, functions without a changed line, and paths the profile excludes"
+    - "fan-out in other forms, such as a fixed list of promises, a stream, or promises started in a loop and awaited one by one"
+    - "whether a shared limiter's limit fits the resource: any shared limiter of a kind the profile lists counts as bounded"
+    - "a size cap that a schema in another file sets or loses"
 
 inputs:
   repo: { mode: single, type: string }
@@ -348,6 +360,7 @@ nodes:
             - { op: Equals, operands: [ { field: [ side ] }, { literal: head } ] }
             - { field: [ file ] }
             - { op: If, operands: [ { op: Exists, operands: [ { field: [ fileRows, 0 ] } ] }, { field: [ fileRows, 0, path ] }, { field: [ file ] } ] }
+        # Head sites outside the scope are not judged; textParts still counts them.
         inScope:
           op: If
           operands:
@@ -358,7 +371,6 @@ nodes:
                 - { op: IntersectsHunks, operands: [ { field: [ owner, source, lineStart ] }, { field: [ owner, source, lineEnd ] }, { field: [ fileRows, 0, hunks ] } ] }
                 - { literal: true }
             - { literal: false }
-  - { id: siteInScope, type: filter, onError: route, config: { where: { op: Equals, operands: [ { field: [ inScope ] }, { literal: true } ] } } }
 
   # --- site shape (ownedCalls facts of the owning METHOD) ----------------------------
   - id: siteShape1
@@ -366,6 +378,7 @@ nodes:
     onError: route
     config:
       fields:
+        inScope: { field: [ inScope ] }
         side: { field: [ side ] }
         siteKey: { field: [ siteKey ] }
         call: { field: [ call ] }
@@ -382,6 +395,7 @@ nodes:
     onError: route
     config:
       fields:
+        inScope: { field: [ inScope ] }
         side: { field: [ side ] }
         siteKey: { field: [ siteKey ] }
         call: { field: [ call ] }
@@ -428,6 +442,7 @@ nodes:
     onError: route
     config:
       fields:
+        inScope: { field: [ inScope ] }
         side: { field: [ side ] }
         siteKey: { field: [ siteKey ] }
         call: { field: [ call ] }
@@ -494,6 +509,7 @@ nodes:
     onError: route
     config:
       fields:
+        inScope: { field: [ inScope ] }
         side: { field: [ side ] }
         siteKey: { field: [ siteKey ] }
         call: { field: [ call ] }
@@ -541,6 +557,7 @@ nodes:
     onError: route
     config:
       fields:
+        inScope: { field: [ inScope ] }
         side: { field: [ side ] }
         siteKey: { field: [ siteKey ] }
         call: { field: [ call ] }
@@ -589,6 +606,7 @@ nodes:
               object:
                 pushId: { elem: [ pushId ] }
                 pushLine: { elem: [ pushLine ] }
+                link: { literal: 0 }
                 row:
                   op: If
                   operands:
@@ -640,6 +658,78 @@ nodes:
                 - { field: [ siteRow, receiverBinding, code ] }
                 - { literal: "" }
 
+  # `push(work().then(f).catch(g))` runs `work()`: the call a chain hangs on is pushed work
+  # like its handlers. Up to three links; a longer chain or one that starts at something
+  # other than a call of this METHOD has an unresolved push.
+  - id: pushChain0
+    type: compose
+    onError: route
+    config:
+      fields:
+        siteKey: { field: [ siteKey ] }
+        pushedRows: { field: [ pushedRows ] }
+        # A chain starts on the line of the call it hangs on.
+        calls:
+          map:
+            over: { op: If, operands: [ { op: Exists, operands: [ { field: [ pushedRows, 0 ] } ] }, { op: Coalesce, operands: [ { field: [ owner, fields, ownedCalls ] }, { literal: [] } ] }, { literal: [] } ] }
+            to: { object: { at: { op: Join, operands: [ { array: [ { op: Coalesce, operands: [ { elem: [ lineStart ] }, { literal: '' } ] }, { op: Coalesce, operands: [ { elem: [ code ] }, { literal: '' } ] } ] }, { literal: ':' } ] }, id: { op: Coalesce, operands: [ { elem: [ id ] }, { literal: null } ] }, code: { op: Coalesce, operands: [ { elem: [ code ] }, { literal: null } ] }, file: { op: Coalesce, operands: [ { elem: [ file ] }, { literal: null } ] }, lineStart: { op: Coalesce, operands: [ { elem: [ lineStart ] }, { literal: null } ] }, lineEnd: { op: Coalesce, operands: [ { elem: [ lineEnd ] }, { literal: null } ] }, callName: { op: Coalesce, operands: [ { elem: [ callName ] }, { literal: null } ] }, receiver: { op: Coalesce, operands: [ { elem: [ receiver ] }, { literal: null } ] }, methodFullName: { op: Coalesce, operands: [ { elem: [ methodFullName ] }, { literal: null } ] }, arguments: { op: Coalesce, operands: [ { elem: [ arguments ] }, { literal: null } ] }, loops: { op: Coalesce, operands: [ { elem: [ loops ] }, { literal: null } ] }, calleeBinding: { op: Coalesce, operands: [ { elem: [ calleeBinding ] }, { literal: null } ] }, receiverBinding: { op: Coalesce, operands: [ { elem: [ receiverBinding ] }, { literal: null } ] }, otherCandidateIds: { op: Coalesce, operands: [ { elem: [ otherCandidateIds ] }, { literal: null } ] }, bindingCandidateIds: { op: Coalesce, operands: [ { elem: [ bindingCandidateIds ] }, { literal: null } ] }, propertyKey: { op: Coalesce, operands: [ { elem: [ propertyKey ] }, { literal: null } ] } } }
+  - id: pushChain1
+    type: compose
+    onError: route
+    config:
+      fields:
+        siteKey: { field: [ siteKey ] }
+        calls: { field: [ calls ] }
+        pushedRows:
+          op: Concat
+          operands:
+            - { field: [ pushedRows ] }
+            - map:
+                over: { filter: { over: { field: [ pushedRows ] }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ link ] }, { literal: 0 } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ row ] } ] } ] }, { op: In, operands: [ { op: Coalesce, operands: [ { elem: [ row, callName ] }, { literal: '' } ] }, { literal: [ then, catch, finally ] } ] } ] } } }
+                to: { object: { pushId: { elem: [ pushId ] }, pushLine: { elem: [ pushLine ] }, link: { literal: 1 }, row: { op: Find, operands: [ { field: [ calls ] }, { literal: at }, { op: Join, operands: [ { array: [ { op: Coalesce, operands: [ { elem: [ row, lineStart ] }, { literal: '' } ] }, { op: Coalesce, operands: [ { elem: [ row, receiver ] }, { literal: '' } ] } ] }, { literal: ':' } ] } ] } } }
+  - id: pushChain2
+    type: compose
+    onError: route
+    config:
+      fields:
+        siteKey: { field: [ siteKey ] }
+        calls: { field: [ calls ] }
+        pushedRows:
+          op: Concat
+          operands:
+            - { field: [ pushedRows ] }
+            - map:
+                over: { filter: { over: { field: [ pushedRows ] }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ link ] }, { literal: 1 } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ row ] } ] } ] }, { op: In, operands: [ { op: Coalesce, operands: [ { elem: [ row, callName ] }, { literal: '' } ] }, { literal: [ then, catch, finally ] } ] } ] } } }
+                to: { object: { pushId: { elem: [ pushId ] }, pushLine: { elem: [ pushLine ] }, link: { literal: 2 }, row: { op: Find, operands: [ { field: [ calls ] }, { literal: at }, { op: Join, operands: [ { array: [ { op: Coalesce, operands: [ { elem: [ row, lineStart ] }, { literal: '' } ] }, { op: Coalesce, operands: [ { elem: [ row, receiver ] }, { literal: '' } ] } ] }, { literal: ':' } ] } ] } } }
+  - id: pushChain3
+    type: compose
+    onError: route
+    config:
+      fields:
+        siteKey: { field: [ siteKey ] }
+        calls: { field: [ calls ] }
+        pushedRows:
+          op: Concat
+          operands:
+            - { field: [ pushedRows ] }
+            - map:
+                over: { filter: { over: { field: [ pushedRows ] }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ link ] }, { literal: 2 } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ row ] } ] } ] }, { op: In, operands: [ { op: Coalesce, operands: [ { elem: [ row, callName ] }, { literal: '' } ] }, { literal: [ then, catch, finally ] } ] } ] } } }
+                to: { object: { pushId: { elem: [ pushId ] }, pushLine: { elem: [ pushLine ] }, link: { literal: 3 }, row: { op: Find, operands: [ { field: [ calls ] }, { literal: at }, { op: Join, operands: [ { array: [ { op: Coalesce, operands: [ { elem: [ row, lineStart ] }, { literal: '' } ] }, { op: Coalesce, operands: [ { elem: [ row, receiver ] }, { literal: '' } ] } ] }, { literal: ':' } ] } ] } } }
+  - id: pushChain4
+    type: compose
+    onError: route
+    config:
+      fields:
+        siteKey: { field: [ siteKey ] }
+        calls: { field: [ calls ] }
+        pushedRows:
+          op: Concat
+          operands:
+            - { field: [ pushedRows ] }
+            - map:
+                over: { filter: { over: { field: [ pushedRows ] }, where: { op: All, operands: [ { op: Equals, operands: [ { elem: [ link ] }, { literal: 3 } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ row ] } ] } ] }, { op: In, operands: [ { op: Coalesce, operands: [ { elem: [ row, callName ] }, { literal: '' } ] }, { literal: [ then, catch, finally ] } ] } ] } } }
+                to: { object: { pushId: { elem: [ pushId ] }, pushLine: { elem: [ pushLine ] }, link: { literal: 4 }, row: { literal: null } } }
+  - { id: chained, type: join, onError: route, config: { leftKey: { field: [ siteKey ] }, rightKey: { field: [ siteKey ] } } }
   # Per-item work roots, direct pushed work and site-level facts. Owner record
   # is dropped here (only the fields later stages read are kept).
   - id: siteShape6
@@ -647,30 +737,44 @@ nodes:
     onError: route
     config:
       fields:
+        inScope: { field: [ left, inScope ] }
         role: { literal: site }
-        side: { field: [ side ] }
-        siteKey: { field: [ siteKey ] }
-        kind: { field: [ kind ] }
-        file: { field: [ file ] }
-        headPath: { field: [ headPath ] }
-        fileDiff: { field: [ fileDiff ] }
-        diffFiles: { field: [ diffFiles ] }
-        pf: { field: [ pf ] }
-        excludedIds: { field: [ excludedIds ] }
-        callName: { field: [ callName ] }
-        siteLoopIds: { field: [ siteLoopIds ] }
-        siteLine: { field: [ call, source, lineStart ] }
-        siteLineEnd: { field: [ call, source, lineEnd ] }
+        side: { field: [ left, side ] }
+        siteKey: { field: [ left, siteKey ] }
+        kind: { field: [ left, kind ] }
+        file: { field: [ left, file ] }
+        headPath: { field: [ left, headPath ] }
+        fileDiff: { field: [ left, fileDiff ] }
+        diffFiles: { field: [ left, diffFiles ] }
+        pf: { field: [ left, pf ] }
+        excludedIds: { field: [ left, excludedIds ] }
+        callName: { field: [ left, callName ] }
+        siteLoopIds: { field: [ left, siteLoopIds ] }
+        siteLine: { field: [ left, call, source, lineStart ] }
+        siteLineEnd: { field: [ left, call, source, lineEnd ] }
         siteCode:
           op: If
           operands:
-            - { op: All, operands: [ { op: Exists, operands: [ { field: [ call, fields, code ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { field: [ call, fields, code ] } ] } ] } ] }
-            - { field: [ call, fields, code ] }
+            - { op: All, operands: [ { op: Exists, operands: [ { field: [ left, call, fields, code ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { field: [ left, call, fields, code ] } ] } ] } ] }
+            - { field: [ left, call, fields, code ] }
             - { literal: "" }
-        ownerId: { field: [ owner, nodeId ] }
-        ownerFullName: { field: [ owner, fields, fullName ] }
-        ownerStart: { field: [ owner, source, lineStart ] }
-        ownerEnd: { field: [ owner, source, lineEnd ] }
+        # What the same fan-out reads like anywhere else: the call, the map or pushed calls it
+        # waits for, and what the collection is bound to, without numbered temporaries.
+        siteText:
+          op: Concat
+          operands:
+            - array:
+                - { field: [ left, kind ] }
+                - { op: Coalesce, operands: [ { field: [ left, callName ] }, { literal: '' } ] }
+                - { op: If, operands: [ { op: IsNull, operands: [ { field: [ left, call, fields, code ] } ] }, { literal: null }, { op: NormalizeCode, operands: [ { field: [ left, call, fields, code ] }, { field: [ left, file ] } ] } ] }
+                - { op: If, operands: [ { op: IsNull, operands: [ { field: [ left, mapRow ] } ] }, { literal: '' }, { op: If, operands: [ { op: IsNull, operands: [ { field: [ left, mapRow, code ] } ] }, { literal: null }, { op: NormalizeCode, operands: [ { field: [ left, mapRow, code ] }, { field: [ left, file ] } ] } ] } ] }
+                - { op: NormalizeCode, operands: [ { op: RegexReplace, operands: [ { field: [ left, capRecv ] }, { literal: '^(\(?_[A-Za-z]\w*?)_\d+\b' }, { literal: '$1' } ] }, { field: [ left, file ] } ] }
+                - { op: NormalizeCode, operands: [ { op: RegexReplace, operands: [ { field: [ left, capBinding ] }, { literal: '^(\(?_[A-Za-z]\w*?)_\d+\b' }, { literal: '$1' } ] }, { field: [ left, file ] } ] }
+            - map: { over: { field: [ right, pushedRows ] }, to: { op: If, operands: [ { op: IsNull, operands: [ { elem: [ row ] } ] }, { literal: null }, { op: If, operands: [ { op: IsNull, operands: [ { elem: [ row, code ] } ] }, { literal: null }, { op: NormalizeCode, operands: [ { elem: [ row, code ] }, { field: [ left, file ] } ] } ] } ] } }
+        ownerId: { field: [ left, owner, nodeId ] }
+        ownerFullName: { field: [ left, owner, fields, fullName ] }
+        ownerStart: { field: [ left, owner, source, lineStart ] }
+        ownerEnd: { field: [ left, owner, source, lineEnd ] }
         # Owner source with '+ N| ' marks on lines changed by this PR (head only;
         # Jev `change`/`cap` context).
         annotatedOwner:
@@ -678,27 +782,28 @@ nodes:
           operands:
             - op: All
               operands:
-                - { op: Equals, operands: [ { field: [ side ] }, { literal: head } ] }
-                - { op: Exists, operands: [ { field: [ owner, fields, sourceCode ] } ] }
-                - { op: Not, operands: [ { op: IsNull, operands: [ { field: [ owner, fields, sourceCode ] } ] } ] }
-            - { op: AnnotateLines, operands: [ { field: [ owner, fields, sourceCode ] }, { field: [ owner, source, lineStart ] }, { field: [ fileDiff, hunks ] } ] }
+                - { op: Equals, operands: [ { field: [ left, side ] }, { literal: head } ] }
+                - { field: [ left, inScope ] }
+                - { op: Exists, operands: [ { field: [ left, owner, fields, sourceCode ] } ] }
+                - { op: Not, operands: [ { op: IsNull, operands: [ { field: [ left, owner, fields, sourceCode ] } ] } ] }
+            - { op: AnnotateLines, operands: [ { field: [ left, owner, fields, sourceCode ] }, { field: [ left, owner, source, lineStart ] }, { field: [ left, fileDiff, hunks ] } ] }
             - { literal: null }
         roots:
           op: If
           operands:
-            - { op: In, operands: [ { field: [ kind ] }, { literal: [ map, forEach ] } ] }
+            - { op: In, operands: [ { field: [ left, kind ] }, { literal: [ map, forEach ] } ] }
             - op: If
               operands:
-                - { op: All, operands: [ { op: Not, operands: [ { op: IsNull, operands: [ { field: [ callbackArg ] } ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { field: [ callbackArg, callbackMethodId ] } ] } ] } ] }
-                - { array: [ { object: { rootId: { field: [ callbackArg, callbackMethodId ] }, via: { literal: callback }, limiter: { literal: null }, pushLine: { literal: null } } } ] }
+                - { op: All, operands: [ { op: Not, operands: [ { op: IsNull, operands: [ { field: [ left, callbackArg ] } ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { field: [ left, callbackArg, callbackMethodId ] } ] } ] } ] }
+                - { array: [ { object: { rootId: { field: [ left, callbackArg, callbackMethodId ] }, via: { literal: callback }, limiter: { literal: null }, pushLine: { literal: null } } } ] }
                 - { literal: [] }
             - op: If
               operands:
-                - { op: Equals, operands: [ { field: [ kind ] }, { literal: accum } ] }
+                - { op: Equals, operands: [ { field: [ left, kind ] }, { literal: accum } ] }
                 - op: Flatten
                   operands:
                     - map:
-                        over: { field: [ pushedRows ] }
+                        over: { field: [ right, pushedRows ] }
                         to:
                           op: If
                           operands:
@@ -712,7 +817,7 @@ nodes:
                                     - { op: Exists, operands: [ { elem: [ row, calleeBinding ] } ] }
                                     - { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ row, calleeBinding ] } ] } ] }
                                     - { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ row, calleeBinding, callName ] } ] } ] }
-                                    - { op: In, operands: [ { elem: [ row, calleeBinding, callName ] }, { field: [ pf, limiterFactories ] } ] }
+                                    - { op: In, operands: [ { elem: [ row, calleeBinding, callName ] }, { field: [ left, pf, limiterFactories ] } ] }
                                 - op: If
                                   operands:
                                     - { op: All, operands: [ { op: Exists, operands: [ { elem: [ row, arguments, 0 ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ row, arguments, 0, callbackMethodId ] } ] } ] } ] }
@@ -735,11 +840,11 @@ nodes:
         directWork:
           op: If
           operands:
-            - { op: Equals, operands: [ { field: [ kind ] }, { literal: accum } ] }
+            - { op: Equals, operands: [ { field: [ left, kind ] }, { literal: accum } ] }
             - map:
                 over:
                   filter:
-                    over: { field: [ pushedRows ] }
+                    over: { field: [ right, pushedRows ] }
                     where:
                       op: All
                       operands:
@@ -751,27 +856,27 @@ nodes:
                                 - { op: Exists, operands: [ { elem: [ row, calleeBinding ] } ] }
                                 - { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ row, calleeBinding ] } ] } ] }
                                 - { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ row, calleeBinding, callName ] } ] } ] }
-                                - { op: In, operands: [ { elem: [ row, calleeBinding, callName ] }, { field: [ pf, limiterFactories ] } ] }
+                                - { op: In, operands: [ { elem: [ row, calleeBinding, callName ] }, { field: [ left, pf, limiterFactories ] } ] }
                 to: { elem: [ row ] }
             - { literal: [] }
         unresolvedPushes:
           op: If
           operands:
-            - { op: Equals, operands: [ { field: [ kind ] }, { literal: accum } ] }
-            - { map: { over: { filter: { over: { field: [ pushedRows ] }, where: { op: IsNull, operands: [ { elem: [ row ] } ] } } }, to: { elem: [ pushLine ] } } }
+            - { op: Equals, operands: [ { field: [ left, kind ] }, { literal: accum } ] }
+            - { map: { over: { filter: { over: { field: [ right, pushedRows ] }, where: { op: IsNull, operands: [ { elem: [ row ] } ] } } }, to: { elem: [ pushLine ] } } }
             - { literal: [] }
         unresolvedCallback:
           op: All
           operands:
-            - { op: In, operands: [ { field: [ kind ] }, { literal: [ map, forEach ] } ] }
+            - { op: In, operands: [ { field: [ left, kind ] }, { literal: [ map, forEach ] } ] }
             - op: Not
               operands:
-                - { op: All, operands: [ { op: Not, operands: [ { op: IsNull, operands: [ { field: [ callbackArg ] } ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { field: [ callbackArg, callbackMethodId ] } ] } ] } ] }
-        capEvidence: { object: { collection: { field: [ capRecv ] }, boundTo: { field: [ capBinding ] } } }
+                - { op: All, operands: [ { op: Not, operands: [ { op: IsNull, operands: [ { field: [ left, callbackArg ] } ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { field: [ left, callbackArg, callbackMethodId ] } ] } ] } ] }
+        capEvidence: { object: { collection: { field: [ left, capRecv ] }, boundTo: { field: [ left, capBinding ] } } }
         capVisible:
           op: ContainsAny
           operands:
-            - { op: Join, operands: [ { array: [ { field: [ capRecv ] }, { field: [ capBinding ] } ] }, { literal: " " } ] }
+            - { op: Join, operands: [ { array: [ { field: [ left, capRecv ] }, { field: [ left, capBinding ] } ] }, { literal: " " } ] }
             - { literal: [ ".slice(", "take:", "take :", ".splice(" ] }
 
   # --- routing before traversal ------------------------------------------------------
@@ -784,9 +889,10 @@ nodes:
       where:
         op: All
         operands:
+          - { field: [ inScope ] }
           - { op: Not, operands: [ { op: Exists, operands: [ { field: [ excludedIds, 0 ] } ] } ] }
           - { op: NotEquals, operands: [ { field: [ kind ] }, { literal: notFanOut } ] }
-  - { id: headExcludedSites, type: filter, onError: route, config: { where: { op: Equals, operands: [ { field: [ side ] }, { literal: head } ] } } }
+  - { id: headExcludedSites, type: filter, onError: route, config: { where: { op: All, operands: [ { field: [ inScope ] }, { op: Equals, operands: [ { field: [ side ] }, { literal: head } ] } ] } } }
 
   # --- slot explosion: one item per (site, root), at most 8 roots per site ----------
   - { id: slot1, type: compose, onError: route, config: { fields: { rootKey: { op: Join, operands: [ { array: [ { field: [ siteKey ] }, { literal: "1" } ] }, { literal: ":" } ] }, siteKey: { field: [ siteKey ] }, side: { field: [ side ] }, pf: { field: [ pf ] }, siteLoopIds: { field: [ siteLoopIds ] }, root: { field: [ roots, 0 ] } } } }
@@ -1216,6 +1322,7 @@ nodes:
         siteLine: { field: [ site, siteLine ] }
         siteLineEnd: { field: [ site, siteLineEnd ] }
         siteCode: { field: [ site, siteCode ] }
+        siteText: { field: [ site, siteText ] }
         inlineConditionalBenignDisabled:
           op: In
           operands:
@@ -1272,6 +1379,7 @@ nodes:
                     calleeFactory: { op: If, operands: [ { op: All, operands: [ { op: Exists, operands: [ { elem: [ calleeBinding ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ calleeBinding ] } ] } ] } ] }, { elem: [ calleeBinding, callName ] }, { literal: null } ] }
                     receiverCtor: { op: If, operands: [ { op: All, operands: [ { op: Exists, operands: [ { elem: [ receiverBinding ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ receiverBinding ] } ] } ] } ] }, { elem: [ receiverBinding, callName ] }, { literal: null } ] }
                     receiverCtorCode: { op: If, operands: [ { op: All, operands: [ { op: Exists, operands: [ { elem: [ receiverBinding ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ receiverBinding ] } ] } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ receiverBinding, code ] } ] } ] } ] }, { elem: [ receiverBinding, code ] }, { literal: null } ] }
+                    path: { array: [ { field: [ site, ownerId ] } ] }
                     sharedLimited: { literal: false }
                     perItemLimited: { literal: false }
                     wrapped: { literal: false }
@@ -1349,6 +1457,7 @@ nodes:
     onError: route
     config:
       fields:
+        siteText: { field: [ siteText ] }
         side: { field: [ side ] }
         siteKey: { field: [ siteKey ] }
         kind: { field: [ kind ] }
@@ -1441,6 +1550,7 @@ nodes:
     onError: route
     config:
       fields:
+        siteText: { field: [ siteText ] }
         side: { field: [ side ] }
         siteKey: { field: [ siteKey ] }
         kind: { field: [ kind ] }
@@ -1525,6 +1635,8 @@ nodes:
     onError: route
     config:
       fields:
+        file: { field: [ file ] }
+        siteText: { field: [ siteText ] }
         side: { field: [ side ] }
         siteKey: { field: [ siteKey ] }
         kind: { field: [ kind ] }
@@ -1579,6 +1691,7 @@ nodes:
         base:
           object:
             siteKey: { field: [ right, siteKey ] }
+            file: { field: [ right, file ] }
             line: { field: [ right, siteLine ] }
             code: { field: [ right, siteCode ] }
             kind: { field: [ right, kind ] }
@@ -1594,6 +1707,7 @@ nodes:
         siteKey: { field: [ siteKey ] }
         ev:
           object:
+            siteText: { field: [ siteText ] }
             siteKey: { field: [ siteKey ] }
             kind: { field: [ kind ] }
             headPath: { field: [ headPath ] }
@@ -1739,39 +1853,70 @@ nodes:
         schemaCaps: { literal: [] }
   - { id: headPairedAll, type: union, onError: route, config: { inputs: [ withCaps, noCaps ] } }
 
+  # --- the same code elsewhere ------------------------------------------------
+  # Head sites outside the scope are not judged, but a base site that stays there is not gone.
+  - { id: outside, type: filter, onError: route, config: { where: { op: All, operands: [ { op: Equals, operands: [ { field: [ side ] }, { literal: head } ] }, { op: Not, operands: [ { op: Exists, operands: [ { field: [ excludedIds, 0 ] } ] } ] }, { op: NotEquals, operands: [ { field: [ kind ] }, { literal: notFanOut } ] } ] } } }
+  - { id: textParts, type: union, onError: route, config: { inputs: [ evaluated, outside ] } }
+  - id: textSites
+    type: compose
+    onError: route
+    config:
+      fields:
+        side: { field: [ side ] }
+        siteKey: { field: [ siteKey ] }
+        file: { field: [ file ] }
+        line: { field: [ siteLine ] }
+        method: { op: RegexReplace, operands: [ { op: RegexReplace, operands: [ { op: Coalesce, operands: [ { field: [ ownerFullName ] }, { literal: '' } ] }, { literal: '^.*::program' }, { literal: '' } ] }, { literal: '<lambda>\d+' }, { literal: '<lambda>' } ] }
+        text: { field: [ siteText ] }
+        # Every unbounded call it runs; null when some work is not known.
+        work: { op: If, operands: [ { op: Any, operands: [ { op: Not, operands: [ { op: Exists, operands: [ { field: [ incompleteReasons ] } ] } ] }, { op: Exists, operands: [ { field: [ incompleteReasons, 0 ] } ] } ] }, { literal: [ null ] }, { op: Concat, operands: [ { field: [ resourceQ ] }, { field: [ candQ ] } ] } ] }
+  - { id: headTexts, type: filter, onError: route, config: { where: { op: Equals, operands: [ { field: [ side ] }, { literal: head } ] } } }
+  - id: textMatch
+    type: match
+    onError: route
+    config:
+      key: { field: [ text ] }
+      facts: { field: [ work ] }
+      file: { field: [ file ] }
+      line: { field: [ line ] }
+      method: { field: [ method ] }
+  - { id: textJoin, type: join, onError: route, config: { leftKey: { field: [ headMark, siteKey ] }, rightKey: { field: [ head, siteKey ] } } }
+
   # --- newness from diff facts ---------------------------------------------------------
   - id: newness1
     type: compose
     onError: route
     config:
       fields:
-        ev: { field: [ headMark, ev ] }
-        baseMatches: { field: [ baseMatches ] }
-        schemaCaps: { field: [ schemaCaps ] }
-        fileAdded: { op: Equals, operands: [ { field: [ headMark, ev, fileDiff, status ] }, { literal: added } ] }
+        origin: { object: { state: { op: Coalesce, operands: [ { field: [ right, state ] }, { literal: new } ] }, bases: { op: Coalesce, operands: [ { field: [ right, bases ] }, { literal: 0 } ] }, site: { op: If, operands: [ { op: Exists, operands: [ { field: [ right, base, file ] } ] }, { object: { file: { field: [ right, base, file ] }, line: { field: [ right, base, line ] } } }, { literal: null } ] } } }
+        ev: { field: [ left, headMark, ev ] }
+        baseMatches: { field: [ left, baseMatches ] }
+        schemaCaps: { field: [ left, schemaCaps ] }
+        fileAdded: { op: Equals, operands: [ { field: [ left, headMark, ev, fileDiff, status ] }, { literal: added } ] }
         # The owning METHOD lies entirely inside one pure-addition hunk.
         ownerPureAdded:
           op: In
           operands:
             - { literal: true }
             - map:
-                over: { field: [ headMark, ev, fileDiff, hunks ] }
+                over: { field: [ left, headMark, ev, fileDiff, hunks ] }
                 to:
                   op: All
                   operands:
                     - { op: Equals, operands: [ { elem: [ oldLines ] }, { literal: 0 } ] }
-                    - { op: LessOrEqual, operands: [ { elem: [ newStart ] }, { field: [ headMark, ev, ownerStart ] } ] }
-                    - { op: Greater, operands: [ { elem: [ newEnd ] }, { field: [ headMark, ev, ownerEnd ] } ] }
-        siteChanged: { op: IntersectsHunks, operands: [ { field: [ headMark, ev, siteLine ] }, { field: [ headMark, ev, siteLineEnd ] }, { field: [ headMark, ev, fileDiff, hunks ] } ] }
-        hasBase: { op: Exists, operands: [ { field: [ baseMatches, 0 ] } ] }
-        manyBase: { op: Exists, operands: [ { field: [ baseMatches, 1 ] } ] }
-        baseUnlimitedQ: { op: Flatten, operands: [ { map: { over: { field: [ baseMatches ] }, to: { elem: [ unlimitedWorkQ ] } } } ] }
-        baseResourceQ: { op: Flatten, operands: [ { map: { over: { field: [ baseMatches ] }, to: { elem: [ resourceQ ] } } } ] }
+                    - { op: LessOrEqual, operands: [ { elem: [ newStart ] }, { field: [ left, headMark, ev, ownerStart ] } ] }
+                    - { op: Greater, operands: [ { elem: [ newEnd ] }, { field: [ left, headMark, ev, ownerEnd ] } ] }
+        siteChanged: { op: IntersectsHunks, operands: [ { field: [ left, headMark, ev, siteLine ] }, { field: [ left, headMark, ev, siteLineEnd ] }, { field: [ left, headMark, ev, fileDiff, hunks ] } ] }
+        hasBase: { op: Exists, operands: [ { field: [ left, baseMatches, 0 ] } ] }
+        manyBase: { op: Exists, operands: [ { field: [ left, baseMatches, 1 ] } ] }
+        baseUnlimitedQ: { op: Flatten, operands: [ { map: { over: { field: [ left, baseMatches ] }, to: { elem: [ unlimitedWorkQ ] } } } ] }
+        baseResourceQ: { op: Flatten, operands: [ { map: { over: { field: [ left, baseMatches ] }, to: { elem: [ resourceQ ] } } } ] }
   - id: newness2
     type: compose
     onError: route
     config:
       fields:
+        origin: { field: [ origin ] }
         ev: { field: [ ev ] }
         baseMatches: { field: [ baseMatches ] }
         schemaCaps: { field: [ schemaCaps ] }
@@ -1799,6 +1944,7 @@ nodes:
     onError: route
     config:
       fields:
+        origin: { field: [ origin ] }
         ev: { field: [ ev ] }
         baseMatches: { field: [ baseMatches ] }
         schemaCaps: { field: [ schemaCaps ] }
@@ -1843,6 +1989,7 @@ nodes:
         siteKey: { field: [ ev, siteKey ] }
         d:
           object:
+            origin: { field: [ origin ] }
             ev: { field: [ ev ] }
             baseMatches: { field: [ baseMatches ] }
             schemaCaps: { field: [ schemaCaps ] }
@@ -2228,13 +2375,16 @@ nodes:
               operands:
                 - { op: All, operands: [ { op: Equals, operands: [ { field: [ jevStatus ] }, { literal: failed } ] }, { op: NotEquals, operands: [ { field: [ bucket ] }, { literal: finding } ] } ] }
                 - { literal: unjudged }
-                - { field: [ bucket ] }
+                - { op: If, operands: [ { op: All, operands: [ { op: Equals, operands: [ { field: [ bucket ] }, { literal: finding } ] }, { op: Equals, operands: [ { field: [ d, origin, state ] }, { literal: moved } ] } ] }, { literal: uncertain }, { field: [ bucket ] } ] }
             file: { field: [ d, ev, headPath ] }
             lineStart: { field: [ d, ev, siteLine ] }
             lineEnd: { field: [ d, ev, siteLineEnd ] }
             subject: { field: [ d, ev, ownerFullName ] }
             siteCode: { field: [ d, ev, siteCode ] }
             clause: { literal: A }
+            reasonCode: { op: If, operands: [ { op: All, operands: [ { op: Equals, operands: [ { field: [ bucket ] }, { literal: finding } ] }, { op: Equals, operands: [ { field: [ d, origin, state ] }, { literal: moved } ] } ] }, { literal: moved }, { literal: null } ] }
+            baseSite: { field: [ d, origin, site ] }
+            baseSites: { field: [ d, origin, bases ] }
             reasons:
               op: Flatten
               operands:
@@ -2383,12 +2533,17 @@ nodes:
         - siteFile
         - siteScope
         - siteScope2
-        - siteInScope
         - siteShape1
         - siteShape2
         - siteShape3
         - siteShape4
         - siteShape5
+        - pushChain0
+        - pushChain1
+        - pushChain2
+        - pushChain3
+        - pushChain4
+        - chained
         - siteShape6
         - siteRoute
         - headExcludedSites
@@ -2447,6 +2602,12 @@ nodes:
         - headPairedCaps
         - headPairedNoCaps
         - headPairedAll
+        - textParts
+        - outside
+        - textSites
+        - headTexts
+        - textMatch
+        - textJoin
         - newness1
         - newness2
         - decide1
@@ -2527,13 +2688,19 @@ edges:
   - { from: matchers.value, to: siteFile.matchers }
   - { from: siteFile.states, to: siteScope.items }
   - { from: siteScope.states, to: siteScope2.items }
-  - { from: siteScope2.states, to: siteInScope.items }
-  - { from: siteInScope.matched, to: siteShape1.items }
+  - { from: siteScope2.states, to: siteShape1.items }
   - { from: siteShape1.states, to: siteShape2.items }
   - { from: siteShape2.states, to: siteShape3.items }
   - { from: siteShape3.states, to: siteShape4.items }
   - { from: siteShape4.states, to: siteShape5.items }
-  - { from: siteShape5.states, to: siteShape6.items }
+  - { from: siteShape5.states, to: pushChain0.items }
+  - { from: pushChain0.states, to: pushChain1.items }
+  - { from: pushChain1.states, to: pushChain2.items }
+  - { from: pushChain2.states, to: pushChain3.items }
+  - { from: pushChain3.states, to: pushChain4.items }
+  - { from: siteShape5.states, to: chained.left }
+  - { from: pushChain4.states, to: chained.right }
+  - { from: chained.joined, to: siteShape6.items }
   - { from: siteShape6.states, to: siteRoute.items }
   - { from: siteRoute.unmatched, to: headExcludedSites.items }
 
@@ -2617,7 +2784,17 @@ edges:
   - { from: headCapJoin.leftUnmatched, to: headPairedNoCaps.items }
   - { from: headPairedCaps.states, to: headPairedAll.withCaps }
   - { from: headPairedNoCaps.states, to: headPairedAll.noCaps }
-  - { from: headPairedAll.items, to: newness1.items }
+  - { from: siteRoute.unmatched, to: outside.items }
+  - { from: siteEval4.states, to: textParts.evaluated }
+  - { from: outside.matched, to: textParts.outside }
+  - { from: textParts.items, to: textSites.items }
+  - { from: textSites.states, to: headTexts.items }
+  - { from: headTexts.matched, to: textMatch.head }
+  - { from: headTexts.unmatched, to: textMatch.base }
+  - { from: diff.diff, to: textMatch.diff }
+  - { from: headPairedAll.items, to: textJoin.left }
+  - { from: textMatch.matches, to: textJoin.right }
+  - { from: textJoin.leftJoined, to: newness1.items }
   - { from: newness1.states, to: newness2.items }
   - { from: newness2.states, to: decide1.items }
   - { from: decide1.states, to: decide2.items }
@@ -2673,12 +2850,17 @@ edges:
   - { from: siteFile.errors, to: itemErrors.siteFile }
   - { from: siteScope.errors, to: itemErrors.siteScope }
   - { from: siteScope2.errors, to: itemErrors.siteScope2 }
-  - { from: siteInScope.errors, to: itemErrors.siteInScope }
   - { from: siteShape1.errors, to: itemErrors.siteShape1 }
   - { from: siteShape2.errors, to: itemErrors.siteShape2 }
   - { from: siteShape3.errors, to: itemErrors.siteShape3 }
   - { from: siteShape4.errors, to: itemErrors.siteShape4 }
   - { from: siteShape5.errors, to: itemErrors.siteShape5 }
+  - { from: pushChain0.errors, to: itemErrors.pushChain0 }
+  - { from: pushChain1.errors, to: itemErrors.pushChain1 }
+  - { from: pushChain2.errors, to: itemErrors.pushChain2 }
+  - { from: pushChain3.errors, to: itemErrors.pushChain3 }
+  - { from: pushChain4.errors, to: itemErrors.pushChain4 }
+  - { from: chained.errors, to: itemErrors.chained }
   - { from: siteShape6.errors, to: itemErrors.siteShape6 }
   - { from: siteRoute.errors, to: itemErrors.siteRoute }
   - { from: headExcludedSites.errors, to: itemErrors.headExcludedSites }
@@ -2737,6 +2919,12 @@ edges:
   - { from: headPairedCaps.errors, to: itemErrors.headPairedCaps }
   - { from: headPairedNoCaps.errors, to: itemErrors.headPairedNoCaps }
   - { from: headPairedAll.errors, to: itemErrors.headPairedAll }
+  - { from: textParts.errors, to: itemErrors.textParts }
+  - { from: outside.errors, to: itemErrors.outside }
+  - { from: textSites.errors, to: itemErrors.textSites }
+  - { from: headTexts.errors, to: itemErrors.headTexts }
+  - { from: textMatch.errors, to: itemErrors.textMatch }
+  - { from: textJoin.errors, to: itemErrors.textJoin }
   - { from: newness1.errors, to: itemErrors.newness1 }
   - { from: newness2.errors, to: itemErrors.newness2 }
   - { from: decide1.errors, to: itemErrors.decide1 }
