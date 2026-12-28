@@ -1,4 +1,6 @@
-import type { CpgExport, ExportedNode } from "./export-schema";
+import { LazyAdjacency, type ColumnarCpg } from "./columns";
+import type { ExportedNode } from "./export-schema";
+import type { SourceFiles } from "./graph-index";
 
 export interface EvidencePosition {
   file: string;
@@ -109,7 +111,7 @@ function callPrefix(code: string, go: boolean, leading = false): { open: number;
   return { open, token: token.index, name };
 }
 
-/** A per-export join. It never manufactures METHODs, CALLs, or source files. */
+/** A per-graph join. It never manufactures METHODs, CALLs, or source files. */
 export class CallEvidenceIndex {
   readonly pythonQueries: ReadonlyMap<string, ReadonlyMap<string, EvidencePosition>>;
   readonly exact: Map<string, Set<string>> = new Map();
@@ -122,8 +124,8 @@ export class CallEvidenceIndex {
 
   constructor(
     lang: "GOLANG" | "PYTHONSRC",
-    exported: CpgExport,
-    private readonly files: ReadonlyMap<string, string>,
+    columns: ColumnarCpg,
+    private readonly files: SourceFiles & { keys(): Iterable<string> },
     resolveFile: (filename: string) => string | undefined,
     private readonly normalize: (filename: string) => string | undefined,
   ) {
@@ -149,8 +151,7 @@ export class CallEvidenceIndex {
       const from = name.replace(/^src[/.]/, "").split(/[./:]/, 1)[0];
       return from !== undefined && projectRoots.has(from);
     };
-    for (const method of exported.nodes) {
-      if (method.label !== "METHOD") continue;
+    for (const method of columns.nodesOf("METHOD")) {
       const { name, filename, isExternal, fullName } = method.props;
       if (!this.go && isExternal === true) {
         if (typeof fullName === "string") externalNames.set(method.id, fullName);
@@ -168,17 +169,20 @@ export class CallEvidenceIndex {
       else line.push(method);
     }
     if (!this.go) {
-      for (const [call, target] of exported.edges.call) {
-        if (!externalNames.has(target)) native.add(call);
-        const name = externalNames.get(target);
-        if (name !== undefined && project(name)) projectEdges.add(call);
+      const callees = new LazyAdjacency(columns, columns.csr("callOut"));
+      for (const { id: call } of columns.nodesOf("CALL")) {
+        for (const target of callees.get(call) ?? []) {
+          const name = externalNames.get(target);
+          if (name === undefined) native.add(call);
+          else if (project(name)) projectEdges.add(call);
+        }
       }
     }
-    for (const call of exported.nodes) {
+    for (const call of columns.nodesOf("CALL")) {
       const line = call.lineNumber;
       const column = call.columnNumber;
       const name = call.props.name;
-      if (call.label !== "CALL" || call.methodId === null || line === null || column === null || call.code === null ||
+      if (call.methodId === null || line === null || column === null || call.code === null ||
         typeof name !== "string" || (name !== "" && !IDENTIFIER.test(name))) continue;
       if (!this.go && (native.has(call.id) || !(projectEdges.has(call.id) || methodNames.has(name) ||
         (typeof call.props.methodFullName === "string" && project(call.props.methodFullName))))) continue;

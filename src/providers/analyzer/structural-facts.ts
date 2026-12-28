@@ -23,12 +23,12 @@ type Anchor = { file: string | null; lineStart: number | null; lineEnd: number |
 export interface AstView {
   node(id: string): ExportedNode;
   /** AST children sorted by order. */
-  children(id: string): string[];
+  children(id: string): readonly string[];
   parent(id: string): string | undefined;
   /** Nodes whose closest enclosing METHOD is `methodId` (the METHOD included), id-sorted. */
   owned(methodId: string): readonly string[];
   /** Argument expressions of a call (receiver/callee excluded), in order. */
-  argIds(callId: string): string[];
+  argIds(callId: string): readonly string[];
   /** Non-external METHODs a METHOD_REF points to. */
   refTargets(refId: string): string[];
   /** METHOD_REF nodes pointing to a METHOD. */

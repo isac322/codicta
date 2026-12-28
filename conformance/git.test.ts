@@ -1,12 +1,22 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { diff, disposeWorktree, materialize } from "../src/nodes/git";
-import { ProviderError } from "../src/spec/errors";
-import type { ExecutionContext } from "../src/spec/types";
+import { setImmediate } from "node:timers/promises";
+import {
+  GitSnapshots,
+  ProviderError,
+  runGraph,
+  type AnalyzerBuildMeta,
+  type AnalyzerGraph,
+  type AnalyzerProvider,
+  type ExecutionContext,
+  type RunProviders,
+  type RunResult,
+} from "../src/api";
+import { diff, disposeWorktree, listLfsPaths, listTree, materialize } from "../src/nodes/git";
 
 const GIT_ENV: Record<string, string> = {
   PATH: process.env.PATH ?? "/usr/bin:/bin",
@@ -30,15 +40,21 @@ const GIT_ENV: Record<string, string> = {
   GIT_CONFIG_VALUE_3: "false",
 };
 
-const scratch: string[] = [];
+// A private temp root: other processes on this machine may create run temp dirs in the shared one.
+const { PATH, TMPDIR } = process.env;
+let scratch = "";
+beforeAll(() => {
+  scratch = realpathSync(mkdtempSync(join(tmpdir(), "codicta-fixture-")));
+  process.env.TMPDIR = scratch;
+});
 afterAll(() => {
-  for (const dir of scratch) rmSync(dir, { recursive: true, force: true });
+  if (TMPDIR === undefined) delete process.env.TMPDIR;
+  else process.env.TMPDIR = TMPDIR;
+  rmSync(scratch, { recursive: true, force: true });
 });
 
 function scratchDir(): string {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "codicta-fixture-")));
-  scratch.push(dir);
-  return dir;
+  return mkdtempSync(join(scratch, "fixture-"));
 }
 
 function git(cwd: string, args: string[]): string {
@@ -104,7 +120,7 @@ function repoState(root: string): Map<string, string> {
   return state;
 }
 
-function listTree(root: string): string[] {
+function filesUnder(root: string): string[] {
   const paths: string[] = [];
   const walk = (rel: string): void => {
     for (const name of readdirSync(join(root, rel))) {
@@ -178,7 +194,7 @@ describe("git.materialize", () => {
     try {
       expect(snapshot.revision).toBe(second);
       expect(snapshot.path.startsWith(fixture.dir)).toBe(false);
-      expect(listTree(snapshot.path)).toEqual(
+      expect(filesUnder(snapshot.path)).toEqual(
         [
           ".gitattributes",
           "bin.dat",
@@ -211,7 +227,7 @@ describe("git.materialize", () => {
 
       const older = await materialize(context(), fixture.dir, "HEAD~1");
       expect(older.revision).toBe(first);
-      expect(listTree(older.path)).toEqual(["src/app.ts"]);
+      expect(filesUnder(older.path)).toEqual(["src/app.ts"]);
       expect(readFileSync(join(older.path, "src/app.ts"), "utf8")).toBe("export const v = 0;\n");
       await disposeWorktree(context(), older);
       expect(existsSync(older.path)).toBe(false);
@@ -340,6 +356,28 @@ describe("git.materialize", () => {
   });
 });
 
+test("listTree reports modes and object ids of a committed tree without creating run temp dirs", async () => {
+  const fixture = new Fixture();
+  const inner = fixture.write("dir/tab\tünï.txt", "a\n").write("run.sh", "#!/bin/sh\n", 0o755).link("link", "run.sh").commit();
+  git(fixture.dir, ["update-index", "--add", "--cacheinfo", `160000,${inner},vendor/sub`]);
+  git(fixture.dir, ["commit", "-q", "-m", "gitlink"]);
+  const oid = (path: string): string => git(fixture.dir, ["rev-parse", `HEAD:${path}`]);
+  const before = repoState(fixture.dir);
+  const temps = runTemps();
+
+  const tree = await listTree(context(), fixture.dir, "main");
+
+  expect(tree.commit).toBe(git(fixture.dir, ["rev-parse", "HEAD"]));
+  expect(Object.fromEntries(tree.entries)).toEqual({
+    "dir/tab\tünï.txt": { mode: "100644", oid: oid("dir/tab\tünï.txt") },
+    "run.sh": { mode: "100755", oid: oid("run.sh") },
+    link: { mode: "120000", oid: oid("link") },
+    "vendor/sub": { mode: "160000", oid: inner },
+  });
+  expect(runTemps()).toEqual(temps);
+  expect(repoState(fixture.dir)).toEqual(before);
+});
+
 describe("git.diff", () => {
   const renamedFrom = "old name.txt";
   const renamedTo = 'dir/新 name\t"q\\.txt';
@@ -461,5 +499,371 @@ describe("git.diff", () => {
     const lfsBase = lfs.write("a.txt", "a\n").commit();
     lfs.write("model.bin", LFS_POINTER).commit();
     expect((await rejection(diff(context(), lfs.dir, lfsBase, "HEAD"))).kind).toBe("unsupported");
+  });
+});
+
+/** Keeps build arguments; `leases` are the sources a real index would hold after its graph handle is gone. */
+class RecordingAnalyzer implements AnalyzerProvider {
+  readonly dirs: string[] = [];
+  readonly metas: Array<AnalyzerBuildMeta | undefined> = [];
+  readonly leases: Array<() => void> = [];
+
+  async build(_ctx: ExecutionContext, dir: string, _options?: unknown, meta?: AnalyzerBuildMeta): Promise<AnalyzerGraph> {
+    this.dirs.push(dir);
+    this.metas.push(meta);
+    const release = meta?.retain?.();
+    if (release !== undefined) this.leases.push(release);
+    return { id: `g${this.dirs.length}` };
+  }
+  async query(): Promise<[]> {
+    return [];
+  }
+  async traverse(): Promise<never> {
+    throw new Error("not used");
+  }
+  async dispose(): Promise<void> {}
+}
+
+const TWO_SIDED_RULE = `
+schemaVersion: "1"
+inputs:
+  repo: { mode: single, type: string }
+  base: { mode: single, type: string }
+  head: { mode: single, type: string }
+nodes:
+  - { id: repo, type: input, config: { input: repo } }
+  - { id: base, type: input, config: { input: base } }
+  - { id: head, type: input, config: { input: head } }
+  - { id: baseTree, type: git.materialize }
+  - { id: headTree, type: git.materialize }
+  - { id: diff, type: git.diff }
+  - { id: baseBuild, type: analyzer.build, config: { provider: joern } }
+  - { id: headBuild, type: analyzer.build, config: { provider: joern } }
+  - { id: baseCalls, type: query, config: { op: select, label: CALL } }
+  - { id: headCalls, type: query, config: { op: select, label: CALL } }
+  - { id: out, type: output, config: { name: result, inputs: { files: items, base: items, head: items } } }
+edges:
+  - { from: repo.value, to: baseTree.repo }
+  - { from: base.value, to: baseTree.revision }
+  - { from: repo.value, to: headTree.repo }
+  - { from: head.value, to: headTree.revision }
+  - { from: repo.value, to: diff.repo }
+  - { from: base.value, to: diff.base }
+  - { from: head.value, to: diff.head }
+  - { from: baseTree.dir, to: baseBuild.dir }
+  - { from: headTree.dir, to: headBuild.dir }
+  - { from: baseBuild.graph, to: baseCalls.graph }
+  - { from: headBuild.graph, to: headCalls.graph }
+  - { from: diff.files, to: out.files }
+  - { from: baseCalls.nodes, to: out.base }
+  - { from: headCalls.nodes, to: out.head }
+`;
+
+describe("GitSnapshots", () => {
+  let bin = "";
+
+  // A `git` wrapper records every command and can hold back `git archive`.
+  beforeEach(() => {
+    bin = scratchDir();
+    const real = Bun.which("git");
+    if (real === null) throw new Error("git is not installed");
+    writeFileSync(
+      join(bin, "git"),
+      `#!/bin/sh
+printf '%s\\n' "$*" >> '${bin}/log'
+case "$*" in *' archive '*) while [ -e '${bin}/hold' ]; do sleep 0.02; done ;; esac
+exec '${real}' "$@"
+`,
+      { mode: 0o755 },
+    );
+    process.env.PATH = `${bin}:${PATH ?? "/usr/bin:/bin"}`;
+  });
+  afterEach(() => {
+    rmSync(join(bin, "hold"), { force: true });
+    process.env.PATH = PATH;
+  });
+
+  const holdArchive = (): void => writeFileSync(join(bin, "hold"), "");
+  const releaseArchive = (): void => rmSync(join(bin, "hold"));
+  const commands = (pattern: RegExp): number =>
+    existsSync(join(bin, "log")) ? readFileSync(join(bin, "log"), "utf8").split("\n").filter((line) => pattern.test(line)).length : 0;
+  const archives = (): number => commands(/ archive /);
+  // The awaited events happen in a git child process, so there is no promise or fake clock to wait on.
+  const until = async (done: () => boolean): Promise<void> => {
+    while (!done()) await Bun.sleep(5);
+  };
+
+  function twoCommits(): { fixture: Fixture; base: string; head: string } {
+    const fixture = new Fixture();
+    const base = fixture.write("a.ts", "one\n").commit("base");
+    const head = fixture.write("a.ts", "two\n").commit("head");
+    return { fixture, base, head };
+  }
+
+  async function review(inputs: { repo: string; base: string; head: string }, providers: RunProviders): Promise<RunResult> {
+    const result = await runGraph(TWO_SIDED_RULE, inputs, { providers });
+    expect(result.runtime.errors).toEqual([]);
+    expect(result.runtime.status).toBe("completed");
+    return result;
+  }
+
+  test("a caller cannot redirect the snapshot other callers read or `dispose` removes", async () => {
+    const { fixture, head } = twoCommits();
+    const git = new GitSnapshots();
+    const ctx = { signal: new AbortController().signal };
+    const first = await git.materialize(ctx, fixture.dir, head);
+    const { path } = first.dir;
+    expect(Reflect.set(first.dir, "path", fixture.dir)).toBe(false);
+    const second = await git.materialize(ctx, fixture.dir, head);
+    expect(second.dir.path).toBe(path);
+    first.release();
+    second.release();
+    await git.dispose(ctx);
+    expect(existsSync(path)).toBe(false);
+    expect(existsSync(fixture.dir)).toBe(true);
+  });
+
+  test.skipIf(process.getuid?.() === 0)("an aborted dispose leaves no unhandled rejection when a removal fails", async () => {
+    const { fixture, head } = twoCommits();
+    const git = new GitSnapshots();
+    const { dir, release } = await git.materialize(context(), fixture.dir, head);
+    release();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => { unhandled.push(reason); };
+    process.on("unhandledRejection", onUnhandled);
+    chmodSync(dir.path, 0o500);
+    try {
+      const reason = new Error("stopped");
+      await expect(git.dispose({ signal: AbortSignal.abort(reason) })).rejects.toBe(reason);
+      // The removal runs on; waiting for it here reports its failure to this caller only.
+      await expect(git.dispose(context())).rejects.toThrow(/EACCES|EPERM|ENOTEMPTY/);
+      // Unhandled rejections are reported at the end of an event loop turn.
+      await setImmediate();
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      chmodSync(dir.path, 0o700);
+      rmSync(dirname(dir.path), { recursive: true, force: true });
+    }
+  });
+
+  test("runs that share a cache extract and diff each commit once, in sequence and in parallel", async () => {
+    const { fixture, base, head } = twoCommits();
+    const inputs = { repo: fixture.dir, base, head };
+    const analyzer = new RecordingAnalyzer();
+    const git = new GitSnapshots();
+
+    const parallel = await Promise.all([review(inputs, { analyzer, git }), review(inputs, { analyzer, git })]);
+    const later = await review(inputs, { analyzer, git });
+
+    expect(archives()).toBe(2);
+    expect(commands(/ --patch /)).toBe(1);
+    expect(new Set(analyzer.dirs).size).toBe(2);
+    for (const result of parallel) expect(result.outputs).toEqual(later.outputs);
+    expect(later.outputs.result?.files).toMatchObject([{ value: { path: "a.ts", status: "modified" } }]);
+
+    for (const release of analyzer.leases) release();
+    await git.dispose(context());
+    expect(runTemps()).toEqual([]);
+  });
+
+  test("without a cache each run owns its snapshots, removes them at the end and offers no lease", async () => {
+    const { fixture, base, head } = twoCommits();
+    const analyzer = new RecordingAnalyzer();
+    for (let i = 0; i < 2; i++) await review({ repo: fixture.dir, base, head }, { analyzer });
+    expect(archives()).toBe(4);
+    expect(new Set(analyzer.dirs).size).toBe(4);
+    expect(analyzer.metas.map((meta) => [meta?.revision, meta?.retain])).toEqual([
+      [base, undefined],
+      [head, undefined],
+      [base, undefined],
+      [head, undefined],
+    ]);
+    expect(runTemps()).toEqual([]);
+  });
+
+  test("a snapshot outlives its run and dispose while an index holds a lease, then disappears", async () => {
+    const { fixture, base, head } = twoCommits();
+    const analyzer = new RecordingAnalyzer();
+    const git = new GitSnapshots();
+    await review({ repo: fixture.dir, base, head }, { analyzer, git });
+    const [baseDir = "", headDir = ""] = analyzer.dirs;
+    const [releaseBase, releaseHead] = analyzer.leases;
+
+    releaseBase?.();
+    expect(readFileSync(join(baseDir, "a.ts"), "utf8")).toBe("one\n");
+    await git.dispose(context());
+    expect(existsSync(baseDir)).toBe(false);
+    expect(readFileSync(join(headDir, "a.ts"), "utf8")).toBe("two\n");
+
+    // Releasing one lease twice must not end another holder's lease.
+    const other = await git.materialize(context(), fixture.dir, head);
+    releaseHead?.();
+    releaseHead?.();
+    await git.dispose(context());
+    expect(readFileSync(join(headDir, "a.ts"), "utf8")).toBe("two\n");
+    other.release();
+    await git.dispose(context());
+    expect(runTemps()).toEqual([]);
+  });
+
+  test("dispose during a run does not take the snapshot away from it", async () => {
+    const { fixture, head } = twoCommits();
+    const git = new GitSnapshots();
+    holdArchive();
+    const pending = git.materialize(context(), fixture.dir, head);
+    await until(() => archives() === 1);
+    await git.dispose(context());
+    releaseArchive();
+    const lease = await pending;
+    expect(readFileSync(join(lease.dir.path, "a.ts"), "utf8")).toBe("two\n");
+    lease.release();
+    await git.dispose(context());
+    expect(runTemps()).toEqual([]);
+    // The directory is gone, so a late lease must fail instead of promising it.
+    expect(() => lease.retain()).toThrow("already been removed");
+  });
+
+  test("aborting the run that started a checkout leaves it to the run that waits for it", async () => {
+    const { fixture, head } = twoCommits();
+    const git = new GitSnapshots();
+    const first = new AbortController();
+    const second = new AbortController();
+    const joined = spyOn(second.signal, "addEventListener");
+    holdArchive();
+    const aborted = git.materialize({ signal: first.signal }, fixture.dir, head);
+    await until(() => archives() === 1);
+    const waiting = git.materialize({ signal: second.signal }, fixture.dir, head);
+    await until(() => joined.mock.calls.length > 0);
+
+    first.abort(new Error("stop"));
+    await expect(aborted).rejects.toThrow("stop");
+    releaseArchive();
+    const lease = await waiting;
+    expect(readFileSync(join(lease.dir.path, "a.ts"), "utf8")).toBe("two\n");
+    expect(archives()).toBe(1);
+    lease.release();
+    await git.dispose(context());
+  });
+
+  test("a checkout nobody waits for is cancelled, cleaned up and started again on demand", async () => {
+    const { fixture, head } = twoCommits();
+    const git = new GitSnapshots();
+    const only = new AbortController();
+    holdArchive();
+    const aborted = git.materialize({ signal: only.signal }, fixture.dir, head);
+    await until(() => archives() === 1);
+    only.abort(new Error("stop"));
+    await expect(aborted).rejects.toThrow("stop");
+    expect(runTemps()).toEqual([]);
+
+    releaseArchive();
+    const lease = await git.materialize(context(), fixture.dir, head);
+    expect(readFileSync(join(lease.dir.path, "a.ts"), "utf8")).toBe("two\n");
+    lease.release();
+    await git.dispose(context());
+  });
+
+  test("every waiter gets the real error of a failed checkout, and the next call tries again", async () => {
+    const payload = new Uint8Array(BINARY);
+    const oid = createHash("sha256").update(payload).digest("hex");
+    const fixture = new Fixture();
+    const commit = fixture.write("logo.png", lfsPointer(oid, payload.length)).commit();
+    const git = new GitSnapshots();
+    const calls = [git.materialize(context(), fixture.dir, commit), git.materialize(context(), fixture.dir, commit)];
+    for (const error of await Promise.all(calls.map(rejection))) {
+      expect(error.kind).toBe("unsupported");
+      expect(error.message).toContain("logo.png");
+    }
+
+    storeLfsObject(fixture, oid, payload);
+    const lease = await git.materialize(context(), fixture.dir, commit);
+    expect(new Uint8Array(readFileSync(join(lease.dir.path, "logo.png")))).toEqual(payload);
+    lease.release();
+    await git.dispose(context());
+    expect(runTemps()).toEqual([]);
+  });
+
+  test('missingLfsObjects "pointer" keeps the pointer of an absent object only', async () => {
+    const payload = new Uint8Array(BINARY);
+    const oid = createHash("sha256").update(payload).digest("hex");
+    const fixture = new Fixture();
+    storeLfsObject(fixture, oid, payload);
+    fixture.write("present.png", lfsPointer(oid, payload.length)).write("absent.png", LFS_POINTER, 0o755).write("a.ts", "a\n").commit();
+    expect([...(await listLfsPaths(context(), fixture.dir, "HEAD"))].sort()).toEqual(["absent.png", "present.png"]);
+
+    const strict = new GitSnapshots();
+    expect((await rejection(strict.materialize(context(), fixture.dir, "HEAD"))).kind).toBe("unsupported");
+
+    const git = new GitSnapshots({ missingLfsObjects: "pointer" });
+    const lease = await git.materialize(context(), fixture.dir, "HEAD");
+    expect(readFileSync(join(lease.dir.path, "absent.png"), "utf8")).toBe(LFS_POINTER);
+    expect(lstatSync(join(lease.dir.path, "absent.png")).mode & 0o111).not.toBe(0);
+    expect(new Uint8Array(readFileSync(join(lease.dir.path, "present.png")))).toEqual(payload);
+    expect(readFileSync(join(lease.dir.path, "a.ts"), "utf8")).toBe("a\n");
+    lease.release();
+
+    storeLfsObject(fixture, "a".repeat(64), new Uint8Array(12345));
+    fixture.write("b.ts", "b\n").commit();
+    const corrupt = await rejection(git.materialize(context(), fixture.dir, "HEAD"));
+    expect(corrupt.message).toContain("verification");
+    await git.dispose(context());
+    expect(runTemps()).toEqual([]);
+  });
+
+  test('missingLfsObjects "pointer" reports changed LFS files as binary and keeps the hunks of real text', async () => {
+    const pointer = (digit: string): string => lfsPointer(digit.repeat(64), 100);
+    const fixture = new Fixture();
+    const base = fixture
+      .write("changed.png", pointer("1"))
+      .write("deleted.png", pointer("2"))
+      .write("old.png", pointer("3"))
+      .write("leaves-lfs.ts", pointer("4"))
+      .write("a.ts", "one\n")
+      .commit("base");
+    const head = fixture
+      .write("changed.png", pointer("5"))
+      .remove("deleted.png")
+      .remove("old.png")
+      .write("renamed.png", pointer("3"))
+      .write("added.png", pointer("6"))
+      .write("leaves-lfs.ts", "export const real = 1;\n")
+      .write("a.ts", "two\n")
+      .commit("head");
+
+    expect((await rejection(new GitSnapshots().diff(context(), fixture.dir, base, head))).kind).toBe("unsupported");
+
+    const { files } = await new GitSnapshots({ missingLfsObjects: "pointer" }).diff(context(), fixture.dir, base, head);
+    const summary = files.map((file) => [file.path, file.status, file.binary ?? false, file.hunks.length]);
+    expect(summary.sort()).toEqual([
+      ["a.ts", "modified", false, 1],
+      ["added.png", "added", true, 0],
+      ["changed.png", "modified", true, 0],
+      ["deleted.png", "deleted", true, 0],
+      ["leaves-lfs.ts", "modified", false, 1],
+      ["renamed.png", "renamed", true, 0],
+    ]);
+  });
+
+  test("a symbolic revision follows its branch, and a diff keeps its direction", async () => {
+    const { fixture, base, head } = twoCommits();
+    const git = new GitSnapshots();
+    const old = await git.materialize(context(), fixture.dir, "main");
+    expect((await git.diff(context(), fixture.dir, base, "main")).head).toBe(head);
+    const tip = fixture.write("a.ts", "three\n").write("b.ts", "new\n").commit("tip");
+
+    const current = await git.materialize(context(), fixture.dir, "main");
+    expect([old.dir.revision, current.dir.revision]).toEqual([head, tip]);
+    expect(readFileSync(join(current.dir.path, "a.ts"), "utf8")).toBe("three\n");
+    const forward = await git.diff(context(), fixture.dir, base, "main");
+    const backward = await git.diff(context(), fixture.dir, "main", base);
+    expect([forward.head, backward.head]).toEqual([tip, base]);
+    expect(forward.files.map((file) => file.status)).toEqual(["modified", "added"]);
+    expect(backward.files.map((file) => file.status)).toEqual(["modified", "deleted"]);
+
+    old.release();
+    current.release();
+    await git.dispose(context());
+    expect(runTemps()).toEqual([]);
   });
 });

@@ -19,6 +19,7 @@ import { evaluateOperand } from "../src/operand";
 import { isPlainObject } from "../src/operand/json";
 import { loadGraph } from "../src/spec/graph";
 import type { ValueType } from "../src/spec/value-type";
+import { emptyExport, graphFile } from "./helpers/columns";
 
 function git(dir: string, ...args: string[]): string {
   const result = Bun.spawnSync(["git", "-c", "commit.gpgsign=false", "-c", "user.name=Test", "-c", "user.email=test@example.test", ...args], { cwd: dir });
@@ -379,6 +380,7 @@ test("every rule declares public reasons and explicit uncertainty targets", () =
 function createFakeJoernHome(): string {
   const dir = mkdtempSync(join(tmpdir(), "codicta-fake-joern-"));
   writeFileSync(join(dir, "joern-parse"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  writeFileSync(join(dir, "graph.ccpg"), graphFile({ ...emptyExport(), overlays: ["dataflowOss", "controlflow", "callgraph"] }));
   writeFileSync(join(dir, "joern"), [
     "#!/bin/sh",
     'out=""',
@@ -387,10 +389,7 @@ function createFakeJoernHome(): string {
     '    out=*) out="${arg#out=}" ;;',
     "  esac",
     "done",
-    'cat <<\'EOF\' > "$out"',
-    '{"record":"header","schemaVersion":1,"overlays":["dataflowOss","controlflow","callgraph"],"overlayNames":{"dataFlow":"dataflowOss","controlFlow":"controlflow","callGraph":"callgraph"}}',
-    '{"record":"footer","counts":{"nodes":0,"AST":0,"CALL":0,"CDG":0,"REF":0,"REACHING_DEF":0},"droppedEdges":{"AST":0,"CALL":0,"CDG":0,"REF":0,"REACHING_DEF":0}}',
-    "EOF",
+    '/bin/cp "$(dirname "$0")/graph.ccpg" "$out"',
     "",
   ].join("\n"), { mode: 0o755 });
   return dir;

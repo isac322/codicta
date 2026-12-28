@@ -2,16 +2,16 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { JoernAnalyzerProvider, runGraph } from "../src/api";
 import { isPlainObject } from "../src/operand/json";
 import { CpgIndexStore } from "../src/providers/analyzer/artifact";
-import { EXPORT_FILE, exportCacheKey, readJoernExport } from "../src/providers/analyzer/cpg-cache";
-import type { CpgExport } from "../src/providers/analyzer/export-schema";
+import { EXPORT_FILE, readJoernExport } from "../src/providers/analyzer/cpg-cache";
+import { LazyAdjacency, type ColumnarCpg } from "../src/providers/analyzer/columns";
 import { compareNodeIds, CpgIndex, normalizeSourcePath } from "../src/providers/analyzer/graph-index";
 import { loadTsImportConfig } from "../src/providers/analyzer/ts-module-paths";
 import type { JoernLanguage } from "../src/spec/analyzer-options";
 import type { AnalyzerProvider, AnalyzerRecord, ExecutionContext, TraverseSpec } from "../src/spec/types";
+import { columnsOf, recordsOf } from "./helpers/columns";
 
 const ctx = { signal: new AbortController().signal };
 const joernHome = process.env.JOERN_HOME;
@@ -211,11 +211,11 @@ async function buildFixture(ctx: ExecutionContext, root: string, tmp: string, ho
   } });
   const graph = await analyzer.build(ctx, root, { language }, { revision: "a".repeat(40) });
   try {
-    const key = (await readdir(cacheDir)).find((entry) => entry.startsWith("cpg-v1-"));
+    const key = (await readdir(cacheDir)).find((entry) => entry.startsWith("cpg-v"));
     if (key === undefined) throw new Error("missing disk export");
-    const exported = await readJoernExport(ctx, join(cacheDir, key, EXPORT_FILE));
+    const columns = await readJoernExport(ctx, join(cacheDir, key, EXPORT_FILE));
     const methods = await analyzer.query(ctx, graph, METHODS);
-    return { exported, methods };
+    return { columns, methods };
   } finally {
     await analyzer.dispose(ctx, graph);
   }
@@ -254,22 +254,14 @@ function callView(index: CpgIndex, owner: AnalyzerRecord, code: string) {
   };
 }
 
-function reverseExport(exported: CpgExport): CpgExport {
-  const { ast, call, cdg, ref, reachingDef } = exported.edges;
-  return { ...exported, nodes: [...exported.nodes].reverse(), edges: {
-    ast: [...ast].reverse(), call: [...call].reverse(), cdg: [...cdg].reverse(), ref: [...ref].reverse(), reachingDef: [...reachingDef].reverse(),
-  } };
-}
-
 describe.skipIf(joernHome === undefined)("JSSRC 4.0.705 import resolution", () => {
   let scratch: string | undefined;
   let repo: string;
   let index: CpgIndex;
   let disabled: CpgIndex;
   let otherLanguage: CpgIndex;
-  let reordered: CpgIndex;
   let providerMethods: AnalyzerRecord[];
-  let exported: CpgExport;
+  let columns: ColumnarCpg;
 
   beforeAll(async () => {
     if (joernHome === undefined) throw new Error("missing Joern home");
@@ -277,16 +269,15 @@ describe.skipIf(joernHome === undefined)("JSSRC 4.0.705 import resolution", () =
     repo = join(scratch, "repo");
     await writeFixture(ctx, repo, SOURCES);
     const fixture = await buildFixture(ctx, repo, scratch, joernHome, "JSSRC");
-    exported = fixture.exported;
+    columns = fixture.columns;
     providerMethods = fixture.methods;
     const roots = [repo, await realpath(repo)];
     const resolveFile = (file: string) => normalizeSourcePath(file, repo, roots);
     const tsImportConfig = await loadTsImportConfig(ctx, roots, SOURCES.keys());
-    const input = { export: exported, files: SOURCES, resolveFile, tsImportConfig };
+    const input = { columns, files: SOURCES, resolveFile, tsImportConfig };
     index = new CpgIndex({ ...input, language: "JSSRC" });
     disabled = new CpgIndex(input);
     otherLanguage = new CpgIndex({ ...input, language: "GOLANG" });
-    reordered = new CpgIndex({ ...input, export: reverseExport(exported), language: "JSSRC" });
   }, 60_000);
 
   afterAll(async () => {
@@ -496,19 +487,18 @@ edges:
     expect(after.runtime.incomplete).toEqual([expect.objectContaining({ nodeId: "flow", reason: "unresolvedImport" })]);
   });
 
-  test("contains native IMPORT data, does not cache synthetic edges, and replays in stable order (13, 14)", () => {
+  test("contains native IMPORT data, does not cache synthetic edges, and orders callees by id (13, 14)", () => {
     const root = method(index, "app/main.ts", "namespaceRoot");
     const target = method(index, "lib/core.ts", "sideEffect", 1);
     const call = callOf(root, "whole.sideEffect()");
-    expect(exported.edges.call).not.toContainEqual([call, target.nodeId]);
-    expect(exported.nodes.filter((node) => node.label === "IMPORT" && node.code?.startsWith("import { type sideEffect as inlineTypeOnly"))
+    expect(new LazyAdjacency(columns, columns.csr("callOut")).get(call) ?? []).not.toContain(target.nodeId);
+    expect([...columns.nodesOf("IMPORT")].filter((node) => node.code?.startsWith("import { type sideEffect as inlineTypeOnly"))
       .map((node) => node.props)).toEqual([
       { importedAs: "inlineTypeOnly", importedEntity: "@shared/core:sideEffect", isExplicit: false, isWildcard: false },
       { importedAs: "mixedValue", importedEntity: "@shared/core:one", isExplicit: false, isWildcard: false },
     ]);
     const roots = [root.nodeId, method(index, "app/main.ts", "misses").nodeId];
     const a = index.traverse(roots, WALK);
-    expect(JSON.stringify(reordered.traverse(roots, WALK))).toBe(JSON.stringify(a));
     expect(a.records.filter((row) => row.path[0] === roots[0] && row.depth === 1).map((row) => row.nodeId))
       .toEqual(a.records.filter((row) => row.path[0] === roots[0] && row.depth === 1).map((row) => row.nodeId).sort(compareNodeIds));
   });
@@ -549,7 +539,7 @@ edges:
     expect(depth.incomplete?.reason).toBe("maxDepth");
     const callers = index.traverse([target.nodeId], { relation: "caller", maxDepth: 1, maxNodesPerRoot: 100 });
     expect(callers.records.map((row) => row.nodeId)).toContain(root.nodeId);
-    const old = exported.edges.call.find(([id]) => id === call)?.[1];
+    const old = new LazyAdjacency(columns, columns.csr("callOut")).get(call)?.[0];
     if (old === undefined) throw new Error("fixture did not have an original external stub");
     expect(index.traverse([old], { relation: "caller", maxDepth: 1, maxNodesPerRoot: 100 }).records.map((row) => row.nodeId)).not.toContain(root.nodeId);
   });
@@ -579,13 +569,14 @@ test.skipIf(joernHome === undefined)("real Go caller, callee, ownedCalls and cov
     ]);
     await writeFixture(ctx, repo, files);
     const fixture = await buildFixture(ctx, repo, scratch, joernHome, "GOLANG");
-    const input = { export: fixture.exported, files, resolveFile: (file: string) => normalizeSourcePath(file, repo, [repo]), language: "GOLANG" as const };
+    const input = { columns: fixture.columns, files, resolveFile: (file: string) => normalizeSourcePath(file, repo, [repo]), language: "GOLANG" as const };
     const index = new CpgIndex(input);
-    const baseline = new CpgIndex({ ...input, export: { ...fixture.exported, nodes: fixture.exported.nodes.map((node) => {
+    const exported = recordsOf(fixture.columns);
+    const baseline = new CpgIndex({ ...input, columns: columnsOf({ ...exported, nodes: exported.nodes.map((node) => {
       if (node.label !== "IMPORT") return node;
       const { importedAs, importedEntity, isExplicit, isWildcard, ...props } = node.props;
       return { ...node, props };
-    }) } });
+    }) }) });
     const root = method(index, "main.go", "root");
     const inner = method(index, "main.go", "inner");
     expect(callsOf(root)).toContainEqual(expect.objectContaining({ candidateIds: [inner.nodeId] }));
@@ -599,30 +590,3 @@ test.skipIf(joernHome === undefined)("real Go caller, callee, ownedCalls and cov
     await rm(scratch, { recursive: true, force: true });
   }
 }, 60_000);
-
-test("a schema-1 export without IMPORT properties still parses and uses the old script hash (13)", async () => {
-  const scratch = await mkdtemp(join(tmpdir(), "codicta-ts-import-cache-"));
-  try {
-    const exporter = fileURLToPath(new URL("../src/providers/analyzer/exporter/export.sc", import.meta.url));
-    const oldScript = join(scratch, "export-old.sc");
-    const oldExport = join(scratch, "old.ndjson");
-    await writeFile(oldScript, "// Exporter used to produce the legacy cache entry below.\n");
-    const records = [
-      { record: "header", schemaVersion: 1, overlays: [], overlayNames: { dataFlow: "dataflowOss", controlFlow: "controlflow", callGraph: "callgraph" } },
-      { record: "node", node: { id: "1", label: "IMPORT", methodId: null, code: "import './setup'", lineNumber: 1, columnNumber: 0, offset: null, offsetEnd: null, order: 1 } },
-      { record: "footer", counts: { nodes: 1, AST: 0, CALL: 0, CDG: 0, REF: 0, REACHING_DEF: 0 }, droppedEdges: {} },
-    ];
-    await writeFile(oldExport, records.map((record) => JSON.stringify(record)).join("\n"));
-    const [before, after, parsed] = await Promise.all([
-      exportCacheKey(ctx, scratch, oldScript, "fixture"),
-      exportCacheKey(ctx, scratch, exporter, "fixture"),
-      readJoernExport(ctx, oldExport),
-    ]);
-    expect(before.id).toMatch(/^cpg-v1-/);
-    expect(after.id).toMatch(/^cpg-v1-/);
-    expect(before.id).not.toBe(after.id);
-    expect(parsed.nodes[0]).toMatchObject({ label: "IMPORT", code: "import './setup'", props: {} });
-  } finally {
-    await rm(scratch, { recursive: true, force: true });
-  }
-});

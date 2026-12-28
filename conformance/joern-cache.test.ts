@@ -1,8 +1,11 @@
 import { expect, spyOn, test } from "bun:test";
-import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, utimes, watch, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, utimes, watch, writeFile } from "node:fs/promises";
+import { rmSync } from "node:fs";
+import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { JoernAnalyzerProvider, type AnalyzerGraph } from "../src/api";
+import { GitSnapshots, JoernAnalyzerProvider, type AnalyzerGraph } from "../src/api";
+import { emptyExport, graphFile, graphNode } from "./helpers/columns";
 
 const CTX = { signal: new AbortController().signal };
 const SOURCE = 'function sample() { return "hello"; }';
@@ -12,27 +15,9 @@ const REV_A = { revision: "a".repeat(40) };
 const REV_B = { revision: "b".repeat(40) };
 const REV_C = { revision: "c".repeat(40) };
 
-function exportText(code = SOURCE, filename = "sample.ts"): string {
-  const header = {
-    record: "header",
-    schemaVersion: 1,
-    overlays: [],
-    overlayNames: { dataFlow: "dataflowOss", controlFlow: "controlflow", callGraph: "callgraph" },
-  };
-  const node = {
-    record: "node",
-    node: {
-      id: "1", label: "METHOD", methodId: "1", code, order: 1,
-      lineNumber: 1, columnNumber: null, offset: null, offsetEnd: null,
-      name: "sample", fullName: "sample", filename, isExternal: false, lineNumberEnd: 1, columnNumberEnd: null,
-    },
-  };
-  const footer = {
-    record: "footer",
-    counts: { nodes: 1, AST: 0, CALL: 0, CDG: 0, REF: 0, REACHING_DEF: 0 },
-    droppedEdges: {},
-  };
-  return [header, node, footer].map((line) => JSON.stringify(line)).join("\r\n");
+function exportFile(code = SOURCE, filename = "sample.ts"): Uint8Array {
+  const props = { name: "sample", fullName: "sample", filename, isExternal: false, lineNumberEnd: 1 };
+  return graphFile({ ...emptyExport(), nodes: [graphNode("1", "METHOD", "1", { code, lineNumber: 1, props })] });
 }
 
 async function withJoern(run: (fixture: {
@@ -47,9 +32,9 @@ async function withJoern(run: (fixture: {
   try {
     const repo = join(dir, "repo");
     const joernHome = join(dir, "joern-home");
-    const fixtureExport = join(dir, "fixture.ndjson");
+    const fixtureExport = join(dir, "fixture.ccpg");
     const callLog = join(dir, "calls.txt");
-    await Promise.all([mkdir(repo), mkdir(joernHome), writeFile(fixtureExport, exportText()), writeFile(callLog, "")]);
+    await Promise.all([mkdir(repo), mkdir(joernHome), writeFile(fixtureExport, exportFile()), writeFile(callLog, "")]);
     await Promise.all([
       writeFile(join(repo, "sample.ts"), `${SOURCE}\n`),
       writeFile(join(joernHome, "joern-parse"), `#!/bin/sh
@@ -271,7 +256,7 @@ test("relative root and language partition the memory and disk caches", async ()
     await writeFile(join(nested, "sample.ts"), SOURCE);
     const provider = new JoernAnalyzerProvider({ joernHome, env, cacheDir: join(dir, "cache") });
     const top = await provider.build(CTX, repo, { language: "JSSRC" }, REV_A);
-    await writeFile(fixtureExport, exportText(SOURCE, join(nested, "sample.ts")));
+    await writeFile(fixtureExport, exportFile(SOURCE, join(nested, "sample.ts")));
     const child = await provider.build(CTX, repo, { language: "JSSRC", root: "nested" }, REV_A);
     const python = await provider.build(CTX, repo, { language: "PYTHONSRC", root: "nested" }, REV_A);
     await expectMethod(provider, top);
@@ -286,7 +271,7 @@ test("failed builds leave no memory index or disk export to reuse", async () => 
   await withJoern(async ({ dir, repo, joernHome, fixtureExport, callLog, env }) => {
     const cacheDir = join(dir, "cache");
     const provider = new JoernAnalyzerProvider({ joernHome, env, cacheDir });
-    await writeFile(fixtureExport, "not JSON");
+    await writeFile(fixtureExport, "not a graph");
     const builds = await Promise.allSettled([
       provider.build(CTX, repo, undefined, REV_A),
       provider.build(CTX, repo, undefined, REV_A),
@@ -294,7 +279,7 @@ test("failed builds leave no memory index or disk export to reuse", async () => 
     expect(builds.map(({ status }) => status)).toEqual(["rejected", "rejected"]);
     expect(await readdir(cacheDir)).toEqual([]);
     await expectRuns(callLog, 1);
-    await writeFile(fixtureExport, exportText());
+    await writeFile(fixtureExport, exportFile());
     const graph = await provider.build(CTX, repo, undefined, REV_A);
     await expectMethod(provider, graph);
     await expectRuns(callLog, 2);
@@ -330,7 +315,7 @@ test("providers reuse disk exports across worktrees and rebuild corrupt or parti
     const nextCheckout = join(dir, "next-checkout");
     const joernAlias = join(dir, "joern-alias");
     await Promise.all([cp(repo, nextCheckout, { recursive: true }), symlink(joernHome, joernAlias)]);
-    await writeFile(fixtureExport, exportText(SOURCE, join(await realpath(repo), "sample.ts")));
+    await writeFile(fixtureExport, exportFile(SOURCE, join(await realpath(repo), "sample.ts")));
     const first = new JoernAnalyzerProvider({ joernHome, env, cacheDir });
     const graph = await first.build(CTX, repo, undefined, REV_A);
     await expectMethod(first, graph);
@@ -345,19 +330,26 @@ test("providers reuse disk exports across worktrees and rebuild corrupt or parti
 
     const [entry] = await readdir(cacheDir);
     if (entry === undefined) throw new Error("expected a disk cache entry");
-    await writeFile(fixtureExport, exportText());
-    const exportFile = join(cacheDir, entry, "export.ndjson");
-    const contents = await readFile(exportFile, "utf8");
-    await writeFile(exportFile, contents.slice(0, contents.lastIndexOf("\r\n")));
-    const repaired = await second.build(CTX, nextCheckout, undefined, REV_A);
-    await expectMethod(second, repaired);
-    await expectRuns(callLog, 2);
-    await second.dispose(CTX, repaired);
-
+    await writeFile(fixtureExport, exportFile());
+    const cached = join(cacheDir, entry, "graph.ccpg");
+    const contents = await readFile(cached);
+    const wrongMagic = Buffer.from(contents);
+    wrongMagic.write("CCPG9");
+    const corruptHeader = Buffer.from(contents);
+    corruptHeader[contents.length - 1] = 0;
+    let runs = 1;
+    for (const damaged of [contents.subarray(0, contents.length / 2), corruptHeader, wrongMagic]) {
+      await writeFile(cached, damaged);
+      const repaired = await second.build(CTX, nextCheckout, undefined, REV_A);
+      await expectMethod(second, repaired);
+      await expectRuns(callLog, runs += 1);
+      await second.dispose(CTX, repaired);
+      expect(await readFile(cached)).toEqual(await readFile(fixtureExport));
+    }
     await writeFile(join(cacheDir, entry, "meta.json"), "{");
     const repairedMeta = await second.build(CTX, nextCheckout, undefined, REV_A);
     await expectMethod(second, repairedMeta);
-    await expectRuns(callLog, 3);
+    await expectRuns(callLog, runs += 1);
     await second.dispose(CTX, repairedMeta);
 
     const cacheEntry = join(cacheDir, entry);
@@ -365,7 +357,7 @@ test("providers reuse disk exports across worktrees and rebuild corrupt or parti
     await writeFile(cacheEntry, "not a cache entry");
     const repairedEntry = await second.build(CTX, nextCheckout, undefined, REV_A);
     await expectMethod(second, repairedEntry);
-    await expectRuns(callLog, 4);
+    await expectRuns(callLog, runs += 1);
     await second.dispose(CTX, repairedEntry);
   });
 });
@@ -374,11 +366,11 @@ test("parallel disk writers publish one complete export and its matching provena
   await withJoern(async ({ dir, repo, joernHome, fixtureExport, callLog, env }) => {
     const cacheDir = join(dir, "cache");
     const otherRepo = join(dir, "other-repo");
-    const otherExport = join(dir, "other.ndjson");
+    const otherExport = join(dir, "other.ccpg");
     await cp(repo, otherRepo, { recursive: true });
     await Promise.all([
-      writeFile(fixtureExport, exportText(SOURCE, join(repo, "sample.ts"))),
-      writeFile(otherExport, exportText(SOURCE, join(otherRepo, "sample.ts"))),
+      writeFile(fixtureExport, exportFile(SOURCE, join(repo, "sample.ts"))),
+      writeFile(otherExport, exportFile(SOURCE, join(otherRepo, "sample.ts"))),
     ]);
     const first = new JoernAnalyzerProvider({ joernHome, cacheDir, env: { ...env, WAIT_FOR_TWO: "1" } });
     const second = new JoernAnalyzerProvider({
@@ -440,17 +432,232 @@ test("disk retention evicts the older entry after a cache hit updates recency", 
   });
 });
 
-test("Joern NDJSON preserves U+2028 and U+2029, CRLF, and an unterminated final line", async () => {
-  await withJoern(async ({ repo, joernHome, fixtureExport, env }) => {
-    const separators = "\u2028\u2029";
-    // Put the first byte of U+2028 at the end of the first 64 KiB read.
-    const prefixBytes = Buffer.byteLength(exportText(separators).split(separators, 1)[0] ?? "");
-    const code = "x".repeat(65535 - prefixBytes) + separators;
-    await writeFile(fixtureExport, exportText(code));
-    const provider = new JoernAnalyzerProvider({ joernHome, env });
-    const graph = await provider.build(CTX, repo);
-    const records = await provider.query(CTX, graph, SELECT_METHODS);
-    expect(records.map((record) => record.fields.code)).toEqual([code]);
+test("entries of an older export format are never read and age out", async () => {
+  await withJoern(async ({ dir, repo, joernHome, callLog, env }) => {
+    const cacheDir = join(dir, "cache");
+    const seed = new JoernAnalyzerProvider({ joernHome, env, cacheDir });
+    await seed.dispose(CTX, await seed.build(CTX, repo, undefined, REV_A));
+    const [entry] = await readdir(cacheDir);
+    if (entry === undefined) throw new Error("expected a disk cache entry");
+    const old = join(cacheDir, entry.replace(/^cpg-v\d+/, "cpg-v1"));
+    await rename(join(cacheDir, entry), old);
+    await utimes(old, new Date(0), new Date(0));
+    const provider = new JoernAnalyzerProvider({ joernHome, env, cacheDir, cacheMaxEntries: 1 });
+    const graph = await provider.build(CTX, repo, undefined, REV_A);
+    await expectMethod(provider, graph);
+    await expectRuns(callLog, 2);
     await provider.dispose(CTX, graph);
+    expect(await readdir(cacheDir)).toEqual([entry]);
+  });
+});
+
+/** A source tree that disappears once its last lease is released. */
+function leasedTree(repo: string) {
+  const log: string[] = [];
+  let leases = 0;
+  const retain = () => {
+    leases += 1;
+    log.push("retain");
+    return () => {
+      leases -= 1;
+      log.push("release");
+      if (leases === 0) rmSync(repo, { recursive: true });
+    };
+  };
+  return { log, retain };
+}
+
+test("an index keeps its source lease until it is evicted, cleared or, without a revision, disposed", async () => {
+  await withJoern(async ({ dir, repo, joernHome, env }) => {
+    const provider = new JoernAnalyzerProvider({ joernHome, env, keepGraphs: 1 });
+    const trees = await Promise.all(["a", "b", "live"].map(async (name) => {
+      const tree = join(dir, name);
+      await cp(repo, tree, { recursive: true });
+      return { tree, ...leasedTree(tree) };
+    }));
+    const [a, b, live] = trees;
+    if (a === undefined || b === undefined || live === undefined) throw new Error("expected three trees");
+
+    const first = await provider.build(CTX, a.tree, undefined, { ...REV_A, retain: a.retain });
+    const shared = await provider.build(CTX, repo, undefined, REV_A);
+    await provider.dispose(CTX, first);
+    await expectMethod(provider, shared);
+    await provider.dispose(CTX, shared);
+    expect(a.log).toEqual(["retain"]);
+
+    await provider.dispose(CTX, await provider.build(CTX, b.tree, undefined, { ...REV_B, retain: b.retain }));
+    expect(a.log).toEqual(["retain", "release"]);
+    expect(b.log).toEqual(["retain"]);
+    provider.clear();
+    expect(b.log).toEqual(["retain", "release"]);
+
+    const unversioned = await provider.build(CTX, live.tree, undefined, { retain: live.retain });
+    await expectMethod(provider, unversioned);
+    await provider.dispose(CTX, unversioned);
+    await provider.dispose(CTX, unversioned);
+    expect(live.log).toEqual(["retain", "release"]);
+  });
+});
+
+test("a graph file in use survives pruning by any provider until its index is evicted", async () => {
+  await withJoern(async ({ dir, repo, joernHome, callLog, env }) => {
+    const cacheDir = join(dir, "cache");
+    const config = { joernHome, env, cacheDir, cacheMaxEntries: 1, keepGraphs: 0 };
+    const provider = new JoernAnalyzerProvider(config);
+    const other = new JoernAnalyzerProvider(config);
+    const live = await provider.build(CTX, repo, undefined, REV_A);
+    await other.dispose(CTX, await other.build(CTX, repo, undefined, REV_B));
+    const reused = await other.build(CTX, repo, undefined, REV_A);
+    await expectRuns(callLog, 2);
+    await provider.dispose(CTX, live);
+    await other.dispose(CTX, await other.build(CTX, repo, undefined, REV_C));
+    await other.dispose(CTX, await other.build(CTX, repo, undefined, REV_A));
+    await expectRuns(callLog, 3);
+    await other.dispose(CTX, reused);
+    await other.dispose(CTX, await other.build(CTX, repo, undefined, REV_B));
+    expect(await readdir(cacheDir)).toHaveLength(1);
+  });
+});
+
+test("a graph file opened through another path to the cache directory survives pruning", async () => {
+  await withJoern(async ({ dir, repo, joernHome, callLog, env }) => {
+    const cacheDir = join(dir, "cache");
+    await mkdir(cacheDir);
+    await symlink(cacheDir, join(dir, "alias"));
+    const config = { joernHome, env, cacheMaxEntries: 1, keepGraphs: 0 };
+    const provider = new JoernAnalyzerProvider({ ...config, cacheDir: join(dir, "alias") });
+    const other = new JoernAnalyzerProvider({ ...config, cacheDir });
+    const live = await provider.build(CTX, repo, undefined, REV_A);
+    await other.dispose(CTX, await other.build(CTX, repo, undefined, REV_B));
+    await other.dispose(CTX, await other.build(CTX, repo, undefined, REV_A));
+    await expectRuns(callLog, 2);
+    await provider.dispose(CTX, live);
+  });
+});
+
+test("a graph file opened while pruning examines its entry is kept", async () => {
+  await withJoern(async ({ dir, repo, joernHome, callLog, env }) => {
+    const cacheDir = join(dir, "cache");
+    const config = { joernHome, env, cacheDir, cacheMaxEntries: 1, keepGraphs: 0 };
+    const provider = new JoernAnalyzerProvider(config);
+    const other = new JoernAnalyzerProvider(config);
+    await provider.dispose(CTX, await provider.build(CTX, repo, undefined, REV_A));
+    const [entry] = await readdir(cacheDir);
+    if (entry === undefined) throw new Error("expected a disk cache entry");
+
+    const { lstat } = fs;
+    let looks = 0;
+    let opened: Promise<AnalyzerGraph> | undefined;
+    // Pruning looks at an entry to list it and again just before deleting it.
+    const spy = spyOn(fs, "lstat").mockImplementation(new Proxy(lstat, {
+      async apply(target, self, args) {
+        const stats: unknown = await Reflect.apply(target, self, args);
+        if (String(args[0]).endsWith(entry) && opened === undefined && ++looks === 2) {
+          opened = other.build(CTX, repo, undefined, REV_A);
+          await opened;
+        }
+        return stats;
+      },
+    }));
+    try {
+      await provider.dispose(CTX, await provider.build(CTX, repo, undefined, REV_B));
+    } finally {
+      spy.mockRestore();
+    }
+    if (opened === undefined) throw new Error("pruning did not examine the entry");
+    expect(await readdir(cacheDir)).toContain(entry);
+    await expectRuns(callLog, 2);
+    await other.dispose(CTX, await opened);
+  });
+});
+
+test("clearing the analyzer frees its snapshots before the git cache is disposed", async () => {
+  await withJoern(async ({ dir, repo, joernHome, env }) => {
+    const git = (...args: string[]): string => {
+      const result = Bun.spawnSync(["git", "-c", "commit.gpgsign=false", "-c", "user.name=T", "-c", "user.email=t@example.test", ...args], { cwd: repo });
+      if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+      return result.stdout.toString().trim();
+    };
+    git("init", "-q");
+    git("add", "sample.ts");
+    git("commit", "-qm", "base");
+    const snapshots = new GitSnapshots();
+    const provider = new JoernAnalyzerProvider({ joernHome, env });
+    const revision = git("rev-parse", "HEAD");
+    const lease = await snapshots.materialize(CTX, repo, revision);
+    const graph = await provider.build(CTX, lease.dir.path, undefined, { revision, retain: lease.retain });
+    lease.release();
+    await provider.dispose(CTX, graph);
+    expect(await readFile(join(lease.dir.path, "sample.ts"), "utf8")).toContain(SOURCE);
+    provider.clear();
+    await snapshots.dispose(CTX);
+    await expect(readFile(join(lease.dir.path, "sample.ts"))).rejects.toThrow("ENOENT");
+  });
+});
+
+test("a failed build returns its source lease once", async () => {
+  await withJoern(async ({ repo, joernHome, fixtureExport, env }) => {
+    await writeFile(fixtureExport, "not a graph");
+    const provider = new JoernAnalyzerProvider({ joernHome, env });
+    const { log, retain } = leasedTree(repo);
+    await expect(provider.build(CTX, repo, undefined, { ...REV_A, retain })).rejects.toThrow("invalid Joern export");
+    expect(log).toEqual(["retain", "release"]);
+  });
+});
+
+test("without a lease the sources are read before build returns", async () => {
+  await withJoern(async ({ repo, joernHome, env }) => {
+    const provider = new JoernAnalyzerProvider({ joernHome, env });
+    const graph = await provider.build(CTX, repo, undefined, REV_A);
+    await rm(repo, { recursive: true });
+    await expectMethod(provider, graph);
+    await provider.dispose(CTX, graph);
+  });
+});
+
+test("frontend filenames relative to `root` find their source", async () => {
+  await withJoern(async ({ repo, joernHome, env }) => {
+    await mkdir(join(repo, "nested"));
+    await writeFile(join(repo, "nested", "sample.ts"), SOURCE);
+    await rm(join(repo, "sample.ts"));
+    const provider = new JoernAnalyzerProvider({ joernHome, env });
+    const graph = await provider.build(CTX, repo, { language: "JSSRC", root: "nested" });
+    await expectMethod(provider, graph, "nested/sample.ts");
+    await provider.dispose(CTX, graph);
+  });
+});
+
+test("builds with an unverified Joern version are whole builds", async () => {
+  await withJoern(async ({ dir, repo, joernHome, callLog, env }) => {
+    await mkdir(join(joernHome, "lib"));
+    await writeFile(join(joernHome, "lib", "io.joern.joern-cli-4.0.1.jar"), "");
+    const provider = new JoernAnalyzerProvider({ joernHome, env, incremental: { directory: join(dir, "prebuilt") } });
+    const graph = await provider.build(CTX, repo, undefined, { ...REV_A, repo });
+    expect(graph.build).toEqual({ mode: "whole", reason: "unsupportedJoern" });
+    await expectRuns(callLog, 1);
+    await expect(provider.prebuild(CTX, { repo, revision: "main" })).rejects.toThrow("verified with Joern");
+    await provider.close(CTX);
+  });
+});
+
+test("closing right after a build was requested never starts Joern", async () => {
+  await withJoern(async ({ repo, joernHome, callLog, env }) => {
+    for (const meta of [REV_A, undefined]) {
+      const provider = new JoernAnalyzerProvider({ joernHome, env });
+      const build = provider.build(CTX, repo, undefined, meta).catch((error: unknown) => error);
+      await provider.close(CTX);
+      expect(await build).toMatchObject({ message: "analyzer provider is closed" });
+      expect(await readFile(callLog, "utf8")).toBe("");
+    }
+  });
+});
+
+test("closing a provider disposes graphs with and without a CPG", async () => {
+  await withJoern(async ({ repo, joernHome, env }) => {
+    const provider = new JoernAnalyzerProvider({ joernHome, env });
+    const graphs = [await provider.build(CTX, repo, undefined, REV_A), await provider.build(CTX, repo, { includeFiles: ["**/*.ts"] })];
+    for (const graph of graphs) await provider.query(CTX, graph, SELECT_FILES);
+    await Promise.all([provider.close(CTX), provider.close(CTX)]);
+    for (const graph of graphs) await expect(provider.query(CTX, graph, SELECT_FILES)).rejects.toThrow("unknown or disposed analyzer graph");
   });
 });

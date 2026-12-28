@@ -60,8 +60,8 @@ nodes:
           - "**/AGENTS.md"
           - "**/CLAUDE.md"
   - { id: baseGraph, type: analyzer.build, config: { provider: joern } }
-  - { id: headRecords, type: query, config: { op: select, label: FILE } }
-  - { id: baseRecords, type: query, config: { op: select, label: FILE } }
+  - { id: headRecords, type: query, config: { op: select, label: FILE, inDiffFiles: true, diffSide: head } }
+  - { id: baseRecords, type: query, config: { op: select, label: FILE, inDiffFiles: true, diffSide: base } }
   # Diff obligations drive both joins. A zero-width HEAD hunk is still a
   # changed file, and a deleted file deliberately has no HEAD FILE record.
   - id: headEvidence
@@ -421,6 +421,7 @@ edges:
   - { from: baseTree.dir, to: baseGraph.dir }
   - { from: headGraph.includeFiles, to: baseGraph.includeFiles }
   - { from: baseGraph.graph, to: baseRecords.graph }
+  - { from: diff.diff, to: baseRecords.diff }
   - { from: repo.value, to: headTree.repo }
   - { from: repo.value, to: diff.repo }
   - { from: base.value, to: diff.base }
@@ -428,6 +429,7 @@ edges:
   - { from: head.value, to: headTree.revision }
   - { from: headTree.dir, to: headGraph.dir }
   - { from: headGraph.graph, to: headRecords.graph }
+  - { from: diff.diff, to: headRecords.diff }
   - { from: diff.diff, to: headGraph.scopeDiff }
   - { from: headGraph.scopedFiles, to: headEvidence.left }
   - { from: headRecords.nodes, to: headEvidence.right }

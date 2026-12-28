@@ -7,10 +7,48 @@ export function isPlainObject(value: unknown): value is JsonObject {
   return proto === Object.prototype || proto === null;
 }
 
-/** Reads an own data property only; inherited members (incl. `__proto__` accessor) are never seen. */
+/** Getters installed by `defineLazy`: data that is not computed yet, never caller code. */
+const lazyGetters = new WeakSet<() => unknown>();
+let computedOnly = false;
+
+/**
+ * Defines an own data property whose value is computed on first read. A failed
+ * computation throws to its reader and runs again on the next read.
+ */
+export function defineLazy(target: object, key: string, compute: () => unknown): void {
+  const get = (): unknown => {
+    if (computedOnly) throw new Error(`'${key}' is not computed yet`);
+    const value = compute();
+    Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
+    return value;
+  };
+  lazyGetters.add(get);
+  Object.defineProperty(target, key, { get, enumerable: true, configurable: true });
+}
+
+/**
+ * Runs a synchronous `read` that throws where it would compute a lazy field: a trial
+ * read must not use up a failure that the real reader has to report.
+ */
+export function readComputed<T>(read: () => T): T {
+  const outer = computedOnly;
+  computedOnly = true;
+  try {
+    return read();
+  } finally {
+    computedOnly = outer;
+  }
+}
+
+/** Reads an own data property only; accessors and inherited members (incl. `__proto__`) are never seen. */
 export function ownValue(target: object, key: string): { found: true; value: unknown } | { found: false } {
   const descriptor = Object.getOwnPropertyDescriptor(target, key);
-  if (descriptor === undefined || !("value" in descriptor)) return { found: false };
+  if (descriptor === undefined) return { found: false };
+  // Own checks: the descriptor inherits whatever is defined on Object.prototype.
+  if (!Object.hasOwn(descriptor, "value")) {
+    const { get } = descriptor;
+    return get !== undefined && lazyGetters.has(get) ? { found: true, value: get() } : { found: false };
+  }
   const value: unknown = descriptor.value;
   return { found: true, value };
 }

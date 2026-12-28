@@ -109,7 +109,7 @@ async function isDirectory(dirPath: string): Promise<boolean> {
   }
 }
 
-async function resolveExecutable(command: string, pathEnv: string | undefined): Promise<string | undefined> {
+export async function resolveExecutable(command: string, pathEnv: string | undefined): Promise<string | undefined> {
   const bunWhich = (globalThis as BunRuntimeGlobal).Bun?.which;
   if (typeof bunWhich === "function") {
     const found = bunWhich(command, { PATH: pathEnv ?? "" });
@@ -192,7 +192,7 @@ function parseJavaVersion(output: string): { version?: string; major?: number } 
   return Number.isFinite(major) ? { version: raw, major } : { version: raw };
 }
 
-async function readJoernJarVersion(joernHome: string): Promise<string | undefined> {
+export async function readJoernJarVersion(joernHome: string): Promise<string | undefined> {
   const libDir = path.join(joernHome, "lib");
   if (!(await isDirectory(libDir))) return undefined;
   try {

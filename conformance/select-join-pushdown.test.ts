@@ -11,9 +11,10 @@ import {
   type TraverseResult,
 } from "../src/api";
 import { getItems } from "../src/nodes/items";
-import { createEmptyExport } from "../src/providers/analyzer/artifact";
 import type { ExportedNode } from "../src/providers/analyzer/export-schema";
+import { registerNativeAnalyzerReads, selectHints, type SelectHints } from "../src/providers/analyzer/boundary";
 import { CpgIndex } from "../src/providers/analyzer/graph-index";
+import { columnsOf, emptyExport } from "./helpers/columns";
 
 function candidate(id: string, name: string | undefined, methodId: string | null): ExportedNode {
   return {
@@ -22,6 +23,7 @@ function candidate(id: string, name: string | undefined, methodId: string | null
   };
 }
 
+const OWNERS = ["10", "20"].map((id): ExportedNode => ({ ...candidate(id, "owner", id), label: "METHOD" }));
 const CANDIDATES = [
   candidate("5", "keep", "10"),
   candidate("1", "drop", "20"),
@@ -31,12 +33,12 @@ const CANDIDATES = [
 ];
 
 class FixtureAnalyzer implements AnalyzerProvider {
-  readonly queries: QueryOp[] = [];
+  readonly queries: Array<QueryOp & SelectHints> = [];
   private readonly index: CpgIndex;
 
   constructor(private readonly honorKeys = true, nodes = CANDIDATES) {
     this.index = new CpgIndex({
-      export: { ...createEmptyExport(), nodes }, files: new Map(), resolveFile: () => undefined,
+      columns: columnsOf({ ...emptyExport(), nodes: [...OWNERS, ...nodes] }), files: new Map(), resolveFile: () => undefined,
     });
   }
 
@@ -44,11 +46,11 @@ class FixtureAnalyzer implements AnalyzerProvider {
     return { id: "fixture" };
   }
 
-  async query(_ctx: ExecutionContext, _graph: AnalyzerGraph, op: QueryOp): Promise<AnalyzerRecord[]> {
-    this.queries.push(op);
+  async query(ctx: ExecutionContext, _graph: AnalyzerGraph, op: QueryOp): Promise<AnalyzerRecord[]> {
+    const hints = selectHints(ctx);
+    this.queries.push({ ...op, ...hints });
     if (Array.isArray(op.label) && op.label.includes("FAIL")) throw new ProviderError("provider", "key source failed");
-    const { keys: _keys, ...unhinted } = op;
-    return this.index.query(this.honorKeys ? op : unhinted);
+    return this.index.query(op, this.honorKeys ? hints : {});
   }
 
   async traverse(_ctx: ExecutionContext): Promise<TraverseResult> {
@@ -57,6 +59,8 @@ class FixtureAnalyzer implements AnalyzerProvider {
 
   async dispose(_ctx: ExecutionContext): Promise<void> {}
 }
+
+registerNativeAnalyzerReads(FixtureAnalyzer.prototype);
 
 const where = { op: "NotEquals", operands: [{ node: ["fields", "name"] }, { literal: "drop" }] };
 const inputKey = { field: ["key"] };
@@ -251,6 +255,46 @@ describe("select join pushdown", () => {
     expect(getItems(result.outputs.result?.late).map((item) => item.meta.parents[1])).toEqual([
       "selected.nodes#3", "selected.nodes#1", "selected.nodes#3",
     ]);
+  });
+
+  test("an operand that reads intermediate item ids sees every projected record", async () => {
+    const graph = spec();
+    graph.nodes = graph.nodes.map((node) => node.id === "join" ? { ...node, config: { leftKey: inputKey, rightKey: { field: ["id"] } } } : node);
+    graph.nodes.splice(5, 0, { id: "projected", type: "project", onError: "route", config: { fields: { id: nodeKey } } });
+    graph.nodes.push({
+      id: "second",
+      type: "filter",
+      onError: "route",
+      config: { where: { op: "Equals", operands: [{ meta: ["parents", 1] }, { literal: "projected.items#1" }] } },
+    });
+    graph.edges = graph.edges.filter((edge) => edge.to !== "join.right" && edge.to !== "out.joined");
+    graph.edges.push(
+      { from: "selected.nodes", to: "projected.items" },
+      { from: "projected.items", to: "join.right" },
+      { from: "join.joined", to: "second.items" },
+      { from: "second.matched", to: "out.joined" },
+    );
+    const result = await run(graph, new FixtureAnalyzer());
+    expect(result.runtime.errors).toEqual([]);
+    expect(getItems(result.outputs.result?.joined).map((item) => item.value)).toEqual([{ left: { key: "3" }, right: { id: "3" } }]);
+  });
+
+  test("a third-party provider gets no pruning hint it could misapply", async () => {
+    const nodes = [candidate("9", undefined, null), ...CANDIDATES];
+    const inner = new FixtureAnalyzer(true, nodes);
+    const ops: QueryOp[] = [];
+    const custom: AnalyzerProvider = {
+      build: (ctx) => inner.build(ctx),
+      query: (ctx, graph, op) => {
+        ops.push(op);
+        return inner.query(ctx, graph, op);
+      },
+      traverse: (ctx) => inner.traverse(ctx),
+      dispose: (ctx) => inner.dispose(ctx),
+    };
+    const result = await runGraph(spec(), { dir: "fixture", keys }, { providers: { analyzer: custom } });
+    expect(ops).toEqual([{ op: "select", label: ["CALL"] }]);
+    expect(result.runtime.errors[0]).toMatchObject({ nodeId: "selected", kind: "item" });
   });
 
   test("keeps invalid raw keys so the join still reports the original item id", async () => {

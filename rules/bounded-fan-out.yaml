@@ -125,12 +125,48 @@ nodes:
   - { id: baseGraph, type: analyzer.build, config: { provider: joern } }
   - { id: headGraph, type: analyzer.build, config: { provider: joern } }
 
-  # --- METHOD records (site owners and per-item work roots) ----------------------
+  # --- candidate fan-out CALLs (by name only; the shape is decided from facts) -----
+  # Only sites in changed files can be in scope: head sites whose owner touches a
+  # hunk, base sites as pairing candidates.
+  - id: headSiteCalls
+    type: query
+    onError: route
+    config:
+      op: select
+      inDiffFiles: true
+      diffSide: head
+      label: CALL
+      where:
+        op: All
+        operands:
+          - { op: Exists, operands: [ { node: [ source, file ] } ] }
+          - { op: Exists, operands: [ { node: [ fields, methodId ] } ] }
+          - { op: Exists, operands: [ { node: [ fields, name ] } ] }
+          - { op: In, operands: [ { node: [ fields, name ] }, { literal: [ all, allSettled, any, race, forEach ] } ] }
+  - id: baseSiteCalls
+    type: query
+    onError: route
+    config:
+      op: select
+      inDiffFiles: true
+      diffSide: base
+      label: CALL
+      where:
+        op: All
+        operands:
+          - { op: Exists, operands: [ { node: [ source, file ] } ] }
+          - { op: Exists, operands: [ { node: [ fields, methodId ] } ] }
+          - { op: Exists, operands: [ { node: [ fields, name ] } ] }
+          - { op: In, operands: [ { node: [ fields, name ] }, { literal: [ all, allSettled, any, race, forEach ] } ] }
+
+  # A call and its owning METHOD are always in the same file.
   - id: headMethods
     type: query
     onError: route
     config:
       op: select
+      inDiffFiles: true
+      diffSide: head
       label: METHOD
       where:
         op: All
@@ -145,6 +181,8 @@ nodes:
     onError: route
     config:
       op: select
+      inDiffFiles: true
+      diffSide: base
       label: METHOD
       where:
         op: All
@@ -154,34 +192,6 @@ nodes:
           - { op: Equals, operands: [ { node: [ fields, isExternal ] }, { literal: false } ] }
           - { op: Exists, operands: [ { node: [ fields, name ] } ] }
           - { op: NotEquals, operands: [ { node: [ fields, name ] }, { literal: ":program" } ] }
-
-  # --- candidate fan-out CALLs (by name only; the shape is decided from facts) -----
-  - id: headSiteCalls
-    type: query
-    onError: route
-    config:
-      op: select
-      label: CALL
-      where:
-        op: All
-        operands:
-          - { op: Exists, operands: [ { node: [ source, file ] } ] }
-          - { op: Exists, operands: [ { node: [ fields, methodId ] } ] }
-          - { op: Exists, operands: [ { node: [ fields, name ] } ] }
-          - { op: In, operands: [ { node: [ fields, name ] }, { literal: [ all, allSettled, any, race, forEach ] } ] }
-  - id: baseSiteCalls
-    type: query
-    onError: route
-    config:
-      op: select
-      label: CALL
-      where:
-        op: All
-        operands:
-          - { op: Exists, operands: [ { node: [ source, file ] } ] }
-          - { op: Exists, operands: [ { node: [ fields, methodId ] } ] }
-          - { op: Exists, operands: [ { node: [ fields, name ] } ] }
-          - { op: In, operands: [ { node: [ fields, name ] }, { literal: [ all, allSettled, any, race, forEach ] } ] }
 
   # CALL -> owning METHOD (calls owned by :program or external stubs drop out).
   - { id: headSiteOwners, type: join, onError: route, config: { leftKey: { field: [ fields, methodId ] }, rightKey: { field: [ nodeId ] } } }
@@ -792,7 +802,36 @@ nodes:
   - { id: headSlots, type: filter, onError: route, config: { where: { op: Equals, operands: [ { field: [ side ] }, { literal: head } ] } } }
 
   # Root METHOD records (roots that are not internal METHODs stay unmatched and
-  # surface as missing roots -> incomplete).
+  # surface as missing roots -> incomplete). A root may be in any file; the joins
+  # below are the only consumers, so their keys narrow these selects.
+  - id: headRootMethods
+    type: query
+    onError: route
+    config:
+      op: select
+      label: METHOD
+      where:
+        op: All
+        operands:
+          - { op: Exists, operands: [ { node: [ source, file ] } ] }
+          - { op: Exists, operands: [ { node: [ fields, isExternal ] } ] }
+          - { op: Equals, operands: [ { node: [ fields, isExternal ] }, { literal: false } ] }
+          - { op: Exists, operands: [ { node: [ fields, name ] } ] }
+          - { op: NotEquals, operands: [ { node: [ fields, name ] }, { literal: ":program" } ] }
+  - id: baseRootMethods
+    type: query
+    onError: route
+    config:
+      op: select
+      label: METHOD
+      where:
+        op: All
+        operands:
+          - { op: Exists, operands: [ { node: [ source, file ] } ] }
+          - { op: Exists, operands: [ { node: [ fields, isExternal ] } ] }
+          - { op: Equals, operands: [ { node: [ fields, isExternal ] }, { literal: false } ] }
+          - { op: Exists, operands: [ { node: [ fields, name ] } ] }
+          - { op: NotEquals, operands: [ { node: [ fields, name ] }, { literal: ":program" } ] }
   - { id: headRootJoin, type: join, onError: route, config: { leftKey: { field: [ root, rootId ] }, rightKey: { field: [ nodeId ] } } }
   - { id: baseRootJoin, type: join, onError: route, config: { leftKey: { field: [ root, rootId ] }, rightKey: { field: [ nodeId ] } } }
   - id: headRootItems
@@ -1601,6 +1640,8 @@ nodes:
     onError: route
     config:
       op: select
+      inDiffFiles: true
+      diffSide: head
       label: METHOD
       where:
         op: All
@@ -2330,6 +2371,8 @@ nodes:
       inputs:
         - headMethods
         - baseMethods
+        - headRootMethods
+        - baseRootMethods
         - headSiteCalls
         - baseSiteCalls
         - headSiteOwners
@@ -2462,9 +2505,15 @@ edges:
   - { from: headTree.dir, to: headGraph.dir }
 
   - { from: headGraph.graph, to: headMethods.graph }
+  - { from: diff.diff, to: headMethods.diff }
   - { from: baseGraph.graph, to: baseMethods.graph }
+  - { from: diff.diff, to: baseMethods.diff }
+  - { from: headGraph.graph, to: headRootMethods.graph }
+  - { from: baseGraph.graph, to: baseRootMethods.graph }
   - { from: headGraph.graph, to: headSiteCalls.graph }
+  - { from: diff.diff, to: headSiteCalls.diff }
   - { from: baseGraph.graph, to: baseSiteCalls.graph }
+  - { from: diff.diff, to: baseSiteCalls.diff }
   - { from: headSiteCalls.nodes, to: headSiteOwners.left }
   - { from: headMethods.nodes, to: headSiteOwners.right }
   - { from: baseSiteCalls.nodes, to: baseSiteOwners.left }
@@ -2507,9 +2556,9 @@ edges:
   - { from: slotUnion.items, to: slotPresent.items }
   - { from: slotPresent.matched, to: headSlots.items }
   - { from: headSlots.matched, to: headRootJoin.left }
-  - { from: headMethods.nodes, to: headRootJoin.right }
+  - { from: headRootMethods.nodes, to: headRootJoin.right }
   - { from: headSlots.unmatched, to: baseRootJoin.left }
-  - { from: baseMethods.nodes, to: baseRootJoin.right }
+  - { from: baseRootMethods.nodes, to: baseRootJoin.right }
   - { from: headRootJoin.joined, to: headRootItems.items }
   - { from: baseRootJoin.joined, to: baseRootItems.items }
 
@@ -2557,6 +2606,7 @@ edges:
   - { from: pairParts.items, to: pairGroups.items }
   - { from: pairGroups.groups, to: headPaired.items }
   - { from: headGraph.graph, to: headCapMethods.graph }
+  - { from: diff.diff, to: headCapMethods.diff }
   - { from: headCapMethods.nodes, to: headCapFacts.items }
   - { from: headCapFacts.states, to: headCapPresent.items }
   - { from: headCapPresent.matched, to: headCapGroups.items }
@@ -2611,6 +2661,8 @@ edges:
 
   - { from: headMethods.errors, to: itemErrors.headMethods }
   - { from: baseMethods.errors, to: itemErrors.baseMethods }
+  - { from: headRootMethods.errors, to: itemErrors.headRootMethods }
+  - { from: baseRootMethods.errors, to: itemErrors.baseRootMethods }
   - { from: headSiteCalls.errors, to: itemErrors.headSiteCalls }
   - { from: baseSiteCalls.errors, to: itemErrors.baseSiteCalls }
   - { from: headSiteOwners.errors, to: itemErrors.headSiteOwners }

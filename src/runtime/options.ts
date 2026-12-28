@@ -1,3 +1,4 @@
+import type { GitSnapshots } from "../nodes/git-snapshots";
 import { ProviderError } from "../spec/errors";
 import type { ResolvedNode, ValidatedGraph } from "../spec/graph";
 import type { AnalyzerProvider, JevProvider, RuntimeError } from "../spec/types";
@@ -8,6 +9,11 @@ export interface RunProviders {
   analyzer?: AnalyzerProvider;
   /** Required when the graph uses `jev`; must already carry its base URL / API key. */
   jev?: JevProvider;
+  /**
+   * Shares commit snapshots and diffs between runs. The caller disposes it after the last run.
+   * Without it, each run extracts its own snapshots and removes them when it ends.
+   */
+  git?: GitSnapshots;
 }
 
 /** `runGraph` options (RFC §12). Bounds are checked before any side effect (RFC §5.1). */
@@ -29,6 +35,7 @@ export interface ResolvedRunOptions {
   maxWallMs: number | undefined;
   analyzer: AnalyzerProvider | undefined;
   jev: JevProvider | undefined;
+  git: GitSnapshots | undefined;
 }
 
 const ANALYZER_NODE_TYPES: Record<string, true> = { "analyzer.build": true, query: true, traverse: true };
@@ -87,6 +94,10 @@ export function resolveRunOptions(
   }
   const analyzer = opts.providers?.analyzer;
   const jev = opts.providers?.jev;
+  const git = opts.providers?.git;
+  if (git !== undefined && !hasMethods(git, ["materialize", "diff"])) {
+    fail("$", "config", "options.providers.git must be a GitSnapshots");
+  }
 
   if (graph.requires.analyzer) {
     const nodeId = firstNode(graph, (node) => Object.hasOwn(ANALYZER_NODE_TYPES, node.typed.type));
@@ -110,5 +121,5 @@ export function resolveRunOptions(
     }
   }
   if (errors.length > 0) return { ok: false, errors };
-  return { ok: true, options: { maxConcurrency, maxJevCalls, maxWallMs, analyzer, jev } };
+  return { ok: true, options: { maxConcurrency, maxJevCalls, maxWallMs, analyzer, jev, git } };
 }

@@ -40,6 +40,8 @@ describe("SDK packaging, providers, builtins, and preflight checks", () => {
       join(REPO_ROOT, "dist", "api.bun.js"),
       join(REPO_ROOT, "dist", "types", "api.d.ts"),
       join(REPO_ROOT, "dist", "exporter", "export.sc"),
+      join(REPO_ROOT, "dist", "exporter", "columns.scala"),
+      join(REPO_ROOT, "dist", "incremental", "sidecar", "Main.scala"),
     ];
     if (required.some((p) => !existsSync(p))) {
       const build = Bun.spawnSync(["bun", "scripts/build.ts"], { cwd: REPO_ROOT });
@@ -234,6 +236,13 @@ describe("SDK packaging, providers, builtins, and preflight checks", () => {
         '  const res = await runGraph(loaded.spec, { repo, base, head, profile, matchers: profile.matchers }, { providers: { analyzer: new ArtifactAnalyzerProvider(), jev } });',
         '  assert.equal(res.runtime.status, "completed");',
         '  assert.equal(res.outputs.review.findings.length, 1);',
+        // More statements than Node.js accepts as arguments of one call.
+        '  const statements = 150_000;',
+        '  writeFileSync(join(repo, "dump.sql"), Array.from({ length: statements }, (_, i) => `SELECT ${i};`).join("\\n"));',
+        '  const analyzer = new ArtifactAnalyzerProvider(), ctx = { signal: new AbortController().signal };',
+        '  const graph = await analyzer.build(ctx, repo, { includeFiles: ["dump.sql"] });',
+        '  const [dump] = await analyzer.query(ctx, graph, { op: "select", label: "FILE" });',
+        '  assert.equal(dump.fields.blocks.length, statements);',
         '} finally { rmSync(repo, { recursive: true, force: true }); }',
         'console.log(JSON.stringify({ runtime: envReport.runtime }));',
       ].join("\n");
@@ -295,5 +304,5 @@ describe("SDK packaging, providers, builtins, and preflight checks", () => {
     } finally {
       rmSync(consumer, { recursive: true, force: true });
     }
-  });
+  }, 60_000);
 });

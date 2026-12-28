@@ -122,8 +122,9 @@ nodes:
   # --- subject selection ------------------------------------------------------
   # Syntactic validity only — every layer/scope decision happens in the
   # classify+filter nodes below so it is data-driven by the profile, never by
-  # glob literals in this file. Head keeps `intersectsDiff`; base selects all
-  # candidates and the key join keeps only head-matched counterparts.
+  # glob literals in this file. Head keeps `intersectsDiff`; base selects every
+  # method of the changed files (a counterpart may itself be unchanged) and the
+  # key join, whose keys contain the file path, keeps only head-matched ones.
   - id: headSubjects
     type: query
     onError: route
@@ -156,6 +157,8 @@ nodes:
     config:
       op: select
       label: METHOD
+      inDiffFiles: true
+      diffSide: base
       rpc: { kind: trpc, clientFactories: [ useTRPC, useTRPCClient ], routerFactories: [ router ] }
       where:
         op: All
@@ -5922,6 +5925,7 @@ edges:
   - { from: headGraph.graph, to: headSubjects.graph }
   - { from: diff.diff, to: headSubjects.diff }
   - { from: baseGraph.graph, to: baseSubjects.graph }
+  - { from: diff.diff, to: baseSubjects.diff }
 
   - { from: headSubjects.nodes, to: headMatcherEval.items }
   - { from: matchers.value, to: headMatcherEval.matchers }

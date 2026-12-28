@@ -51,16 +51,8 @@ nodes:
   - { id: profile, type: input, config: { input: profile } }
   - { id: matchers, type: input, config: { input: matchers } }
   - { id: headTree, type: git.materialize, config: {} }
-  - { id: baseTree, type: git.materialize, config: {} }
   - { id: diff, type: git.diff, config: {} }
   - id: headGraph
-    type: analyzer.build
-    config:
-      provider: joern
-      options:
-        includeFiles:
-          - "**/schema.prisma"
-  - id: baseGraph
     type: analyzer.build
     config:
       provider: joern
@@ -271,13 +263,10 @@ nodes:
   - { id: review, type: output, config: { name: review, inputs: { records: items, findings: items, uncertain: items, excluded: items, clean: items, deletionCoverage: items } } }
 edges:
   - { from: repo.value, to: headTree.repo }
-  - { from: repo.value, to: baseTree.repo }
   - { from: repo.value, to: diff.repo }
-  - { from: base.value, to: baseTree.revision }
   - { from: base.value, to: diff.base }
   - { from: head.value, to: headTree.revision }
   - { from: head.value, to: diff.head }
-  - { from: baseTree.dir, to: baseGraph.dir }
   - { from: headTree.dir, to: headGraph.dir }
   - { from: headGraph.graph, to: headMethods.graph }
   - { from: diff.diff, to: headMethods.diff }

@@ -2,7 +2,9 @@ import { expect, test } from "bun:test";
 import type { ExportedNode } from "../src/providers/analyzer/export-schema";
 import { CpgIndex, normalizeSourcePath } from "../src/providers/analyzer/graph-index";
 import { intersectsDiff } from "../src/runtime/values";
+import { diffSidePaths } from "../src/spec/diff-scope";
 import type { Diff, DiffHunk } from "../src/spec/types";
+import { columnsOf } from "./helpers/columns";
 
 function method(id: string, filename: string, lineNumber: number, lineNumberEnd = lineNumber): ExportedNode {
   return {
@@ -29,9 +31,9 @@ const diff: Diff = {
 function scopeIndex(): CpgIndex {
   const text = "x\n".repeat(15);
   return new CpgIndex({
-    export: {
+    columns: columnsOf({
       overlays: [], overlayNames: { dataFlow: "df", controlFlow: "cf", callGraph: "cg" },
-      edges: { ast: [], call: [], cdg: [], ref: [], reachingDef: [] }, droppedEdges: {},
+      edges: { ast: [], call: [], cdg: [], ref: [], reachingDef: [] },
       nodes: [
         method("11", "src/added.ts", 1),
         method("2", "src/deleted.ts", 1),
@@ -51,7 +53,7 @@ function scopeIndex(): CpgIndex {
           lineNumber: 2, columnNumber: null, offset: 2, offsetEnd: 5, props: {},
         },
       ],
-    },
+    }),
     files: new Map(["added", "deleted", "old", "new", "modified", "unchanged"].map((name) => [`src/${name}.ts`, text])),
     resolveFile: (filename) => normalizeSourcePath(filename, "/repo", ["/repo"]),
   });
@@ -71,18 +73,37 @@ for (const [side, expectedIds] of [
   });
 }
 
+test("a file-scoped select keeps unchanged records of changed files and prunes like an unscoped one", () => {
+  const index = scopeIndex();
+  const label = ["CONTROL_STRUCTURE", "METHOD"];
+  const ids = (side: "head" | "base") => index.query({ op: "select", label, files: diffSidePaths(diff, side) }).map(({ nodeId }) => nodeId);
+  expect(ids("head")).toEqual(["3", "5", "6", "7", "8", "11", "13", "20"]);
+  expect(ids("base")).toEqual(["2", "4", "5", "6", "7", "8", "14", "20"]);
+
+  const ordinals: number[] = [];
+  const pruned = index.query({
+    op: "select",
+    label,
+    files: diffSidePaths(diff, "head"),
+  }, {
+    keys: { field: ["nodeId"], values: new Set(['"7"', '"10"', '"20"']) },
+    recordOrdinal: (ordinal) => { ordinals.push(ordinal); },
+  });
+  expect(pruned.map(({ nodeId }) => nodeId)).toEqual(["7", "20"]);
+  expect(ordinals).toEqual([3, 7]);
+});
+
 test("constructor indexing retains code-suffix matches for parameter property bindings", () => {
   function node(id: string, label: string, methodId: string, order: number, code: string, props: ExportedNode["props"]): ExportedNode {
     return { id, label, methodId, code, order, lineNumber: 1, columnNumber: null, offset: null, offsetEnd: null, props };
   }
   const index = new CpgIndex({
-    export: {
+    columns: columnsOf({
       overlays: [], overlayNames: { dataFlow: "df", controlFlow: "cf", callGraph: "cg" },
       edges: {
         ast: [["1", "2"], ["3", "4"], ["4", "5"], ["5", "6"], ["5", "7"], ["8", "9"], ["9", "10"], ["9", "11"]],
         call: [], cdg: [], ref: [], reachingDef: [],
       },
-      droppedEdges: {},
       nodes: [
         node("1", "METHOD", "1", 1, "constructor(public task) {}", { fullName: "f.ts::program:Job:<init>" }),
         node("2", "METHOD_PARAMETER_IN", "1", 1, "task", { name: "task", index: 1 }),
@@ -96,7 +117,7 @@ test("constructor indexing retains code-suffix matches for parameter property bi
         node("10", "IDENTIFIER", "8", 1, "jobs.CustomJob ", { name: "CustomJob", argumentIndex: -1 }),
         node("11", "LITERAL", "8", 2, "'bound'", { argumentIndex: 1 }),
       ],
-    },
+    }),
     files: new Map(),
     resolveFile: () => undefined,
   });

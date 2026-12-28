@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { realpath, stat } from "node:fs/promises";
 import * as path from "node:path";
-import { parseJoernBuildOptions, type JoernBuildOptions, type JoernLanguage } from "../../spec/analyzer-options";
+import { parseJoernBuildOptions, type JoernBuildOptions } from "../../spec/analyzer-options";
 import { ProviderError } from "../../spec/errors";
 import type {
   AnalyzerGraph,
@@ -12,10 +12,10 @@ import type {
   TraverseResult,
   TraverseSpec,
 } from "../../spec/types";
-import { injectArtifactsIntoExport, scanArtifactFiles } from "./artifact-index";
-import { protectAnalyzerRows, registerNativeAnalyzerReads } from "./boundary";
-import type { CpgExport } from "./export-schema";
-import { CpgIndex, normalizeSourcePath } from "./graph-index";
+import { scanArtifactFiles, withArtifacts } from "./artifact-index";
+import { protectAnalyzerRows, registerNativeAnalyzerReads, selectHints } from "./boundary";
+import { ColumnarCpg, encodeColumns } from "./columns";
+import { CpgIndex } from "./graph-index";
 
 export interface ValidatedBuildTarget {
   readonly opts: JoernBuildOptions;
@@ -57,15 +57,23 @@ export async function validateBuildTarget(
   return { opts, repoRoot, inputRoot, repoRoots, inputRoots };
 }
 
-/** Empty CPG shell populated solely by repository artifact records. */
-export function createEmptyExport(): CpgExport {
-  return {
-    overlays: [],
-    overlayNames: { dataFlow: "", controlFlow: "", callGraph: "" },
-    nodes: [],
-    edges: { ast: [], call: [], cdg: [], ref: [], reachingDef: [] },
-    droppedEdges: {},
-  };
+/** Index over the files matching `includeFiles` alone; reads everything it needs before returning. */
+export async function buildArtifactIndex(
+  ctx: ExecutionContext,
+  { inputRoot, repoRoots }: ValidatedBuildTarget,
+  includeFiles: readonly string[],
+): Promise<CpgIndex> {
+  const artifacts = await scanArtifactFiles(repoRoots, inputRoot, includeFiles);
+  ctx.signal.throwIfAborted();
+  const empty = new ColumnarCpg(encodeColumns(
+    [],
+    { ast: [], call: [], cdg: [], ref: [], reachingDef: [] },
+    { overlays: [], overlayNames: { dataFlow: "", controlFlow: "", callGraph: "" } },
+  ));
+  const { columns, fields } = withArtifacts(empty, artifacts);
+  const files = new Map(artifacts.map(({ file, text }) => [file, text]));
+  const resolveFile = (filename: string): string | undefined => files.has(filename) ? filename : undefined;
+  return new CpgIndex({ columns, files, resolveFile, artifactFields: fields });
 }
 
 /** Shared in-memory `CpgIndex` registry backing `query`, `traverse`, and `dispose`. */
@@ -86,7 +94,7 @@ export class CpgIndexStore {
 
   async query(ctx: ExecutionContext, graph: AnalyzerGraph, op: QueryOp): Promise<AnalyzerRecord[]> {
     ctx.signal.throwIfAborted();
-    const records = this.get(graph).query(op);
+    const records = this.get(graph).query(op, selectHints(ctx));
     protectAnalyzerRows(ctx, records);
     return records;
   }
@@ -101,6 +109,11 @@ export class CpgIndexStore {
   async dispose(_ctx: ExecutionContext, graph: AnalyzerGraph): Promise<void> {
     this.graphs.delete(graph.id);
   }
+
+  /** Disposes every graph. */
+  clear(): void {
+    this.graphs.clear();
+  }
 }
 
 /**
@@ -111,27 +124,15 @@ export class ArtifactAnalyzerProvider implements AnalyzerProvider {
   private readonly store = new CpgIndexStore();
 
   async build(ctx: ExecutionContext, dir: string, options?: unknown): Promise<AnalyzerGraph> {
-    const { opts, inputRoot, repoRoots } = await validateBuildTarget(ctx, dir, options);
-    if (opts.includeFiles === undefined || opts.language !== undefined) {
+    const target = await validateBuildTarget(ctx, dir, options);
+    const { includeFiles, language } = target.opts;
+    if (includeFiles === undefined || language !== undefined) {
       throw new ProviderError(
         "unsupported",
         "ArtifactAnalyzerProvider only supports artifact-only analyzer.build nodes (includeFiles without language); use JoernAnalyzerProvider for CPG analysis",
       );
     }
-    const exported = createEmptyExport();
-    const files = new Map<string, string>();
-    const artifacts = await scanArtifactFiles(repoRoots, inputRoot, opts.includeFiles);
-    const artifactFields = injectArtifactsIntoExport(exported, files, artifacts);
-    ctx.signal.throwIfAborted();
-    const language: JoernLanguage = "JSSRC";
-    const index = new CpgIndex({
-      export: exported,
-      files,
-      resolveFile: (filename) => normalizeSourcePath(filename, inputRoot, repoRoots),
-      language,
-      artifactFields,
-    });
-    return this.store.register("artifact", index);
+    return this.store.register("artifact", await buildArtifactIndex(ctx, target, includeFiles));
   }
 
   query(ctx: ExecutionContext, graph: AnalyzerGraph, op: QueryOp): Promise<AnalyzerRecord[]> {

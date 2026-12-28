@@ -6,6 +6,7 @@ import { isPlainObject } from "../../operand/json";
 import { ProviderError } from "../../spec/errors";
 import type { ExecutionContext } from "../../spec/types";
 import type { CallEvidenceIndex, EvidencePosition } from "./call-evidence";
+import type { SourceFiles } from "./graph-index";
 
 const BATCH_SIZE = 64;
 
@@ -31,7 +32,7 @@ function definitions(result: unknown): EvidencePosition[] {
 export async function collectPythonEvidence(
   ctx: ExecutionContext,
   index: CallEvidenceIndex,
-  files: ReadonlyMap<string, string>,
+  files: SourceFiles,
   repoRoot: string,
   inputRoot: string,
   executable: string,

@@ -51,10 +51,6 @@ nodes:
       label: METHOD
       intersectsDiff: true
       diffSide: head
-      rpc:
-        kind: trpc
-        clientFactories: [ "useTRPC", "createTRPCReact", "createTRPCClient" ]
-        routerFactories: [ "router", "createTRPCRouter" ]
       where:
         op: All
         operands:

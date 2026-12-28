@@ -9,6 +9,7 @@ import {
   resolveRepoRules,
   runGraph,
   validateGraph,
+  type AnalyzerBuildMeta,
   type AnalyzerGraph,
   type AnalyzerProvider,
   type AnalyzerRecord,
@@ -30,6 +31,7 @@ import { loadGraph } from "../src/spec/graph";
 import { JoernAnalyzerProvider } from "../src/providers/analyzer/joern";
 import { parseYamlProfile } from "../src/spec/yaml";
 import { summarizeIncomplete } from "../scripts/run-repo-rules";
+import { emptyExport, graphFile, graphNode } from "./helpers/columns";
 
 const ROWS = [
   { name: "a", n: 1 },
@@ -881,6 +883,267 @@ edges:
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
+  });
+});
+
+describe("runtime: git + inDiffFiles and build info (real git, fake analyzer)", () => {
+  const SIDES = `
+schemaVersion: "1"
+inputs:
+  repo: { mode: single, type: string }
+  base: { mode: single, type: string }
+  head: { mode: single, type: string }
+nodes:
+  - { id: repo, type: input, config: { input: repo } }
+  - { id: base, type: input, config: { input: base } }
+  - { id: head, type: input, config: { input: head } }
+  - { id: diff, type: git.diff }
+  - { id: tree, type: git.materialize }
+  - { id: build, type: analyzer.build, config: { provider: joern } }
+  - { id: baseRows, type: query, config: { op: select, label: METHOD, inDiffFiles: true, diffSide: base } }
+  - { id: headRows, type: query, config: { op: select, label: METHOD, inDiffFiles: true, diffSide: head } }
+  - { id: out, type: output, config: { name: result, inputs: { base: items, head: items } } }
+edges:
+  - { from: repo.value, to: diff.repo }
+  - { from: base.value, to: diff.base }
+  - { from: head.value, to: diff.head }
+  - { from: repo.value, to: tree.repo }
+  - { from: head.value, to: tree.revision }
+  - { from: tree.dir, to: build.dir }
+  - { from: build.graph, to: baseRows.graph }
+  - { from: diff.diff, to: baseRows.diff }
+  - { from: build.graph, to: headRows.graph }
+  - { from: diff.diff, to: headRows.diff }
+  - { from: baseRows.nodes, to: out.base }
+  - { from: headRows.nodes, to: out.head }
+`;
+
+  function git(cwd: string, ...args: string[]): string {
+    const proc = Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args], {
+      cwd,
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+    });
+    if (!proc.success) throw new Error(`git ${args.join(" ")}: ${proc.stderr.toString()}`);
+    return proc.stdout.toString().trim();
+  }
+
+  test("inDiffFiles keeps unchanged code of changed files under the path of its side; the build sees repo and revision and reports its info", async () => {
+    const repo = mkdtempSync(join(tmpdir(), "codicta-in-diff-files-"));
+    try {
+      const text = Array.from({ length: 12 }, (_, i) => `export const v${i} = ${i};`).join("\n") + "\n";
+      git(repo, "init", "-q");
+      for (const file of ["old.ts", "changed.ts", "deleted.ts", "same.ts"]) writeFileSync(join(repo, file), `// ${file}\n${text}`);
+      git(repo, "add", ".");
+      git(repo, "commit", "-q", "-m", "base");
+      const base = git(repo, "rev-parse", "HEAD");
+      git(repo, "mv", "old.ts", "new.ts");
+      git(repo, "rm", "-q", "deleted.ts");
+      writeFileSync(join(repo, "changed.ts"), `// changed.ts\n${text}export const added = 1;\n`);
+      writeFileSync(join(repo, "added.ts"), "export const other = true;\n");
+      git(repo, "add", ".");
+      git(repo, "commit", "-q", "-m", "head");
+      const head = git(repo, "rev-parse", "HEAD");
+
+      // Line 1 is unchanged in every modified or renamed file.
+      const records: AnalyzerRecord[] = ["old.ts", "new.ts", "changed.ts", "deleted.ts", "same.ts", "added.ts"].map((file) => ({
+        nodeId: file, label: "METHOD", fields: {}, source: { file, lineStart: 1, lineEnd: 1 },
+      }));
+      records.push({ nodeId: "no-source", label: "METHOD", fields: {} });
+      const analyzer = new FakeAnalyzer(records);
+      const metas: unknown[] = [];
+      const build = analyzer.build.bind(analyzer);
+      analyzer.build = async (ctx: ExecutionContext, dir: string, _options?: unknown, meta?: AnalyzerBuildMeta): Promise<AnalyzerGraph> => {
+        metas.push({ repo: meta?.repo, revision: meta?.revision });
+        return { ...(await build(ctx, dir)), build: { mode: "whole", reason: "noArtifact" } };
+      };
+      const result = await runGraph(SIDES, { repo, base, head }, { providers: { analyzer } });
+      expect(result.runtime.status).toBe("completed");
+      const ids = (port: string): unknown[] => items(result, "result", port).map((item) => item.meta.source?.analyzerNodeId);
+      expect(ids("base")).toEqual(["old.ts", "changed.ts", "deleted.ts"]);
+      expect(ids("head")).toEqual(["new.ts", "changed.ts", "added.ts"]);
+      expect(metas).toEqual([{ repo, revision: head }]);
+      expect(result.runtime.nodes.build?.build).toEqual({ mode: "whole", reason: "noArtifact" });
+      expect(result.runtime.nodes.baseRows).not.toHaveProperty("build");
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("prisma-error-handling keeps a CATCH that has no line number of its own on both sides", async () => {
+    const file = "apps/api/src/users.ts";
+    const source = (name: string): string =>
+      `async function save(prisma) {\n  try {\n    await prisma.user.create({ data: { name: "${name}" } });\n  } catch (error) {\n    return null;\n  }\n}\n`;
+    const loaded = loadGraph(readFileSync(join(import.meta.dir, "..", "rules", "prisma-error-handling.yaml"), "utf8"));
+    if (!loaded.ok) throw new Error(JSON.stringify(loaded.errors));
+    const profile = parseYamlProfile(readFileSync(join(import.meta.dir, "..", "rules", "profiles", "example-monorepo-errors.yaml"), "utf8"));
+    if (!profile.ok || !isPlainObject(profile.value)) throw new Error("invalid profile");
+    const spec = {
+      ...loaded.spec,
+      nodes: [...loaded.spec.nodes, { id: "sitesOut", type: "output", config: { name: "sites", inputs: { head: "items", base: "items" } } }],
+      edges: [
+        ...loaded.spec.edges,
+        { from: "headClauseSites.states", to: "sitesOut.head" },
+        { from: "baseClauseSites.states", to: "sitesOut.base" },
+      ],
+    };
+    const repo = mkdtempSync(join(tmpdir(), "codicta-catch-position-"));
+    const joernHome = mkdtempSync(join(tmpdir(), "codicta-catch-joern-"));
+    try {
+      git(repo, "init", "-q");
+      mkdirSync(dirname(join(repo, file)), { recursive: true });
+      writeFileSync(join(repo, file), source("before"));
+      git(repo, "add", ".");
+      git(repo, "commit", "-q", "-m", "base");
+      const base = git(repo, "rev-parse", "HEAD");
+      writeFileSync(join(repo, file), source("after"));
+      git(repo, "commit", "-q", "-am", "head");
+      const head = git(repo, "rev-parse", "HEAD");
+
+      writeFileSync(join(joernHome, "graph.ccpg"), graphFile({
+        ...emptyExport(),
+        overlays: ["dataflowOss", "controlflow", "callgraph"],
+        nodes: [
+          graphNode("1", "METHOD", "1", {
+            lineNumber: 1, props: { name: "save", fullName: `${file}::program:save`, filename: file, isExternal: false, lineNumberEnd: 7 },
+          }),
+          graphNode("2", "CONTROL_STRUCTURE", "1", { code: "catch (error)", order: 2, props: { controlStructureType: "CATCH" } }),
+          graphNode("3", "CONTROL_STRUCTURE", "1", { code: "try", lineNumber: 2, props: { controlStructureType: "TRY" } }),
+          graphNode("4", "BLOCK", "1", { lineNumber: 2 }),
+          graphNode("5", "BLOCK", "1", { lineNumber: 4 }),
+        ],
+        edges: { ast: [["1", "3"], ["3", "4"], ["3", "2"], ["2", "5"]], call: [], cdg: [], ref: [], reachingDef: [] },
+      }));
+      writeFileSync(join(joernHome, "joern-parse"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      writeFileSync(join(joernHome, "joern"), [
+        "#!/bin/sh",
+        'for arg in "$@"; do case "$arg" in out=*) out="${arg#out=}" ;; esac; done',
+        '/bin/cp "$(dirname "$0")/graph.ccpg" "$out"',
+        "",
+      ].join("\n"), { mode: 0o755 });
+
+      const analyzer = new JoernAnalyzerProvider({ joernHome, env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } });
+      const jev = new FakeJev(async () => JUDGMENT);
+      const inputs = { repo, base, head, profile: profile.value, matchers: profile.value.matchers };
+      const result = await runGraph(spec, inputs, { providers: { analyzer, jev } });
+      const siteIds = (port: string): unknown[] => items(result, "sites", port).map(({ value }) =>
+        isPlainObject(value) && isPlainObject(value.site) ? value.site.siteId : value);
+      expect({ head: siteIds("head"), base: siteIds("base") }).toEqual({ head: ["2"], base: ["2"] });
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(joernHome, { recursive: true, force: true });
+    }
+  });
+
+  const MESSAGE = '    if (e.message.includes("Unique")) return null;';
+  const SECOND = '    if (e.message.includes("Second")) return null;';
+  const GUARD = '    if (e.code === "X1") return null;';
+  const NOTE = '    audit("x");';
+  const EDITED = '    audit("y");';
+  const RETHROW = "    throw e;";
+  test.each([
+    { name: "an untouched old violation in an edited handler", before: [MESSAGE, NOTE, RETHROW], after: [MESSAGE, EDITED, RETHROW], bucket: "excluded" },
+    // Reads a field that the rule once failed to pass on, so the site ended in an evaluation error.
+    { name: "an untouched top-level code check in an edited handler", before: [GUARD, NOTE, RETHROW], after: [GUARD, EDITED, RETHROW], bucket: "excluded" },
+    { name: "a new violation next to an old one", before: [MESSAGE, NOTE, RETHROW], after: [MESSAGE, NOTE, SECOND, RETHROW], bucket: "finding" },
+    { name: "a rethrowing handler replaced by a violation", before: [RETHROW], after: [MESSAGE, RETHROW], bucket: "finding" },
+    { name: "a changed violation text", before: [MESSAGE, RETHROW], after: [SECOND, RETHROW], bucket: "finding" },
+    { name: "a moved violation", before: [MESSAGE, NOTE, NOTE, RETHROW], after: [NOTE, NOTE, MESSAGE, RETHROW], bucket: "uncertain" },
+    { name: "an unchanged line that lost its guard", before: [GUARD, NOTE, MESSAGE, RETHROW], after: [EDITED, NOTE, MESSAGE, RETHROW], bucket: "finding" },
+    {
+      name: "an unchanged line that lost its guard below an old violation with the same text",
+      before: [MESSAGE, NOTE, GUARD, NOTE, MESSAGE, RETHROW], after: [MESSAGE, NOTE, EDITED, NOTE, MESSAGE, RETHROW], bucket: "finding",
+    },
+  ])("prisma-error-handling reports $name as $bucket", async ({ before, after, bucket }) => {
+    const file = "apps/api/src/users.ts";
+    const source = (handler: readonly string[]): string =>
+      ["async function save(prisma) {", "  try {", "    await prisma.user.create({ data: {} });", "  } catch (e) {", ...handler, "  }", "}", ""].join("\n");
+    const recordsOf = (text: string): AnalyzerRecord[] => {
+      const lines = text.split("\n");
+      const guarded = (index: number): boolean => lines.slice(0, index).lastIndexOf(GUARD) > lines.slice(0, index).lastIndexOf(MESSAGE);
+      const paramUses = lines.flatMap((code, index) => {
+        const [, access, compared] = /e\.(message|code)(?:\.includes\(| === )"(\w+)"/.exec(code) ?? [];
+        return compared === undefined ? [] : [{
+          line: index + 1, code: code.trim(), access, field: access, comparedTo: [compared], method: access === "message" ? "includes" : null, via: null,
+          transforms: [], typeOf: false, inNestedMethodId: null, afterStructuredReturn: guarded(index),
+        }];
+      });
+      const lineEnd = lines.length - 1;
+      return [
+        {
+          nodeId: "1", label: "METHOD", source: { file, lineStart: 1, lineEnd },
+          fields: {
+            name: "save", fullName: `${file}::program:save`, isExternal: false, ownedCalls: [], causeWalks: [], paramUses: [], constructs: [], passedAs: null,
+            catchClauses: [{
+              id: "2", kind: "catch", tryId: "3", lineStart: 4, lineEnd: lineEnd - 1, paramName: "e", handlerMethodId: null, tryLineStart: 2, tryLineEnd: 4,
+              code: "catch (e)", throws: [], returns: [], paramUses, constructs: [], calls: [], swallows: false, tryCallIds: [],
+            }],
+          },
+        },
+        { nodeId: "2", label: "CONTROL_STRUCTURE", fields: { methodId: "1", controlStructureType: "CATCH" }, source: { file, lineStart: 4, lineEnd: 4 } },
+      ];
+    };
+    const loaded = loadGraph(readFileSync(join(import.meta.dir, "..", "rules", "prisma-error-handling.yaml"), "utf8"));
+    if (!loaded.ok) throw new Error(JSON.stringify(loaded.errors));
+    const profile = parseYamlProfile(readFileSync(join(import.meta.dir, "..", "rules", "profiles", "example-monorepo-errors.yaml"), "utf8"));
+    if (!profile.ok || !isPlainObject(profile.value)) throw new Error("invalid profile");
+    const repo = mkdtempSync(join(tmpdir(), "codicta-newness-"));
+    try {
+      git(repo, "init", "-q");
+      mkdirSync(dirname(join(repo, file)), { recursive: true });
+      writeFileSync(join(repo, file), source(before));
+      git(repo, "add", ".");
+      git(repo, "commit", "-q", "-m", "base");
+      const base = git(repo, "rev-parse", "HEAD");
+      writeFileSync(join(repo, file), source(after));
+      git(repo, "commit", "-q", "-am", "head");
+      const head = git(repo, "rev-parse", "HEAD");
+
+      const analyzer = new FakeAnalyzer();
+      const snapshots = new Map<string, AnalyzerRecord[]>();
+      const build = analyzer.build.bind(analyzer);
+      analyzer.build = async (ctx: ExecutionContext, dir: string): Promise<AnalyzerGraph> => {
+        const graph = await build(ctx, dir);
+        snapshots.set(graph.id, recordsOf(readFileSync(join(dir, file), "utf8")));
+        return graph;
+      };
+      analyzer.query = async (_ctx, graph, op) => (snapshots.get(graph.id) ?? []).filter(({ label }) => op.label.includes(label));
+      const jev = new FakeJev(async () => JUDGMENT);
+      const inputs = { repo, base, head, profile: profile.value, matchers: profile.value.matchers };
+      const result = await runGraph(loaded.spec, inputs, { providers: { analyzer, jev } });
+      expect(result.runtime.errors).toEqual([]);
+      const buckets = items(result, "review", "records").map(({ value }) =>
+        isPlainObject(value) && isPlainObject(value.report) ? value.report.bucket : value);
+      expect(buckets).toEqual([bucket]);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("a directory that is not a snapshot is built without repo or revision", async () => {
+    const analyzer = new FakeAnalyzer();
+    const metas: unknown[] = [];
+    const build = analyzer.build.bind(analyzer);
+    analyzer.build = async (ctx: ExecutionContext, dir: string, _options?: unknown, meta?: AnalyzerBuildMeta): Promise<AnalyzerGraph> => {
+      metas.push([meta?.repo, meta?.revision]);
+      return build(ctx, dir);
+    };
+    const result = await runGraph(`
+schemaVersion: "1"
+inputs:
+  dir: { mode: single, type: string }
+nodes:
+  - { id: dir, type: input, config: { input: dir } }
+  - { id: build, type: analyzer.build, config: { provider: joern } }
+  - { id: rows, type: query, config: { op: select, label: CALL } }
+  - { id: out, type: output, config: { name: result, inputs: { rows: items } } }
+edges:
+  - { from: dir.value, to: build.dir }
+  - { from: build.graph, to: rows.graph }
+  - { from: rows.nodes, to: out.rows }
+`, { dir: "/repo" }, { providers: { analyzer } });
+    expect(result.runtime.status).toBe("completed");
+    expect(metas).toEqual([[undefined, undefined]]);
+    expect(result.runtime.nodes.build).not.toHaveProperty("build");
   });
 });
 
@@ -2406,93 +2669,39 @@ edges:
         git(repoDir, "commit", "-qam", "head");
         const head = git(repoDir, "rev-parse", "HEAD");
 
-        const ndjsonLines = [
-          JSON.stringify({
-            record: "header",
-            schemaVersion: 1,
-            overlays: ["dataflowOss", "controlflow", "callgraph"],
-            overlayNames: { dataFlow: "dataflowOss", controlFlow: "controlflow", callGraph: "callgraph" },
-          }),
-          JSON.stringify({
-            record: "node",
-            node: {
-              id: "1",
-              label: "METHOD",
-              methodId: "1",
-              code: langCase.headText.split("\n").slice(0, 3).join("\n"),
-              order: 1,
-              lineNumber: langCase.language === "GOLANG" ? 2 : 1,
-              columnNumber: 0,
-              offset: null,
-              offsetEnd: null,
-              name: langCase.methodName,
-              fullName: langCase.methodFullName,
-              filename: langCase.relFile,
-              isExternal: false,
-              lineNumberEnd: langCase.language === "GOLANG" ? 4 : 3,
-            },
-          }),
-          JSON.stringify({
-            record: "node",
-            node: {
-              id: "2",
-              label: "CONTROL_STRUCTURE",
-              methodId: "1",
-              code: langCase.loopCode,
-              order: 1,
-              lineNumber: langCase.language === "GOLANG" ? 3 : 2,
-              columnNumber: 2,
-              offset: null,
-              offsetEnd: null,
-              controlStructureType: langCase.language === "RUST" ? "WHILE" : "FOR",
-            },
-          }),
-          JSON.stringify({
-            record: "node",
-            node: {
-              id: "3",
-              label: "CALL",
-              methodId: "1",
-              code: `${langCase.calleeName}(x)`,
-              order: 1,
-              lineNumber: langCase.language === "GOLANG" ? 3 : 2,
-              columnNumber: 20,
-              offset: null,
-              offsetEnd: null,
-              name: langCase.calleeName,
-              methodFullName: langCase.calleeFullName,
-              dispatchType: "STATIC_DISPATCH",
-              argumentIndex: 1,
-            },
-          }),
-          JSON.stringify({
-            record: "node",
-            node: {
-              id: "4",
-              label: "METHOD",
-              methodId: "4",
-              code: `${langCase.calleeName}`,
-              order: 2,
-              lineNumber: langCase.language === "GOLANG" ? 5 : 4,
-              columnNumber: 0,
-              offset: null,
-              offsetEnd: null,
-              name: langCase.calleeName,
-              fullName: langCase.calleeFullName,
-              filename: langCase.relFile,
-              isExternal: false,
-              lineNumberEnd: langCase.language === "GOLANG" ? 5 : 4,
-            },
-          }),
-          JSON.stringify({ record: "edge", kind: "AST", edge: ["1", "2"] }),
-          JSON.stringify({ record: "edge", kind: "AST", edge: ["2", "3"] }),
-          JSON.stringify({ record: "edge", kind: "CALL", edge: ["3", "4"] }),
-          JSON.stringify({
-            record: "footer",
-            counts: { nodes: 4, AST: 2, CALL: 1, CDG: 0, REF: 0, REACHING_DEF: 0 },
-            droppedEdges: { AST: 0, CALL: 0, CDG: 0, REF: 0, REACHING_DEF: 0 },
-          }),
-        ];
+        const go = langCase.language === "GOLANG";
+        writeFileSync(join(joernDir, "graph.ccpg"), graphFile({
+          ...emptyExport(),
+          overlays: ["dataflowOss", "controlflow", "callgraph"],
+          nodes: [
+            graphNode("1", "METHOD", "1", {
+              code: langCase.headText.split("\n").slice(0, 3).join("\n"), lineNumber: go ? 2 : 1, columnNumber: 0,
+              props: {
+                name: langCase.methodName, fullName: langCase.methodFullName, filename: langCase.relFile,
+                isExternal: false, lineNumberEnd: go ? 4 : 3,
+              },
+            }),
+            graphNode("2", "CONTROL_STRUCTURE", "1", {
+              code: langCase.loopCode, lineNumber: go ? 3 : 2, columnNumber: 2,
+              props: { controlStructureType: langCase.language === "RUST" ? "WHILE" : "FOR" },
+            }),
+            graphNode("3", "CALL", "1", {
+              code: `${langCase.calleeName}(x)`, lineNumber: go ? 3 : 2, columnNumber: 20,
+              props: {
+                name: langCase.calleeName, methodFullName: langCase.calleeFullName,
+                dispatchType: "STATIC_DISPATCH", argumentIndex: 1,
+              },
+            }),
+            graphNode("4", "METHOD", "4", {
+              code: langCase.calleeName, order: 2, lineNumber: go ? 5 : 4, columnNumber: 0,
+              props: {
+                name: langCase.calleeName, fullName: langCase.calleeFullName, filename: langCase.relFile,
+                isExternal: false, lineNumberEnd: go ? 5 : 4,
+              },
+            }),
+          ],
+          edges: { ast: [["1", "2"], ["2", "3"]], call: [["3", "4"]], cdg: [], ref: [], reachingDef: [] },
+        }));
         writeFileSync(join(joernDir, "joern-parse"), [
           "#!/bin/sh",
           'echo "$@" > "$(dirname "$0")/last-parse-args"',
@@ -2503,9 +2712,7 @@ edges:
           "#!/bin/sh",
           'out=""',
           'for arg in "$@"; do case "$arg" in out=*) out="${arg#out=}" ;; esac; done',
-          `cat <<'EOF' > "$out"`,
-          ...ndjsonLines,
-          "EOF",
+          '/bin/cp "$(dirname "$0")/graph.ccpg" "$out"',
           "",
         ].join("\n"), { mode: 0o755 });
 

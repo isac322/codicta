@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { closeSync, fchmodSync, openSync, writeSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, realpath, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -64,8 +65,23 @@ const ownedSnapshots = new Map<string, string>();
 // Public API
 // ---------------------------------------------------------------------------
 
+export interface SnapshotOptions {
+  /**
+   * What to do when a Git LFS object is not in the repository's local store: fail (`"error"`, the
+   * default) or write the pointer file as committed (`"pointer"`). A corrupt object always fails.
+   * `diff` never reads the objects: it rejects changed pointers, or with `"pointer"` reports a file
+   * that is a pointer on every side as `binary` without hunks.
+   */
+  missingLfsObjects?: "error" | "pointer";
+}
+
 /** `git.materialize`: extract `revision` of `repo` into a fresh run-owned temp directory. */
-export async function materialize(ctx: ExecutionContext, repo: string, revision: string): Promise<WorktreeDir> {
+export async function materialize(
+  ctx: ExecutionContext,
+  repo: string,
+  revision: string,
+  options: SnapshotOptions = {},
+): Promise<WorktreeDir> {
   throwIfAborted(ctx.signal);
   const source = await openSource(ctx, repo);
   const commit = await resolveCommit(ctx, source, revision, "revision");
@@ -75,7 +91,7 @@ export async function materialize(ctx: ExecutionContext, repo: string, revision:
     const plan = await planSnapshot(ctx, shim, commit);
     const treeDir = join(root, "tree");
     await mkdir(treeDir, { mode: 0o755 });
-    await extractArchive(ctx, shim, commit, treeDir, plan, source.lfsObjectsDir);
+    await extractArchive(ctx, shim, commit, treeDir, plan, source.lfsObjectsDir, options);
     await rm(shim.gitDir, { recursive: true, force: true });
     throwIfAborted(ctx.signal);
     ownedSnapshots.set(treeDir, root);
@@ -87,7 +103,13 @@ export async function materialize(ctx: ExecutionContext, repo: string, revision:
 }
 
 /** `git.diff`: two-dot tree diff `base..head` (no merge-base), hunks half-open (RFC §6.3, §8). */
-export async function diff(ctx: ExecutionContext, repo: string, base: string, head: string): Promise<Diff> {
+export async function diff(
+  ctx: ExecutionContext,
+  repo: string,
+  base: string,
+  head: string,
+  options: SnapshotOptions = {},
+): Promise<Diff> {
   throwIfAborted(ctx.signal);
   const source = await openSource(ctx, repo);
   const baseCommit = await resolveCommit(ctx, source, base, "base");
@@ -97,7 +119,7 @@ export async function diff(ctx: ExecutionContext, repo: string, base: string, he
     const shim = await createShim(root, source);
     const range = [baseCommit, headCommit, "--"];
     const changes = parseRawDiff(await runGit(ctx, shim, ["diff", ...DIFF_OPTIONS, "--raw", "-z", "--no-abbrev", ...range]));
-    await rejectUnsupportedChanges(ctx, shim, changes);
+    const pointers = await changedLfsPointers(ctx, shim, changes, options);
     const patch = await runGit(ctx, shim, [
       "diff",
       ...DIFF_OPTIONS,
@@ -107,10 +129,42 @@ export async function diff(ctx: ExecutionContext, repo: string, base: string, he
       "--dst-prefix=b/",
       ...range,
     ]);
-    return { base: baseCommit, head: headCommit, files: attachPatches(changes, parsePatch(patch)) };
+    return { base: baseCommit, head: headCommit, files: attachPatches(changes, parsePatch(patch), pointers) };
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+}
+
+/** Every entry of `revision`'s tree (files, symlinks and gitlinks) with its git mode and object id. Creates no files. */
+export async function listTree(
+  ctx: ExecutionContext,
+  repo: string,
+  revision: string,
+): Promise<{ commit: string; entries: Map<string, { mode: string; oid: string }> }> {
+  const source = await openSource(ctx, repo);
+  const commit = await resolveCommit(ctx, source, revision, "revision");
+  const entries = new Map<string, { mode: string; oid: string }>();
+  for (const { path, mode, oid } of parseTree(await runGit(ctx, source.at, ["ls-tree", "-r", "-z", "--full-tree", commit]))) {
+    entries.set(path, { mode, oid });
+  }
+  return { commit, entries };
+}
+
+/** Files of `revision` that are Git LFS pointers. Their blob id does not tell what `materialize` writes. */
+export async function listLfsPaths(ctx: ExecutionContext, repo: string, revision: string): Promise<Set<string>> {
+  const source = await openSource(ctx, repo);
+  const commit = await resolveCommit(ctx, source, revision, "revision");
+  const candidates: Array<{ path: string; oid: string }> = [];
+  for (const { path, mode, oid, size } of parseTree(await runGit(ctx, source.at, ["ls-tree", "-r", "-z", "--long", "--full-tree", commit]))) {
+    if (mode.startsWith("100") && isLfsCandidate(Number(size))) candidates.push({ path, oid });
+  }
+  const blobs = await readBlobs(ctx, source.at, [...new Set(candidates.map(({ oid }) => oid))]);
+  const paths = new Set<string>();
+  for (const { path, oid } of candidates) {
+    const content = blobs.get(oid);
+    if (content !== undefined && isLfsPointer(content)) paths.add(path);
+  }
+  return paths;
 }
 
 /** Removes a snapshot created by `materialize` in this process. Paths it does not own are never touched. */
@@ -217,17 +271,20 @@ async function runGit(ctx: ExecutionContext, at: GitLocation, args: readonly str
   return Buffer.concat(chunks);
 }
 
-function throwIfAborted(signal: AbortSignal): void {
-  if (!signal.aborted) return;
+export function abortError(signal: AbortSignal): Error {
   const reason: unknown = signal.reason;
-  throw reason instanceof Error ? reason : new ProviderError("provider", "git operation aborted");
+  return reason instanceof Error ? reason : new ProviderError("provider", "git operation aborted");
+}
+
+export function throwIfAborted(signal: AbortSignal): void {
+  if (signal.aborted) throw abortError(signal);
 }
 
 // ---------------------------------------------------------------------------
 // Source repo (read-only) and run-owned shim
 // ---------------------------------------------------------------------------
 
-interface SourceRepo {
+export interface SourceRepo {
   at: GitLocation;
   objectsDir: string;
   /** `<git-common-dir>/lfs/objects` — the local LFS object store (shared across worktrees). */
@@ -235,15 +292,18 @@ interface SourceRepo {
   objectFormat: "sha1" | "sha256";
 }
 
-async function openSource(ctx: ExecutionContext, repo: string): Promise<SourceRepo> {
+export async function resolveRepo(ctx: ExecutionContext, repo: string): Promise<string> {
+  throwIfAborted(ctx.signal);
   if (repo.length === 0 || repo.includes("\0")) throw new ProviderError("provider", "repo must be a non-empty path");
-  let dir: string;
   try {
-    dir = await realpath(repo);
+    return await realpath(repo);
   } catch (error) {
     throw new ProviderError("provider", `repo path is not accessible: ${repo}`, { cause: error });
   }
-  const at: GitLocation = { kind: "source", dir };
+}
+
+export async function openSource(ctx: ExecutionContext, repo: string): Promise<SourceRepo> {
+  const at: GitLocation = { kind: "source", dir: await resolveRepo(ctx, repo) };
   const lines = (
     await runGit(ctx, at, [
       "rev-parse",
@@ -268,7 +328,7 @@ async function openSource(ctx: ExecutionContext, repo: string): Promise<SourceRe
   return { at, objectsDir, lfsObjectsDir: join(commonDir, "lfs", "objects"), objectFormat };
 }
 
-async function resolveCommit(ctx: ExecutionContext, source: SourceRepo, revision: string, label: string): Promise<string> {
+export async function resolveCommit(ctx: ExecutionContext, source: SourceRepo, revision: string, label: string): Promise<string> {
   if (revision.length === 0 || revision.includes("\0")) {
     throw new ProviderError("provider", `${label} revision must be a non-empty string`);
   }
@@ -400,9 +460,14 @@ function parseLfsPointer(content: Buffer, path: string): LfsPointer {
 /**
  * Reads an already-fetched LFS object from the source repo's local store and verifies it against the
  * pointer (exact size, then sha256). Never fetches and never writes to the repo; a missing or
- * tampered object is `unsupported`.
+ * tampered object is `unsupported`. With `missingLfsObjects: "pointer"`, a missing one is `undefined`.
  */
-async function readLfsObject(lfsObjectsDir: string, lfs: LfsPointer, path: string): Promise<Buffer> {
+async function readLfsObject(
+  lfsObjectsDir: string,
+  lfs: LfsPointer,
+  path: string,
+  { missingLfsObjects }: SnapshotOptions,
+): Promise<Buffer | undefined> {
   const objectPath = join(lfsObjectsDir, lfs.oid.slice(0, 2), lfs.oid.slice(2, 4), lfs.oid);
   let payload: Buffer | undefined;
   let cause: unknown;
@@ -410,6 +475,7 @@ async function readLfsObject(lfsObjectsDir: string, lfs: LfsPointer, path: strin
     // lstat first: anything but a regular file (e.g. a planted FIFO) is never opened for reading.
     if ((await lstat(objectPath)).isFile()) payload = await readFile(objectPath);
   } catch (error) {
+    if (missingLfsObjects === "pointer" && error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
     cause = error;
   }
   if (payload === undefined) {
@@ -440,25 +506,35 @@ interface SnapshotPlan {
   dirs: Set<string>;
 }
 
-async function planSnapshot(ctx: ExecutionContext, shim: GitLocation, commit: string): Promise<SnapshotPlan> {
-  const listing = await runGit(ctx, shim, ["ls-tree", "-r", "-z", "--long", "--full-tree", commit]);
-  const files = new Map<string, { mode: number; size: number; oid: string }>();
-  const links = new Map<string, string>();
+/** Parses `ls-tree -z` output; `size` is present only with `--long`. */
+function* parseTree(listing: Buffer): Generator<{ path: string; mode: string; type: string; oid: string; size: string | undefined }> {
   for (const record of splitNul(listing)) {
     const tab = record.indexOf(0x09);
     if (tab === -1) throw new ProviderError("provider", "unexpected git ls-tree output");
     const [mode, type, oid, size] = record.subarray(0, tab).toString("utf8").trim().split(/ +/);
     const path = decodePath(record.subarray(tab + 1));
+    if (mode === undefined || type === undefined || oid === undefined) {
+      throw new ProviderError("provider", `unexpected git tree entry for ${JSON.stringify(path)}`);
+    }
+    yield { path, mode, type, oid, size };
+  }
+}
+
+async function planSnapshot(ctx: ExecutionContext, shim: GitLocation, commit: string): Promise<SnapshotPlan> {
+  const listing = await runGit(ctx, shim, ["ls-tree", "-r", "-z", "--long", "--full-tree", commit]);
+  const files = new Map<string, { mode: number; size: number; oid: string }>();
+  const links = new Map<string, string>();
+  for (const { path, mode, type, oid, size } of parseTree(listing)) {
     if (mode === "160000") {
       throw new ProviderError("unsupported", `submodule (gitlink) ${JSON.stringify(path)} cannot be materialized`);
     }
-    if (type !== "blob" || oid === undefined || size === undefined || !/^\d+$/.test(size)) {
+    if (type !== "blob" || size === undefined || !/^\d+$/.test(size)) {
       throw new ProviderError("provider", `unexpected git tree entry for ${JSON.stringify(path)}`);
     }
     if (mode === "120000") links.set(path, oid);
     else if (mode === "100644" || mode === "100664") files.set(path, { mode: 0o644, size: Number(size), oid });
     else if (mode === "100755") files.set(path, { mode: 0o755, size: Number(size), oid });
-    else throw new ProviderError("unsupported", `unsupported git file mode ${mode ?? "?"} for ${JSON.stringify(path)}`);
+    else throw new ProviderError("unsupported", `unsupported git file mode ${mode} for ${JSON.stringify(path)}`);
   }
 
   const toRead = new Set<string>(links.values());
@@ -570,7 +646,7 @@ class StreamReader {
     return false;
   }
 
-  async take(length: number, sink: (part: Buffer) => Promise<void>): Promise<void> {
+  async take(length: number, sink: (part: Buffer) => void): Promise<void> {
     let remaining = length;
     while (remaining > 0) {
       if (this.buffered === 0 && !(await this.fill())) throw new ProviderError("provider", "truncated git archive stream");
@@ -584,20 +660,20 @@ class StreamReader {
       }
       this.buffered -= part.length;
       remaining -= part.length;
-      await sink(part);
+      sink(part);
     }
   }
 
   async read(length: number): Promise<Buffer> {
     const parts: Buffer[] = [];
-    await this.take(length, async (part) => {
+    await this.take(length, (part) => {
       parts.push(part);
     });
     return Buffer.concat(parts);
   }
 
   async skip(length: number): Promise<void> {
-    await this.take(length, async () => undefined);
+    await this.take(length, () => undefined);
   }
 
   async drain(): Promise<void> {
@@ -617,12 +693,13 @@ async function extractArchive(
   treeDir: string,
   plan: SnapshotPlan,
   lfsObjectsDir: string,
+  options: SnapshotOptions,
 ): Promise<void> {
   throwIfAborted(ctx.signal);
   const args = ["archive", "--format=tar", commit];
   const git = startGit(ctx, shim, args);
   try {
-    await extractTar(ctx.signal, new StreamReader(git.stdout), treeDir, plan, lfsObjectsDir);
+    await extractTar(ctx.signal, new StreamReader(git.stdout), treeDir, plan, lfsObjectsDir, options);
   } catch (error) {
     // Stop git and release its stdout pipe: `close` (and so `exit`) only settles once
     // every stdio stream has closed, and an unread paused pipe never does.
@@ -687,6 +764,7 @@ async function extractTar(
   treeDir: string,
   plan: SnapshotPlan,
   lfsObjectsDir: string,
+  options: SnapshotOptions,
 ): Promise<void> {
   const createdDirs = new Set<string>([""]);
   const written = new Set<string>();
@@ -758,25 +836,28 @@ async function extractTar(
         throw new ProviderError("provider", `git archive entry ${JSON.stringify(path)} does not match its tree blob`);
       }
       // The archive carries the pointer blob; the verified local LFS object is written instead.
-      const lfsPayload = expected.lfs === undefined ? undefined : await readLfsObject(lfsObjectsDir, expected.lfs, path);
+      const payload = expected.lfs === undefined ? undefined : await readLfsObject(lfsObjectsDir, expected.lfs, path, options);
       // "wx" = O_CREAT|O_EXCL: never overwrites or follows an existing path.
-      const handle = await open(target, "wx", expected.mode);
-      try {
-        if (lfsPayload === undefined) {
-          await reader.take(size, async (part) => {
-            let offset = 0;
-            while (offset < part.length) offset += (await handle.write(part, offset, part.length - offset)).bytesWritten;
-          });
-        } else {
-          let offset = 0;
-          while (offset < lfsPayload.length) {
-            offset += (await handle.write(lfsPayload, offset, lfsPayload.length - offset)).bytesWritten;
-          }
-          await reader.skip(size);
+      if (payload !== undefined) {
+        const handle = await open(target, "wx", expected.mode);
+        try {
+          await handle.writeFile(payload);
+          await handle.chmod(expected.mode);
+        } finally {
+          await handle.close();
         }
-        await handle.chmod(expected.mode);
+        await reader.skip(size + padding);
+        continue;
+      }
+      // Synchronous: with thousands of small files, a promise per call costs more than the calls. A part is one pipe chunk.
+      const fd = openSync(target, "wx", expected.mode);
+      try {
+        await reader.take(size, (part) => {
+          for (let offset = 0; offset < part.length; ) offset += writeSync(fd, part, offset, part.length - offset);
+        });
+        fchmodSync(fd, expected.mode);
       } finally {
-        await handle.close();
+        closeSync(fd);
       }
       await reader.skip(padding);
       continue;
@@ -831,7 +912,13 @@ function parseRawDiff(output: Buffer): RawChange[] {
   return changes;
 }
 
-async function rejectUnsupportedChanges(ctx: ExecutionContext, shim: GitLocation, changes: readonly RawChange[]): Promise<void> {
+/** Object ids of changed LFS pointers. Rejects gitlinks and, unless `missingLfsObjects` is `"pointer"`, any pointer. */
+async function changedLfsPointers(
+  ctx: ExecutionContext,
+  shim: GitLocation,
+  changes: readonly RawChange[],
+  { missingLfsObjects }: SnapshotOptions,
+): Promise<Set<string>> {
   const blobs = new Map<string, Buffer>();
   for (const change of changes) {
     if (change.oldMode === "160000" || change.newMode === "160000") {
@@ -842,12 +929,16 @@ async function rejectUnsupportedChanges(ctx: ExecutionContext, shim: GitLocation
   }
   const sizes = await blobSizes(ctx, shim, [...blobs.keys()]);
   const candidates = [...sizes].filter(([, size]) => isLfsCandidate(size)).map(([oid]) => oid);
+  const pointers = new Set<string>();
   for (const [oid, content] of await readBlobs(ctx, shim, candidates)) {
-    if (isLfsPointer(content)) {
+    if (!isLfsPointer(content)) continue;
+    if (missingLfsObjects !== "pointer") {
       const path = blobs.get(oid)?.toString("utf8") ?? oid;
       throw new ProviderError("unsupported", `unresolved Git LFS pointer ${JSON.stringify(path)} cannot be diffed`);
     }
+    pointers.add(oid);
   }
+  return pointers;
 }
 
 interface PatchSection {
@@ -958,7 +1049,7 @@ function statusOf(change: RawChange): DiffFileStatus {
   }
 }
 
-function attachPatches(changes: readonly RawChange[], sections: readonly PatchSection[]): Diff["files"] {
+function attachPatches(changes: readonly RawChange[], sections: readonly PatchSection[], pointers: ReadonlySet<string>): Diff["files"] {
   const files: Diff["files"] = [];
   let next = 0;
   for (const change of changes) {
@@ -976,7 +1067,9 @@ function attachPatches(changes: readonly RawChange[], sections: readonly PatchSe
       parts.push(second);
       next += 1;
     }
-    const binary = parts.some((part) => part.binary);
+    // A file that moves into or out of LFS keeps its hunks: one side is real text that rules must see.
+    const lfs = [change.oldOid, change.newOid].every((oid) => ZERO_OID.test(oid) || pointers.has(oid));
+    const binary = lfs || parts.some((part) => part.binary);
     const path = decodePath(change.newPath);
     files.push({
       path,

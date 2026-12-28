@@ -98,8 +98,10 @@ await buildBundle("node", "api.js");
 // 2. Bun-optimized ESM bundle selected automatically via the `"bun"` export condition.
 await buildBundle("bun", "api.bun.js");
 
-// 3. Runtime exporter script referenced relative to dist/api*.js via ./exporter/export.sc.
-cpSync(path.join(ROOT, "src/providers/analyzer/exporter/export.sc"), path.join(DIST, "exporter/export.sc"));
+// 3. Scala sources referenced relative to dist/api*.js.
+for (const sources of ["exporter", "incremental/sidecar"]) {
+  cpSync(path.join(ROOT, "src/providers/analyzer", sources), path.join(DIST, sources), { recursive: true });
+}
 
 // 4. Node-compatible declaration files (.d.ts) via oxc-transform with explicit ESM .js extensions.
 emitIsolatedDeclarations(SRC_DIR, TYPES_DIR);
@@ -110,9 +112,11 @@ for (const required of [
   path.join(DIST, "api.bun.js"),
   path.join(TYPES_DIR, "api.d.ts"),
   path.join(DIST, "exporter/export.sc"),
+  path.join(DIST, "exporter/columns.scala"),
+  path.join(DIST, "incremental/sidecar/Main.scala"),
 ]) {
   if (!existsSync(required)) {
     throw new Error(`codicta build failed: missing output ${required}`);
   }
 }
-console.log("Built codicta ESM SDK (dist/api.js, dist/api.bun.js, dist/types/api.d.ts, dist/exporter/export.sc)");
+console.log("Built codicta ESM SDK (dist/api.js, dist/api.bun.js, dist/types/api.d.ts, dist/exporter/, dist/incremental/)");

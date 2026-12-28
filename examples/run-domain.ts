@@ -37,6 +37,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   CloudflareClefProvider,
+  GitSnapshots,
   HttpJevProvider,
   JoernAnalyzerProvider,
   loadGraph,
@@ -247,9 +248,16 @@ async function main(): Promise<void> {
     ...(config.maxHeap === undefined ? {} : { maxHeap: config.maxHeap }),
   });
 
+  // Pass the same GitSnapshots to every run that reviews these commits.
+  const git = new GitSnapshots();
   let result: RunResult;
   try {
-    result = await runGraph(validated.graph.spec, inputs, { providers: { analyzer, jev } });
+    result = await runGraph(validated.graph.spec, inputs, { providers: { analyzer, jev, git } }).finally(async () => {
+      // Idle indexes keep their snapshot directories, so they go first.
+      const ctx = { signal: new AbortController().signal };
+      await analyzer.close(ctx);
+      await git.dispose(ctx);
+    });
   } catch (error) {
     exitWith(1, { error: { stage: "run", message: error instanceof Error ? error.message : String(error) } });
   }

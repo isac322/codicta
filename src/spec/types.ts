@@ -189,9 +189,33 @@ export interface ExecutionContext {
   signal: AbortSignal;
 }
 
+/** Why a provider set up for incremental builds built the whole tree instead. Stable machine codes. */
+export type AnalyzerBuildFallback =
+  /** `dir` is not a commit snapshot of a known repository. */
+  | "noRevision"
+  /** No usable prebuilt artifact for this repository and tool version. */
+  | "noArtifact"
+  /** The chosen prebuilt artifact failed its checksum or format check. */
+  | "invalidArtifact"
+  /** Every artifact differs from the revision by more files than the configured limit. */
+  | "tooManyChanges"
+  /** The installed Joern is not the version incremental builds are verified with. */
+  | "unsupportedJoern"
+  | "unsupportedLanguage"
+  /** Build options such as `root`, or `includeFiles` with a language. */
+  | "unsupportedOptions"
+  /** The change has an effect on unchanged files that cannot be reproduced exactly. */
+  | "unsupportedChange"
+  /** The incremental process failed or timed out. */
+  | "sidecarFailed";
+
+/** How a provider produced a graph. Both modes deliver the complete graph of the revision. */
+export type AnalyzerBuildInfo = { mode: "incremental" } | { mode: "whole"; reason?: AnalyzerBuildFallback };
+
 /** Opaque, provider-owned graph handle; valid only within one run. */
 export interface AnalyzerGraph {
   id: string;
+  build?: AnalyzerBuildInfo;
 }
 
 export interface QueryOp {
@@ -206,29 +230,18 @@ export interface QueryOp {
    * so a provider that ignores the hint stays correct.
    */
   scope?: { diff: Diff; side: DiffSide };
-  /**
-   * Advisory `select` pruning for a downstream join. Values are canonical JSON keys.
-   * Providers may ignore this hint. To apply it, preserve the normal select order,
-   * keep unusable keys (the join still validates them), and evaluate `where` on
-   * every candidate in scope, even those whose keys do not match.
-   */
-  keys?: {
-    field: readonly ["nodeId" | "label"] | readonly ["fields", "methodId"];
-    values: ReadonlySet<string>;
-    /** An exact runtime predicate; each listed path must read as it does on a full record. */
-    where?: {
-      paths: readonly (readonly string[])[];
-      test: (record: AnalyzerRecord) => boolean;
-    };
-    /** Report each returned record's zero-based position in the unpruned, filtered select. */
-    recordOrdinal: (ordinal: number) => void;
-  };
+  /** `select` hint from `inDiffFiles`, like `scope`: normalized paths outside which no record is wanted. */
+  files?: ReadonlySet<string>;
 }
 
 /** Build context the runtime knows and the provider cannot derive from `dir`. */
 export interface AnalyzerBuildMeta {
   /** Commit the `dir` snapshot was materialized from; providers may key caches on it. */
   revision?: string;
+  /** Repository the `dir` snapshot was materialized from. */
+  repo?: string;
+  /** Keeps `dir` readable after the build until the returned release is called. Without it, read sources during `build`. */
+  retain?: () => () => void;
 }
 
 export const TRAVERSE_BUDGET_MODES = ["allNodes", "excludeExternalLeafStubs"] as const;
@@ -368,6 +381,8 @@ export interface NodeRuntime {
   outputCount?: number;
   errorCount?: number;
   retries: number;
+  /** `analyzer.build` only: what the provider reported about the graph. */
+  build?: AnalyzerBuildInfo;
 }
 
 export interface RuntimeError {

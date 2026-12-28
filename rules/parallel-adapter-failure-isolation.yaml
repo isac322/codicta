@@ -118,15 +118,16 @@ nodes:
 
   # One row per sibling-adapter file. Methods nested in callbacks remain in
   # the same group, so helper calls and catches are evaluated together.
-  - id: headFacts0
+  # The adapter paths come from the profile, so files outside them are dropped
+  # here, before any method evidence is read.
+  - id: headSiblings
     type: compose
     onError: route
     config:
       inputs: { matchers: single }
       fields:
         key: { field: [ key ] }
-        file: { field: [ key ] }
-        methods: { map: { over: { field: [ members ] }, to: { elem: [ value, method ] } } }
+        members: { field: [ members ] }
         sibling:
           op: Find
           operands:
@@ -141,6 +142,17 @@ nodes:
                     - { op: If, operands: [ { op: Exists, operands: [ { elem: [ suffix ] } ] }, { op: EndsWith, operands: [ { field: [ key ] }, { elem: [ suffix ] } ] }, { literal: true } ] }
             - { literal: kind }
             - { literal: siblingAdapter }
+  - { id: headSiblingFiles, type: filter, onError: route, config: { where: { op: Not, operands: [ { op: IsNull, operands: [ { field: [ sibling ] } ] } ] } } }
+  - id: headFacts0
+    type: compose
+    onError: route
+    config:
+      inputs: { matchers: single }
+      fields:
+        key: { field: [ key ] }
+        file: { field: [ key ] }
+        methods: { map: { over: { field: [ members ] }, to: { elem: [ value, method ] } } }
+        sibling: { field: [ sibling ] }
         itemCallNames:
           map:
             over:
@@ -305,7 +317,7 @@ nodes:
                     - { op: If, operands: [ { op: Exists, operands: [ { elem: [ suffix ] } ] }, { op: EndsWith, operands: [ { field: [ key ] }, { elem: [ suffix ] } ] }, { literal: true } ] }
             to: { elem: [ id ] }
 
-  - { id: headScoped, type: filter, onError: route, config: { where: { op: All, operands: [ { op: Not, operands: [ { op: IsNull, operands: [ { field: [ sibling ] } ] } ] }, { field: [ hasItemOpCall ] } ] } } }
+  - { id: headScoped, type: filter, onError: route, config: { where: { field: [ hasItemOpCall ] } } }
   - { id: headAdapterGroups, type: group, onError: route, config: { key: { field: [ sibling, groupId ] } } }
 
   - id: siblingFacts
@@ -406,7 +418,10 @@ edges:
   - { from: headGraph.graph, to: headMethods.graph }
   - { from: headMethods.nodes, to: headRows.items }
   - { from: headRows.states, to: headGroups.items }
-  - { from: headGroups.groups, to: headFacts0.items }
+  - { from: headGroups.groups, to: headSiblings.items }
+  - { from: matchers.value, to: headSiblings.matchers }
+  - { from: headSiblings.states, to: headSiblingFiles.items }
+  - { from: headSiblingFiles.matched, to: headFacts0.items }
   - { from: matchers.value, to: headFacts0.matchers }
   - { from: headFacts0.states, to: headFacts.items }
   - { from: headFacts.states, to: headScoped.items }

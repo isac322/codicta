@@ -1,15 +1,16 @@
 import { expect, test } from "bun:test";
-import { runGraph, type AnalyzerGraph, type AnalyzerProvider, type Diff, type JevProvider } from "../src/api";
+import { ProviderError, runGraph, type AnalyzerGraph, type AnalyzerProvider, type Diff, type JevProvider } from "../src/api";
 import { OperandError } from "../src/operand";
 import { evaluateOperand, evaluateOperandTree, type OperandContext } from "../src/operand/evaluate";
-import { isPlainObject } from "../src/operand/json";
+import { defineLazy, isPlainObject, ownValue } from "../src/operand/json";
 import { parseOperand } from "../src/operand/parse";
-import { CpgIndexStore, createEmptyExport } from "../src/providers/analyzer/artifact";
+import { CpgIndexStore } from "../src/providers/analyzer/artifact";
 import { registerNativeAnalyzerReads } from "../src/providers/analyzer/boundary";
 import { CpgIndexCache } from "../src/providers/analyzer/cpg-cache";
 import type { ExportedNode } from "../src/providers/analyzer/export-schema";
 import { CpgIndex } from "../src/providers/analyzer/graph-index";
 import { isAnalyzerRecord } from "../src/runtime/values";
+import { columnsOf, emptyExport } from "./helpers/columns";
 
 function failure(evaluate: () => unknown): { code: string; message: string } {
   try {
@@ -57,7 +58,7 @@ function node(id: string, label: string, methodId: string, lineNumber: number, p
 }
 
 function fixtureIndex(): CpgIndex {
-  const exported = createEmptyExport();
+  const exported = emptyExport();
   exported.nodes.push(
     node("10", "METHOD", "10", 4, { name: "callee", filename: FILE, lineNumberEnd: 4 }),
     node("2", "METHOD", "2", 1, { name: "caller", filename: FILE, lineNumberEnd: 3 }),
@@ -65,7 +66,7 @@ function fixtureIndex(): CpgIndex {
   );
   exported.edges.ast.push(["2", "3"]);
   exported.edges.call.push(["3", "10"]);
-  return new CpgIndex({ export: exported, files: new Map([[FILE, TEXT]]), resolveFile: (filename) => filename });
+  return new CpgIndex({ columns: columnsOf(exported), files: new Map([[FILE, TEXT]]), resolveFile: (filename) => filename });
 }
 
 test("selects reuse ordered records without sharing the returned list or mixing diff sides", () => {
@@ -109,7 +110,7 @@ function rpcFixtureIndex(): CpgIndex {
   const text = "function caller() {\n  const trpc = useTRPC();\n  if (ready) trpc.inbox.query();\n}\nfunction callee() {}\n";
   const calleeStart = text.indexOf("function callee");
   const fieldAccess = "<operator>.fieldAccess";
-  const exported = createEmptyExport();
+  const exported = emptyExport();
   exported.nodes.push(
     { ...node("2", "METHOD", "2", 1, { name: "caller", filename: FILE, lineNumberEnd: 4 }), offset: 0, offsetEnd: calleeStart - 1 },
     { ...node("10", "METHOD", "10", 5, { name: "callee", filename: FILE, lineNumberEnd: 5 }), offset: calleeStart, offsetEnd: text.length - 1 },
@@ -129,7 +130,7 @@ function rpcFixtureIndex(): CpgIndex {
     ["7", "8"], ["8", "9"], ["8", "11"], ["9", "12"], ["9", "13"],
   );
   exported.edges.reachingDef.push({ src: "4", dst: "12", variable: "trpc" });
-  return new CpgIndex({ export: exported, files: new Map([[FILE, text]]), resolveFile: (filename) => filename });
+  return new CpgIndex({ columns: columnsOf(exported), files: new Map([[FILE, text]]), resolveFile: (filename) => filename });
 }
 
 test("RPC and plain METHOD selects preserve fresh record bytes in either order", () => {
@@ -169,6 +170,37 @@ test("RPC and plain METHOD selects preserve fresh record bytes in either order",
   }
 });
 
+test("each METHOD field reads the same alone, in any order and as part of the whole record", () => {
+  const rpc = { kind: "trpc" as const, clientFactories: ["useTRPC"], routerFactories: ["router"] };
+  for (const spec of [undefined, rpc]) {
+    for (const id of ["2", "10"]) {
+      const whole = structuredClone(rpcFixtureIndex().record(id, spec));
+      const keys = Object.keys(whole.fields);
+      expect(keys).toHaveLength(21);
+      expect(Object.keys(rpcFixtureIndex().record(id, spec).fields)).toEqual(keys);
+      const reversed = rpcFixtureIndex().record(id, spec);
+      for (const key of keys.toReversed()) {
+        expect(ownValue(reversed.fields, key)).toEqual({ found: true, value: whole.fields[key] });
+        expect(rpcFixtureIndex().record(id, spec).fields[key]).toEqual(whole.fields[key]);
+      }
+      expect(JSON.stringify(reversed)).toBe(JSON.stringify(whole));
+    }
+  }
+});
+
+test("a failed lazy field throws to every reader until it succeeds", () => {
+  const target = {};
+  let attempts = 0;
+  defineLazy(target, "value", () => {
+    if (++attempts < 3) throw new ProviderError("provider", `attempt ${attempts}`);
+    return attempts;
+  });
+  expect(() => ownValue(target, "value")).toThrow("attempt 1");
+  expect(() => JSON.stringify(target)).toThrow("attempt 2");
+  expect(ownValue(target, "value")).toEqual({ found: true, value: 3 });
+  expect(ownValue(target, "value")).toEqual({ found: true, value: 3 });
+});
+
 const ANALYZER_NODES = `
 schemaVersion: "1"
 inputs:
@@ -194,9 +226,18 @@ edges:${ANALYZER_EDGES}
   - { from: names.items, to: out.names }
 `;
 
-function fixtureAnalyzer() {
+/** Data that needs no graph any more: plain, frozen and free of accessors. */
+function expectDetached(value: unknown): void {
+  if (typeof value !== "object" || value === null) return;
+  expect(Object.isFrozen(value)).toBe(true);
+  for (const property of Object.values(Object.getOwnPropertyDescriptors(value))) {
+    expect(property.get).toBeUndefined();
+    expectDetached(property.value);
+  }
+}
+
+function fixtureAnalyzer(index = fixtureIndex()) {
   const store = new CpgIndexStore();
-  const index = fixtureIndex();
   const handles: AnalyzerGraph[] = [];
   const analyzer: AnalyzerProvider = {
     async build(_ctx) {
@@ -288,6 +329,168 @@ edges:${ANALYZER_EDGES}
   - { from: judge.judgments, to: out.judgments }
 `;
 
+test("run outputs and direct query rows hold no lazy fields", async () => {
+  const { store, analyzer } = fixtureAnalyzer();
+  const result = await runGraph(GRAPH, { dir: "/fixture" }, { providers: { analyzer } });
+  expect(result.runtime.errors).toEqual([]);
+  expectDetached(result.outputs);
+
+  const ctx = { signal: new AbortController().signal };
+  const rows = await analyzer.query(ctx, store.register("direct", fixtureIndex()), SELECT);
+  expect(rows).toHaveLength(2);
+  rows.forEach(expectDetached);
+});
+
+test("evidence that cannot be computed fails the node that reads it with the provider's error", async () => {
+  let reads = 0;
+  const files = {
+    has: () => true,
+    get: () => {
+      if (++reads === 1) return TEXT;
+      throw new ProviderError("provider", "source is gone");
+    },
+  };
+  const exported = emptyExport();
+  exported.nodes.push(
+    node("2", "METHOD", "2", 1, { name: "caller", filename: FILE, lineNumberEnd: 3 }),
+    node("3", "METHOD_REF", "2", 2, {}),
+    node("10", "METHOD", "10", 1, { name: "callee", filename: "src/other.ts", isExternal: false }),
+  );
+  exported.edges.ref.push(["3", "10"]);
+  const index = new CpgIndex({ columns: columnsOf(exported), files, resolveFile: (filename) => filename });
+  const { analyzer } = fixtureAnalyzer(index);
+  const graph = GRAPH.replace("op: Exists, operands: [{ node: [fields, name] }]", 'op: Equals, operands: [{ node: [fields, name] }, { literal: "caller" }]');
+  const result = await runGraph(graph, { dir: "/fixture" }, { providers: { analyzer } });
+  expect(result.runtime.nodes.methods?.status).toBe("ok");
+  expect(result.runtime.errors).toEqual([{ nodeId: "out", kind: "provider", message: "source is gone", routed: false }]);
+  expect(result.runtime.status).not.toBe("completed");
+});
+
+/** `caller` whose `nestedMethods` needs src/other.ts, whose first `failures` reads fail. */
+function unreadableAnalyzer(failures = Number.POSITIVE_INFINITY): AnalyzerProvider {
+  let reads = 0;
+  const files = {
+    has: () => true,
+    get: (rel: string) => {
+      if (rel === FILE) return TEXT;
+      if (++reads <= failures) throw new ProviderError("provider", "source is gone");
+      return "function callee() {}\n";
+    },
+  };
+  const exported = emptyExport();
+  exported.nodes.push(
+    node("2", "METHOD", "2", 1, { name: "caller", filename: FILE, lineNumberEnd: 3 }),
+    node("3", "METHOD_REF", "2", 2, {}),
+    node("10", "METHOD", "10", 1, { name: "callee", filename: "src/other.ts" }),
+  );
+  exported.edges.ref.push(["3", "10"]);
+  return fixtureAnalyzer(new CpgIndex({ columns: columnsOf(exported), files, resolveFile: (filename) => filename })).analyzer;
+}
+
+for (const path of ["fields, nestedMethods", "source, file"]) {
+  test(`Exists on [${path}] reports a failed read although a later stored conjunct rejects the record`, async () => {
+    const label = path.startsWith("source") ? "callee" : "caller";
+    const graph = GRAPH.replace(
+      "op: Exists, operands: [{ node: [fields, name] }]",
+      `op: All, operands: [{ op: Equals, operands: [{ node: [fields, name] }, { literal: ${label} }] }, { op: Exists, operands: [{ node: [${path}] }] }, { op: Equals, operands: [{ node: [fields, filename] }, { literal: none }] }]`,
+    );
+    expect(graph).not.toBe(GRAPH);
+    const result = await runGraph(graph, { dir: "/fixture" }, { providers: { analyzer: unreadableAnalyzer() } });
+    expect(result.runtime.errors).toMatchObject([{ nodeId: "methods", kind: "provider", message: "source is gone" }]);
+  });
+}
+
+test("planning a join does not use up the failure of its partner's lazy key", async () => {
+  const graph = `
+schemaVersion: "1"
+inputs:
+  dir: { mode: single, type: string }
+nodes:
+  - { id: dir, type: input, config: { input: dir } }
+  - { id: build, type: analyzer.build, config: { provider: joern } }
+  - id: partner
+    type: query
+    config: { op: select, label: METHOD, where: { op: Equals, operands: [{ node: [fields, name] }, { literal: caller }] } }
+  - { id: refs, type: query, config: { op: select, label: METHOD_REF } }
+  - { id: join, type: join, onError: route, config: { leftKey: { field: [fields, nestedMethods, 0, nodeId] }, rightKey: { field: [nodeId] } } }
+  - { id: out, type: output, config: { name: result, inputs: { joined: items } } }
+edges:
+  - { from: dir.value, to: build.dir }
+  - { from: build.graph, to: partner.graph }
+  - { from: build.graph, to: refs.graph }
+  - { from: partner.nodes, to: join.left }
+  - { from: refs.nodes, to: join.right }
+  - { from: join.joined, to: out.joined }
+`;
+  const result = await runGraph(graph, { dir: "/fixture" }, { providers: { analyzer: unreadableAnalyzer(1) } });
+  expect(result.runtime.errors).toMatchObject([{ nodeId: "join", kind: "provider", message: "source is gone" }]);
+});
+
+test("a row no join matches still reports evidence that cannot be computed", async () => {
+  const graph = `
+schemaVersion: "1"
+inputs:
+  dir: { mode: single, type: string }
+  keys: { mode: items, type: { object: { required: { id: string } } } }
+nodes:
+  - { id: dir, type: input, config: { input: dir } }
+  - { id: keys, type: input, config: { input: keys } }
+  - { id: build, type: analyzer.build, config: { provider: joern } }
+  - id: methods
+    type: query
+    config: { op: select, label: METHOD, where: { op: Equals, operands: [{ node: [fields, name] }, { literal: caller }] } }
+  - { id: rows, type: project, onError: route, config: { fields: { id: { field: [nodeId] }, nested: { field: [fields, nestedMethods] } } } }
+  - { id: join, type: join, config: { leftKey: { field: [id] }, rightKey: { field: [id] } } }
+  - { id: out, type: output, config: { name: result, inputs: { joined: items } } }
+edges:
+  - { from: dir.value, to: build.dir }
+  - { from: build.graph, to: methods.graph }
+  - { from: methods.nodes, to: rows.items }
+  - { from: keys.value, to: join.left }
+  - { from: rows.items, to: join.right }
+  - { from: join.joined, to: out.joined }
+`;
+  const result = await runGraph(graph, { dir: "/fixture", keys: [] }, { providers: { analyzer: unreadableAnalyzer() } });
+  expect(result.runtime.errors).toMatchObject([{ nodeId: "rows", kind: "provider", message: "source is gone", routed: true }]);
+});
+
+test("callee traversal from a CALL does not visit the other calls of its METHOD", () => {
+  const visits = (siblings: number): number => {
+    const exported = emptyExport();
+    exported.overlays = ["callgraph"];
+    exported.nodes.push(node("1", "METHOD", "1", 1, {}), node("2", "IMPORT", "1", 1, { importedAs: "x" }));
+    for (let i = 0; i < siblings; i++) exported.nodes.push(node(String(3 + i), "CALL", "1", 1, {}));
+    const columns = columnsOf(exported);
+    const get = columns.get.bind(columns);
+    let count = 0;
+    columns.get = (id) => {
+      count++;
+      return get(id);
+    };
+    const index = new CpgIndex({ columns, files: new Map(), resolveFile: () => undefined, language: "JSSRC" });
+    index.traverse(["3"], { relation: "callee", maxDepth: 1, maxNodesPerRoot: 1 });
+    return count;
+  };
+  expect(visits(200)).toBe(visits(1));
+});
+
+test("own reads ignore accessors planted on Object.prototype", () => {
+  let calls = 0;
+  Object.defineProperty(Object.prototype, "get", {
+    configurable: true,
+    get: () => {
+      calls++;
+      return undefined;
+    },
+  });
+  try {
+    ownValue({ a: 5 }, "a");
+  } finally {
+    Reflect.deleteProperty(Object.prototype, "get");
+  }
+  expect(calls).toBe(0);
+});
+
 test("custom Jev cannot mutate cached evidence reachable from its request state", async () => {
   const { analyzer } = fixtureAnalyzer();
   const requests: string[] = [];
@@ -313,7 +516,7 @@ test("custom Jev cannot mutate cached evidence reachable from its request state"
 test("disposing the last lease with no idle retention evicts the select cache", async () => {
   const cache = new CpgIndexCache(0);
   const ctx = { signal: new AbortController().signal };
-  const build = async () => fixtureIndex();
+  const build = async () => ({ index: fixtureIndex(), release() {} });
   const first = await cache.acquire(ctx, "snapshot", build);
   const original = first.index.query(SELECT);
   first.release();

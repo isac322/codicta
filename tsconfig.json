@@ -17,5 +17,5 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["src", "conformance", "examples/**/*.ts", "scripts/run-repo-rules.ts", "scripts/review-viewer/**/*.ts"]
+  "include": ["src", "conformance", "examples/**/*.ts", "scripts/prebuild.ts", "scripts/run-repo-rules.ts", "scripts/review-viewer/**/*.ts"]
 }

@@ -16,6 +16,8 @@ export { getBuiltinRulesDir, listBuiltinRules, loadBuiltinRule } from "./spec/bu
 export { ProviderError, isRetryable, type ProviderErrorKind, type ValidationError } from "./spec/errors";
 export type * from "./spec/types";
 export { DEFAULT_MAX_CONCURRENCY, runGraph, type RunOptions, type RunProviders } from "./runtime";
+export { GitSnapshots, type SnapshotLease } from "./nodes/git-snapshots";
+export type { SnapshotOptions } from "./nodes/git";
 export { HttpJevProvider, type HttpJevProviderConfig } from "./providers/jev";
 export { CloudflareClefProvider, type CloudflareClefProviderConfig, parseCloudflareCredential } from "./providers/jev";
 export {
@@ -26,9 +28,12 @@ export {
   type CodictaEnvironmentReport,
   type DependencyCheck,
   type DependencyStatus,
+  type IncrementalConfig,
   type JoernAnalyzerProviderConfig,
   type JoernBuildOptions,
   type JoernLanguage,
+  type PrebuildResult,
+  type PrebuildSource,
 } from "./providers/analyzer";
 export {
   loadRepoRules,

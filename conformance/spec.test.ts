@@ -280,6 +280,10 @@ EXTRA
     expectRejected(query("{ op: raw, label: CALL }"), /unknown query op/, "config");
     expectRejected(query("{ op: select, label: CALL, intersectsDiff: true }"), /required input port 'diff'/);
     expectRejected(query("{ op: select, label: CALL, diffSide: base }"), /requires 'intersectsDiff: true'/);
+    expectRejected(query("{ op: select, label: CALL, inDiffFiles: true, diffSide: base }"), /required input port 'diff'/);
+    expectRejected(query("{ op: select, label: CALL, inDiffFiles: true, intersectsDiff: true }"), /mutually exclusive/, "config");
+    expectRejected(query("{ op: select, label: CALL, inDiffFiles: 1 }"), /'inDiffFiles' must be a boolean/, "config");
+    expectRejected(query("{ op: enclosing, label: METHOD, inDiffFiles: true }"), /unknown config key 'inDiffFiles'/, "config");
     expectRejected(query("{ op: enclosing, label: METHOD }"), /required input port 'roots'/);
     expectRejected(query("{ op: select, label: CALL }", "  - { from: q.nodes, to: q.roots }"), /no input port 'roots'/);
     expectRejected(query("{ op: enclosing, label: METHOD, where: { literal: true } }"), /unknown config key 'where'/);

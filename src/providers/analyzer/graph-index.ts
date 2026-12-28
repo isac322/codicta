@@ -1,7 +1,7 @@
 import * as path from "node:path";
-import { ownValue } from "../../operand/json";
+import { defineLazy, ownValue } from "../../operand/json";
 import type { JoernLanguage } from "../../spec/analyzer-options";
-import { sourceIntersectsDiff } from "../../spec/diff-scope";
+import { diffSidePaths, normalizePath, sourceInDiffFiles, sourceIntersectsDiff } from "../../spec/diff-scope";
 import { ProviderError } from "../../spec/errors";
 import type {
   AnalyzerRecord,
@@ -15,7 +15,9 @@ import type {
   TraverseUnexplored,
 } from "../../spec/types";
 import type { CallEvidence } from "./call-evidence";
-import { EXPORTED_PROP_KEYS, type CpgExport, type ExportedNode } from "./export-schema";
+import { LazyAdjacency, NONE, type ColumnarCpg, type Csr, type LabelBlock } from "./columns";
+import { EXPORTED_PROPS, type ExportedNode } from "./export-schema";
+import type { SelectHints, SelectWhere } from "./boundary";
 import { extractClassMemberPair, StructuralFacts, type CallFacts } from "./structural-facts";
 import { TsImportResolver } from "./ts-imports";
 import type { TsImportConfig } from "./ts-module-paths";
@@ -257,10 +259,15 @@ interface MethodSource {
   text: SourceFile;
 }
 
-/** Per-file METHOD positions: exact spans, and line ranges of those without one. */
-interface MethodSpanIndex {
-  exact: Map<string, Array<{ id: string } & Span>>;
-  unresolved: Map<string, Array<{ id: string; lineStart: number; lineEnd: number }>>;
+function sourceText({ lineStart, lineEnd, text: { text, lineStarts } }: MethodSource): string {
+  const next = lineStarts[lineEnd];
+  return text.slice(lineStarts[lineStart - 1] ?? 0, next === undefined ? undefined : next - 1);
+}
+
+/** METHOD positions in one file: exact spans, and line ranges of those without one. */
+interface MethodSpans {
+  exact: Array<{ id: string } & Span>;
+  unresolved: Array<{ id: string; lineStart: number; lineEnd: number }>;
 }
 
 type Adjacency = Map<string, string[]>;
@@ -282,14 +289,21 @@ function addEdge(adj: Adjacency, from: string, to: string): void {
   else list.push(to);
 }
 
-function sortAdjacency(adj: Adjacency): void {
-  for (const [key, list] of adj) adj.set(key, [...new Set(list)].sort(compareNodeIds));
+/** Computes on the first call; a failure is thrown to the caller and not remembered. */
+function once<T>(compute: () => T): () => T {
+  let done: { value: T } | undefined;
+  return () => (done ??= { value: compute() }).value;
+}
+
+/** Repository text by relative path (as produced by `normalizeSourcePath`); read when evidence first needs it. */
+export interface SourceFiles {
+  has(rel: string): boolean;
+  get(rel: string): string | undefined;
 }
 
 export interface CpgIndexInput {
-  export: CpgExport;
-  /** Relative path (as produced by `normalizeSourcePath`) -> file text. */
-  files: ReadonlyMap<string, string>;
+  columns: ColumnarCpg;
+  files: SourceFiles;
   /** Resolves a METHOD `filename` to a key of `files`. */
   resolveFile: (filename: string) => string | undefined;
   /** Optional frontend language used to build the CPG (defaults to `JSSRC`). */
@@ -371,7 +385,8 @@ interface RpcState {
   /** Object-literal members keyed by the literal's BLOCK id. */
   routerMaps: Map<string, Map<string, string[]>>;
   routerCalls: string[] | undefined;
-  methodsByName: Map<string, string[]>;
+  /** METHOD records whose call rows carry this spec's paths. */
+  records: Map<string, IndexedRecord>;
   methodReturns: Map<string, string[]>;
 }
 
@@ -391,43 +406,56 @@ function rpcSpecKey(spec: TraverseRpcSpec): string {
   return `${spec.kind}${JSON.stringify(spec.clientFactories)}${JSON.stringify(spec.routerFactories)}`;
 }
 
-function selectResultKey(labels: ReadonlySet<string>, scope: QueryOp["scope"]): string {
-  // Include only the diff fields read by sourceIntersectsDiff.
-  const scopedFiles = scope?.diff.files.map(({ path, oldPath, status, hunks }) => [
-    path,
-    oldPath,
-    status,
-    hunks.map(({ oldStart, oldLines, newStart, newLines }) => [oldStart, oldLines, newStart, newLines]),
-  ]);
-  return JSON.stringify([
-    [...labels].sort(),
-    scope?.side,
-    scopedFiles,
-  ]);
+/** What stored columns prove about `where` on a node; `undecided` cannot throw, `unknown` may. */
+type WhereVerdict = "accepted" | "rejected" | "undecided" | "unknown";
+
+function isStoredKey(name: string | undefined): boolean {
+  return name !== undefined && Object.hasOwn(EXPORTED_PROPS, name);
+}
+
+/** Paths a record holds without computing evidence or reading a source file, so reading them cannot fail. */
+function isStoredPath([root, name]: readonly string[]): boolean {
+  return root === "nodeId" || root === "label" || (root === "fields" && (name === "methodId" || name === "code" || isStoredKey(name)));
+}
+
+/** Labels whose records carry `artifactFields`, which may override stored properties. */
+function isArtifactLabel(label: string): boolean {
+  return label === "FILE" || label === "ARTIFACT_BLOCK";
+}
+
+/** Whether every path reads the same on a preview built from stored data as on the full record. */
+function readsStoredOnly(where: SelectWhere): boolean {
+  return where.paths?.every((path) =>
+    isStoredPath(path) || (path[0] === "source" && (path[1] === "file" || path[1] === "lineStart" || path[1] === "lineEnd"))) === true;
 }
 
 export class CpgIndex {
-  private readonly nodes = new Map<string, ExportedNode>();
-  private readonly byLabel = new Map<string, string[]>();
-  private readonly selectResults = new Map<string, Map<string, readonly IndexedRecord[]>>();
-  private readonly astOut: Adjacency = new Map();
-  private readonly astIn: Adjacency = new Map();
-  private readonly callOut: Adjacency = new Map();
-  private readonly callIn: Adjacency = new Map();
-  private readonly vtaCandidateIds: Adjacency = new Map();
-  private readonly cdgIn: Adjacency = new Map();
-  private readonly refBoth: Adjacency = new Map();
+  private readonly nodes: ColumnarCpg;
+  private readonly astOut: LazyAdjacency;
+  private readonly astIn: LazyAdjacency;
+  /** CALL edges as exported, before import resolution and call evidence. */
+  private readonly rawCallOut: LazyAdjacency;
+  private readonly settledCalls = new Map<string, readonly string[] | undefined>();
+  private callInIndex: Adjacency | undefined;
+  private readonly callEvidence: CallEvidence | undefined;
+  /** Call-evidence targets the exported edges lack; filled by `callOut`. */
+  private readonly vtaTargets = new Map<string, readonly string[]>();
+  private readonly cdgIn: LazyAdjacency;
+  private readonly refBoth: LazyAdjacency;
   /** REACHING_DEF edges by destination with their variable name, for lexical binding lookup. */
-  private readonly rdInVars = new Map<string, Array<{ src: string; variable: string }>>();
-  private readonly rdOut: Adjacency = new Map();
-  private readonly rdIn: Adjacency = new Map();
+  private readonly rdInVars: Csr;
+  private readonly rdOut: LazyAdjacency;
+  private readonly rdIn: LazyAdjacency;
   /** METHOD id -> nodes it owns (methodId), sorted. */
-  private readonly owned = new Map<string, string[]>();
-  /** METHOD id -> relative source path. */
-  private readonly methodFile = new Map<string, string>();
-  private readonly sources = new Map<string, SourceFile>();
-  /** Lazily built by `methodSpansByFile`. */
-  private methodSpans: MethodSpanIndex | undefined;
+  private readonly owned: LazyAdjacency;
+  private readonly ownedRows: Csr;
+  private readonly files: SourceFiles;
+  private readonly resolveFile: (filename: string) => string | undefined;
+  private readonly methodFiles = new Map<string, string | undefined>();
+  private readonly sources = new Map<string, SourceFile | undefined>();
+  private readonly fileNodes = new Map<string, Map<string, number[]>>();
+  private readonly fileSpans = new Map<string, MethodSpans>();
+  private readonly methodRecords = new Map<string, IndexedRecord>();
   private readonly supports: { dataFlow: boolean; controlFlow: boolean; callGraph: boolean };
   private readonly facts: StructuralFacts;
   private readonly language: JoernLanguage;
@@ -440,61 +468,45 @@ export class CpgIndex {
   private methodsByClassMember: Map<string, string[]> | undefined;
   private methodsByName: Adjacency | undefined;
   private constructorCalls: ConstructorCalls | undefined;
-  private readonly externalStubKinds = new Map<string, StubKind | null>();
-  private readonly unresolvedImports = new Map<string, string[]>();
+  private readonly absentStubs = new Map<string, boolean>();
+  private readonly childrenByOrder = new Map<string, readonly string[]>();
+  private readonly callArguments = new Map<string, readonly string[]>();
+  /** Resolves imported callees; absent when the graph has no imports to follow. */
+  private readonly importResolver: (() => TsImportResolver) | undefined;
+  private readonly importMisses = new Set<string>();
 
   constructor(input: CpgIndexInput) {
-    const exp = input.export;
-    const overlays = new Set(exp.overlays);
+    const g = input.columns;
+    const { overlays: applied, overlayNames } = g.overlays;
+    this.nodes = g;
+    this.files = input.files;
+    this.resolveFile = input.resolveFile;
     this.language = input.language ?? "JSSRC";
     this.artifactFields = input.artifactFields;
+    this.callEvidence = input.callEvidence;
     this.supports = {
-      dataFlow: overlays.has(exp.overlayNames.dataFlow),
-      controlFlow: overlays.has(exp.overlayNames.controlFlow),
-      callGraph: overlays.has(exp.overlayNames.callGraph),
+      dataFlow: applied.includes(overlayNames.dataFlow),
+      controlFlow: applied.includes(overlayNames.controlFlow),
+      callGraph: applied.includes(overlayNames.callGraph),
     };
-    for (const [rel, text] of input.files) {
-      const lineStarts = [0];
-      for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) lineStarts.push(i + 1);
-      this.sources.set(rel, { text, lineStarts });
-    }
-    for (const node of [...exp.nodes].sort((a, b) => compareNodeIds(a.id, b.id))) {
-      this.nodes.set(node.id, node);
-      const labelled = this.byLabel.get(node.label);
-      if (labelled === undefined) this.byLabel.set(node.label, [node.id]);
-      else labelled.push(node.id);
-      if (node.methodId !== null) addEdge(this.owned, node.methodId, node.id);
-      const filename = node.props.filename;
-      if ((node.label === "METHOD" || node.label === "FILE" || node.label === "ARTIFACT_BLOCK") && typeof filename === "string") {
-        const rel = input.resolveFile(filename);
-        if (rel !== undefined && this.sources.has(rel)) this.methodFile.set(node.id, rel);
-      }
-    }
-    for (const [s, d] of exp.edges.ast) {
-      addEdge(this.astOut, s, d);
-      addEdge(this.astIn, d, s);
-    }
-    for (const [s, d] of exp.edges.call) addEdge(this.callOut, s, d);
-    for (const [s, d] of exp.edges.cdg) addEdge(this.cdgIn, d, s);
-    for (const [s, d] of exp.edges.ref) {
-      addEdge(this.refBoth, s, d);
-      addEdge(this.refBoth, d, s);
-    }
-    for (const { src, dst, variable } of exp.edges.reachingDef) {
-      addEdge(this.rdOut, src, dst);
-      addEdge(this.rdIn, dst, src);
-      if (variable !== null) {
-        const list = this.rdInVars.get(dst) ?? [];
-        list.push({ src, variable });
-        this.rdInVars.set(dst, list);
-      }
-    }
-    const imports = this.byLabel.get("IMPORT");
-    if (input.language === "JSSRC" && imports !== undefined) this.resolveImportCalls(imports, input.tsImportConfig);
-    if (input.callEvidence !== undefined) this.applyCallEvidence(input.callEvidence);
-    for (const [call, targets] of this.callOut) for (const target of targets) addEdge(this.callIn, target, call);
-    for (const adj of [this.astOut, this.astIn, this.callOut, this.callIn, this.cdgIn, this.refBoth, this.rdOut, this.rdIn]) {
-      sortAdjacency(adj);
+    this.astOut = new LazyAdjacency(g, g.csr("astOut"));
+    this.astIn = new LazyAdjacency(g, g.csr("astIn"));
+    this.rawCallOut = new LazyAdjacency(g, g.csr("callOut"));
+    this.cdgIn = new LazyAdjacency(g, g.csr("cdgIn"));
+    this.refBoth = new LazyAdjacency(g, g.csr("refBoth"));
+    this.rdOut = new LazyAdjacency(g, g.csr("rdOut"));
+    this.rdIn = new LazyAdjacency(g, g.csr("rdIn"));
+    this.rdInVars = g.csr("rdInVars");
+    this.ownedRows = g.csr("owned");
+    this.owned = new LazyAdjacency(g, this.ownedRows);
+    if (input.language === "JSSRC" && g.byLabel.has("IMPORT")) {
+      this.importResolver = once(() => new TsImportResolver({
+        node: (id) => g.get(id),
+        children: (id) => this.astChildren(id),
+        refs: (id) => this.refBoth.get(id) ?? [],
+        file: (id) => this.methodFile(id),
+        source: (file) => this.source(file),
+      }, g.idsWhere("METHOD", "name", (name) => name === ":program"), g.idsWhere("IMPORT", "importedAs", () => true), input.tsImportConfig));
     }
     this.facts = new StructuralFacts({
       node: (id) => this.node(id),
@@ -549,65 +561,167 @@ export class CpgIndex {
     }, this.language);
   }
 
-  private resolveImportCalls(imports: readonly string[], config: TsImportConfig | undefined): void {
-    const resolver = new TsImportResolver({
-      node: (id) => this.nodes.get(id),
-      children: (id) => this.astChildren(id),
-      refs: (id) => this.refBoth.get(id) ?? [],
-      file: (id) => this.methodFile.get(id),
-      source: (file) => this.sources.get(file),
-    }, this.byLabel.get("METHOD") ?? [], imports, config);
-    const replaceable = new Map<string, boolean>();
-    const stub = (id: string): boolean => {
-      const previous = replaceable.get(id);
-      if (previous !== undefined) return previous;
-      const method = this.nodes.get(id);
-      const result = method?.label === "METHOD" && method.props.isExternal === true &&
-        this.bodyStatus(method) === "absent" && !(this.owned.get(id) ?? []).some((owned) => this.callOut.has(owned));
-      replaceable.set(id, result);
-      return result;
-    };
-    for (const id of this.byLabel.get("CALL") ?? []) {
-      const call = this.nodes.get(id);
-      if (call === undefined || call.methodId === null || this.callOut.get(id)?.some((target) => !stub(target))) continue;
-      const result = resolver.resolve(call);
-      if (result === "unresolvedImport") addEdge(this.unresolvedImports, call.methodId, id);
-      else if (result !== undefined) this.callOut.set(id, [result]);
+  private source(rel: string): SourceFile | undefined {
+    if (this.sources.has(rel)) return this.sources.get(rel);
+    const text = this.files.get(rel);
+    let file: SourceFile | undefined;
+    if (text !== undefined) {
+      const lineStarts = [0];
+      for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) lineStarts.push(i + 1);
+      file = { text, lineStarts };
     }
+    this.sources.set(rel, file);
+    return file;
   }
 
-  private applyCallEvidence({ exact, candidates }: CallEvidence): void {
-    // Do not use stubKind here: its memoized answer must see the final graph.
-    const stub = (id: string): boolean => {
-      const method = this.nodes.get(id);
-      return method?.label === "METHOD" && method.props.isExternal === true &&
-        this.bodyStatus(method) === "absent" && !(this.owned.get(id) ?? []).some((owned) => this.callOut.has(owned));
+  /** Relative source path of a METHOD, FILE or ARTIFACT_BLOCK. */
+  private methodFile(id: string): string | undefined {
+    if (this.methodFiles.has(id)) return this.methodFiles.get(id);
+    const node = this.nodes.get(id);
+    const filename = node !== undefined && (node.label === "METHOD" || isArtifactLabel(node.label)) ? node.props.filename : undefined;
+    const rel = typeof filename === "string" ? this.resolveFile(filename) : undefined;
+    const file = rel !== undefined && this.files.has(rel) ? rel : undefined;
+    this.methodFiles.set(id, file);
+    return file;
+  }
+
+  /** Ordinals of the `label` nodes that name a file, by relative path. */
+  private nodesByFile(label: string): ReadonlyMap<string, readonly number[]> {
+    let byFile = this.fileNodes.get(label);
+    if (byFile === undefined) {
+      byFile = new Map();
+      const byName = new Map<number, number[] | undefined>();
+      for (const { start, count, columns } of this.nodes.byLabel.get(label) ?? []) {
+        const names = columns.get("filename")?.data;
+        if (names === undefined) continue;
+        for (let i = 0; i < count; i++) {
+          const name = names[i] ?? NONE;
+          if (name === NONE) continue;
+          if (!byName.has(name)) {
+            const rel = this.resolveFile(this.nodes.string(name));
+            let ords = rel === undefined ? undefined : byFile.get(rel);
+            if (rel !== undefined && ords === undefined) byFile.set(rel, ords = []);
+            byName.set(name, ords);
+          }
+          byName.get(name)?.push(start + i);
+        }
+      }
+      // Several spellings of one path interleave.
+      if (byName.size > byFile.size) for (const ords of byFile.values()) ords.sort((a, b) => a - b);
+      this.fileNodes.set(label, byFile);
+    }
+    return byFile;
+  }
+
+  /** Positions `[from, to)` in `ownedRows.targets` of the `block` nodes METHOD `ord` owns. */
+  private ownedRange(ord: number, block: LabelBlock): [from: number, to: number] {
+    const { offsets, targets } = this.ownedRows;
+    const end = offsets[ord + 1] ?? 0;
+    const lowerBound = (from: number, value: number): number => {
+      let lo = from;
+      let hi = end;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if ((targets[mid] ?? 0) < value) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo;
     };
-    for (const [call, targets] of exact) {
-      if (targets.size !== 1 || this.callOut.get(call)?.some((id) => !stub(id))) continue;
-      this.callOut.set(call, [...targets]);
+    const from = lowerBound(offsets[ord] ?? 0, block.start);
+    return [from, lowerBound(from, block.start + block.count)];
+  }
+
+  /** External METHOD proven to have no body and no callees, judged on exported edges: later steps never add any to a stub. */
+  private isAbsentStub(id: string): boolean {
+    let absent = this.absentStubs.get(id);
+    if (absent === undefined) {
+      const method = this.nodes.get(id);
+      absent = method?.label === "METHOD" && method.props.isExternal === true && this.bodyStatus(method) === "absent" &&
+        !(this.owned.get(id) ?? []).some((owned) => this.rawCallOut.has(owned));
+      this.absentStubs.set(id, absent);
     }
-    for (const [call, targets] of candidates) {
-      const native = this.callOut.get(call);
-      const added = [...targets].filter((target) => !native?.includes(target)).sort(compareNodeIds);
-      if (added.length === 0) continue;
-      this.vtaCandidateIds.set(call, added);
-      this.callOut.set(call, native === undefined ? added : [...native, ...added]);
+    return absent;
+  }
+
+  /** CALL edge targets after import resolution and call evidence. */
+  private callOut(id: string): readonly string[] | undefined {
+    if (this.settledCalls.has(id)) return this.settledCalls.get(id);
+    let targets: readonly string[] | undefined = this.rawCallOut.get(id);
+    if (this.importResolver !== undefined || this.callEvidence !== undefined) {
+      const proven = targets?.some((target) => !this.isAbsentStub(target)) === true;
+      if (!proven && this.importResolver !== undefined) {
+        const call = this.nodes.get(id);
+        if (call?.label === "CALL" && call.methodId !== null) {
+          const result = this.importResolver().resolve(call);
+          if (result === "unresolvedImport") this.importMisses.add(id);
+          else if (result !== undefined) targets = [result];
+        }
+      }
+      const exact = this.callEvidence?.exact.get(id);
+      if (!proven && exact?.size === 1) targets = [...exact];
+      const native = targets;
+      const added = [...(this.callEvidence?.candidates.get(id) ?? [])].filter((target) => !native?.includes(target)).sort(compareNodeIds);
+      if (added.length > 0) {
+        this.vtaTargets.set(id, added);
+        targets = native === undefined ? added : [...native, ...added].sort(compareNodeIds);
+      }
     }
+    this.settledCalls.set(id, targets);
+    return targets;
+  }
+
+  private vtaCandidateIds(callId: string): readonly string[] | undefined {
+    this.callOut(callId);
+    return this.vtaTargets.get(callId);
+  }
+
+  /** Reverse CALL edges need every call settled, so they are built only for a rule that asks for callers. */
+  private callIn(id: string): readonly string[] {
+    if (this.callInIndex === undefined) {
+      const callIn: Adjacency = new Map();
+      for (const { label, start, count } of this.nodes.blocks) {
+        for (let ord = start; ord < start + count; ord++) {
+          const call = this.nodes.idOf(ord);
+          if (label !== "CALL" && !this.rawCallOut.has(call)) continue;
+          for (const target of this.callOut(call) ?? []) addEdge(callIn, target, call);
+        }
+      }
+      this.callInIndex = callIn;
+    }
+    return this.callInIndex.get(id) ?? [];
+  }
+
+  /** Unresolved imported callees: the CALL itself, or the calls a METHOD owns. */
+  private unresolvedImports(id: string): readonly string[] {
+    const { label } = this.node(id);
+    const calls = label === "CALL" ? [id] : label === "METHOD" ? this.owned.get(id) ?? [] : [];
+    return calls.filter((call) => {
+      this.callOut(call);
+      return this.importMisses.has(call);
+    });
   }
 
   /** VTA targets are traversal candidates, not proof for direct-call facts. */
   private nonVtaCallees(callId: string): readonly string[] | undefined {
-    const targets = this.callOut.get(callId);
+    const targets = this.callOut(callId);
     if (targets === undefined) return undefined;
-    const candidates = this.vtaCandidateIds.get(callId);
+    const candidates = this.vtaTargets.get(callId);
     return candidates === undefined ? targets : targets.filter((id) => !candidates.includes(id));
+  }
+
+  /** CALLs that can be a constructor site; each distinct name is tested once. */
+  private constructorCandidates(): string[] {
+    const rust = this.language === "RUST";
+    const ids = new Set(this.nodes.idsWhere("CALL", "name", (name) => name === "<operator>.new" || (rust && name === "<init>")));
+    const isInit = (name: string): boolean => name.endsWith("::<init>") || name.endsWith(".<init>") || (rust && name.endsWith("::new"));
+    for (const id of this.nodes.idsWhere("CALL", "methodFullName", isInit)) ids.add(id);
+    return [...ids].sort(compareNodeIds);
   }
 
   private constructorCallSites(): ConstructorCalls {
     if (this.constructorCalls !== undefined) return this.constructorCalls;
     const index: ConstructorCalls = { args: new Map(), fields: new Map(), reversedNewCodes: [] };
-    for (const id of this.byLabel.get("CALL") ?? []) {
+    for (const id of this.constructorCandidates()) {
       const call = this.node(id);
       const { name, methodFullName } = call.props;
       if (name === "<operator>.new") {
@@ -725,23 +839,32 @@ export class CpgIndex {
     return [...new Set(defs)].sort(compareNodeIds);
   }
 
-  private factMethodsNamed(methodName: string): readonly string[] {
-    if (this.methodsByName === undefined) {
-      this.methodsByName = new Map();
-      for (const id of this.byLabel.get("METHOD") ?? []) {
-        const method = this.node(id);
-        const name = method.props.name;
-        if (
-          method.props.isExternal !== true &&
-          typeof name === "string" &&
-          name !== ":program" &&
-          name !== "<init>" &&
-          name !== "<clinit>" &&
-          !name.startsWith("<lambda>")
-        ) addEdge(this.methodsByName, name, id);
+  /** Visits the stored `key` of every non-external METHOD in id order without decoding the METHODs. */
+  private eachInternalMethod(key: "name" | "fullName", visit: (value: string, id: string) => void): void {
+    for (const { start, count, columns } of this.nodes.byLabel.get("METHOD") ?? []) {
+      const values = columns.get(key)?.data;
+      const external = columns.get("isExternal")?.data;
+      if (values === undefined) continue;
+      for (let i = 0; i < count; i++) {
+        const value = values[i] ?? NONE;
+        if (value !== NONE && external?.[i] !== 1) visit(this.nodes.string(value), this.nodes.idOf(start + i));
       }
     }
-    return this.methodsByName.get(methodName) ?? [];
+  }
+
+  private internalMethodsNamed(name: string): readonly string[] {
+    if (this.methodsByName === undefined) {
+      const byName: Adjacency = new Map();
+      this.eachInternalMethod("name", (value, id) => addEdge(byName, value, id));
+      this.methodsByName = byName;
+    }
+    return this.methodsByName.get(name) ?? [];
+  }
+
+  private factMethodsNamed(name: string): readonly string[] {
+    return name === ":program" || name === "<init>" || name === "<clinit>" || name.startsWith("<lambda>")
+      ? []
+      : this.internalMethodsNamed(name);
   }
 
   private node(id: string): ExportedNode {
@@ -754,8 +877,8 @@ export class CpgIndex {
     const methodId =
       node.label === "METHOD" || node.label === "FILE" || node.label === "ARTIFACT_BLOCK" ? node.id : node.methodId;
     if (methodId === null || node.lineNumber === null || node.lineNumber < 1) return undefined;
-    const file = this.methodFile.get(methodId);
-    const text = file === undefined ? undefined : this.sources.get(file);
+    const file = this.methodFile(methodId);
+    const text = file === undefined ? undefined : this.source(file);
     if (file === undefined || text === undefined) return undefined;
     const lineStart = node.lineNumber;
     if (lineStart > text.lineStarts.length) return undefined;
@@ -793,8 +916,8 @@ export class CpgIndex {
     const methodId =
       node.label === "METHOD" || node.label === "FILE" || node.label === "ARTIFACT_BLOCK" ? node.id : node.methodId;
     if (methodId === null) return undefined;
-    const file = this.methodFile.get(methodId);
-    const text = file === undefined ? undefined : this.sources.get(file);
+    const file = this.methodFile(methodId);
+    const text = file === undefined ? undefined : this.source(file);
     return file === undefined || text === undefined ? undefined : { file, text };
   }
 
@@ -917,32 +1040,29 @@ export class CpgIndex {
   }
 
   /**
-   * Per file, computed once: exact spans of METHODs, and the line ranges of
+   * Computed once per file: exact spans of METHODs, and the line ranges of
    * METHODs whose exact span cannot be established (kept, not dropped, so a
    * possibly nested owner is never silently ignored).
    */
-  private methodSpansByFile(): MethodSpanIndex {
-    if (this.methodSpans !== undefined) return this.methodSpans;
-    const index: MethodSpanIndex = { exact: new Map(), unresolved: new Map() };
-    const push = <T>(map: Map<string, T[]>, file: string, value: T): void => {
-      const list = map.get(file);
-      if (list === undefined) map.set(file, [value]);
-      else list.push(value);
-    };
-    for (const id of this.byLabel.get("METHOD") ?? []) {
-      const node = this.node(id);
-      const loc = this.ownerSource(node);
-      if (loc === undefined) continue;
-      const span = this.exactSpanOf(node, loc.text);
-      if (span !== undefined) {
-        push(index.exact, loc.file, { id, ...span });
-        continue;
+  private methodSpansOf(file: string): MethodSpans {
+    let spans = this.fileSpans.get(file);
+    if (spans === undefined) {
+      spans = { exact: [], unresolved: [] };
+      for (const ord of this.nodesByFile("METHOD").get(file) ?? []) {
+        const node = this.nodes.node(ord);
+        const loc = this.ownerSource(node);
+        if (loc === undefined) continue;
+        const span = this.exactSpanOf(node, loc.text);
+        if (span !== undefined) {
+          spans.exact.push({ id: node.id, ...span });
+          continue;
+        }
+        const lines = this.sourceOf(node);
+        if (lines !== undefined) spans.unresolved.push({ id: node.id, lineStart: lines.lineStart, lineEnd: lines.lineEnd });
       }
-      const lines = this.sourceOf(node);
-      if (lines !== undefined) push(index.unresolved, loc.file, { id, lineStart: lines.lineStart, lineEnd: lines.lineEnd });
+      this.fileSpans.set(file, spans);
     }
-    this.methodSpans = index;
-    return index;
+    return spans;
   }
 
   /**
@@ -967,7 +1087,7 @@ export class CpgIndex {
     const loc = this.ownerSource(method);
     const outer = loc === undefined ? undefined : this.exactSpanOf(method, loc.text);
     if (loc !== undefined && outer !== undefined) {
-      const inside = (this.methodSpansByFile().exact.get(loc.file) ?? []).filter(
+      const inside = this.methodSpansOf(loc.file).exact.filter(
         (s) => s.id !== method.id && outer.start <= s.start && s.end <= outer.end && s.end - s.start < outer.end - outer.start,
       );
       for (const s of inside) {
@@ -981,7 +1101,7 @@ export class CpgIndex {
     const relations = new Map<string, "nested" | "possible">([...nested].map((id) => [id, "nested"]));
     const lines = this.sourceOf(method);
     if (lines !== undefined) {
-      for (const u of this.methodSpansByFile().unresolved.get(lines.file) ?? []) {
+      for (const u of this.methodSpansOf(lines.file).unresolved) {
         if (u.id === method.id || relations.has(u.id)) continue;
         const overlaps = u.lineStart <= lines.lineEnd && lines.lineStart <= u.lineEnd;
         const encloses =
@@ -1031,288 +1151,181 @@ export class CpgIndex {
     return chars.join("");
   }
 
-  /** Writes METHOD evidence directly to the record in its existing JSON key order. */
-  private writeOwnedEvidence(
-    fields: IndexedFields,
-    node: ExportedNode,
-    owned: readonly ExportedNode[],
-    source: MethodSource | undefined,
-    rpc: RpcState | undefined,
-  ): void {
+  private ownedCall(n: ExportedNode): RpcCallRow<"id"> {
     const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
-    const nested = this.nestedMethodIds(node, owned);
-    fields.ownedSourceCode =
-      source === undefined || nested.some((m) => m.relation === "possible")
+    const candidateIds = this.nonVtaCallees(n.id) ?? [];
+    const otherCandidateIds = candidateIds.filter((id) => this.stubKind(id) !== "externalLeaf");
+    const vtaCandidateIds = this.vtaCandidateIds(n.id);
+    const { receiver, callName, arguments: args, loops, calleeBinding, receiverBinding, bindingCandidateIds, propertyKey } =
+      this.facts.call(n.id);
+    const call = {
+      id: n.id,
+      code: n.code,
+      file: null,
+      lineStart: null,
+      lineEnd: null,
+      methodFullName: str(n.props.methodFullName),
+      dispatchType: str(n.props.dispatchType),
+      candidateIds,
+      externalLeafCandidateCount: candidateIds.length - otherCandidateIds.length,
+      otherCandidateIds,
+      ...(vtaCandidateIds === undefined ? {} : { vtaCandidateIds }),
+      rpcPath: null,
+      receiver,
+      callName,
+      arguments: args,
+      loops,
+      calleeBinding,
+      receiverBinding,
+      bindingCandidateIds,
+      propertyKey,
+    } satisfies CallFacts & Record<string, unknown>;
+    this.writeAnchor(n, call);
+    return call;
+  }
+
+  /** Defines METHOD evidence in its JSON key order; each field is computed when first read. */
+  private defineEvidence(fields: IndexedFields, node: ExportedNode, source: MethodSource | undefined): void {
+    const owned = once(() => (this.owned.get(node.id) ?? []).map((id) => this.node(id)));
+    const ownedBy = (label: string): ExportedNode[] => owned().filter((n) => n.label === label);
+    const nested = once(() => this.nestedMethodIds(node, owned()));
+    const params = once(() => this.facts.methodParams(node.id));
+    defineLazy(fields, "calls", () => ownedBy("CALL").map((n) => {
+      const vtaCandidateIds = this.vtaCandidateIds(n.id);
+      return {
+        nodeId: n.id,
+        name: n.props.name ?? null,
+        methodFullName: n.props.methodFullName ?? null,
+        code: n.code,
+        lineNumber: n.lineNumber,
+        calleeIds: this.nonVtaCallees(n.id) ?? [],
+        ...(vtaCandidateIds === undefined ? {} : { vtaCandidateIds }),
+        rpcPath: null,
+      };
+    }));
+    defineLazy(fields, "controls", () => ownedBy("CONTROL_STRUCTURE").map((n) => ({
+      nodeId: n.id,
+      controlStructureType: n.props.controlStructureType ?? null,
+      code: n.code,
+      lineNumber: n.lineNumber,
+    })));
+    if (source !== undefined) defineLazy(fields, "sourceCode", () => sourceText(source));
+    defineLazy(fields, "ownedSourceCode", () =>
+      source === undefined || nested().some((m) => m.relation === "possible")
         ? null
-        : this.ownedSource(node, source, nested.map((m) => m.id));
-    const decisions = [];
-    const calls = [];
-    const throws = [];
-    const returns = [];
-    for (const n of owned) {
-      if (n.label === "CONTROL_STRUCTURE") {
-        const kind = str(n.props.controlStructureType);
-        const decision = { id: n.id, kind, code: n.code, file: null, lineStart: null, lineEnd: null };
-        this.writeAnchor(n, decision);
-        decisions.push(decision);
-        if (kind === "THROW") throws.push({ line: n.lineNumber, code: n.code });
-      } else if (n.label === "CALL") {
-        const candidateIds = this.nonVtaCallees(n.id) ?? [];
-        const otherCandidateIds = candidateIds.filter((id) => this.stubKind(id) !== "externalLeaf");
-        const rpcPath = rpc === undefined ? null : (this.rpcResolved(rpc, n.id).paths[0] ?? null);
-        const { receiver, callName, arguments: args, loops, calleeBinding, receiverBinding, bindingCandidateIds, propertyKey } =
-          this.facts.call(n.id);
-        const call = {
-          id: n.id,
-          code: n.code,
-          file: null,
-          lineStart: null,
-          lineEnd: null,
-          methodFullName: str(n.props.methodFullName),
-          dispatchType: str(n.props.dispatchType),
-          candidateIds,
-          externalLeafCandidateCount: candidateIds.length - otherCandidateIds.length,
-          otherCandidateIds,
-          ...(this.vtaCandidateIds.has(n.id) ? { vtaCandidateIds: this.vtaCandidateIds.get(n.id) } : {}),
-          rpcPath,
-          receiver,
-          callName,
-          arguments: args,
-          loops,
-          calleeBinding,
-          receiverBinding,
-          bindingCandidateIds,
-          propertyKey,
-        } satisfies CallFacts & Record<string, unknown>;
-        this.writeAnchor(n, call);
-        calls.push(call);
-      } else if (n.label === "RETURN") {
-        returns.push({ line: n.lineNumber, code: n.code });
-      }
-    }
-    fields.ownedDecisions = decisions;
-    fields.ownedCalls = calls;
-    fields.nestedMethods = nested.map(({ id, relation }) => {
+        : this.ownedSource(node, source, nested().map((m) => m.id)));
+    defineLazy(fields, "ownedDecisions", () => ownedBy("CONTROL_STRUCTURE").map((n) => {
+      const type = n.props.controlStructureType;
+      const decision = { id: n.id, kind: typeof type === "string" ? type : null, code: n.code, file: null, lineStart: null, lineEnd: null };
+      this.writeAnchor(n, decision);
+      return decision;
+    }));
+    defineLazy(fields, "ownedCalls", () => ownedBy("CALL").map((n) => this.ownedCall(n)));
+    defineLazy(fields, "nestedMethods", () => nested().map(({ id, relation }) => {
       const method = { nodeId: id, file: null, lineStart: null, lineEnd: null, relation };
       this.writeAnchor(this.node(id), method);
       return method;
+    }));
+    defineLazy(fields, "passedAs", () => this.facts.passedAs(node.id));
+    defineLazy(fields, "catchClauses", () => this.facts.catchClauses(node.id));
+    defineLazy(fields, "throws", () => ownedBy("CONTROL_STRUCTURE")
+      .filter((n) => n.props.controlStructureType === "THROW")
+      .map((n) => ({ line: n.lineNumber, code: n.code })));
+    defineLazy(fields, "returns", () => ownedBy("RETURN").map((n) => ({ line: n.lineNumber, code: n.code })));
+    defineLazy(fields, "causeWalks", () => this.facts.causeWalks(node.id));
+    defineLazy(fields, "paramUses", () => params().paramUses);
+    defineLazy(fields, "constructs", () => params().constructs);
+    defineLazy(fields, "isAsync", () => this.facts.isAsync(node.id));
+    defineLazy(fields, "bodyStatus", () => this.bodyStatus(node));
+    // Distinct non-VTA CALL-edge targets of the calls it owns.
+    defineLazy(fields, "calleeCount", () => {
+      const targets = new Set<string>();
+      for (const n of owned()) for (const target of this.nonVtaCallees(n.id) ?? []) targets.add(target);
+      return targets.size;
     });
-    fields.passedAs = this.facts.passedAs(node.id);
-    fields.catchClauses = this.facts.catchClauses(node.id);
-    fields.throws = throws;
-    fields.returns = returns;
-    fields.causeWalks = this.facts.causeWalks(node.id);
-    const { paramUses, constructs } = this.facts.methodParams(node.id);
-    fields.paramUses = paramUses;
-    fields.constructs = constructs;
-    fields.isAsync = this.facts.isAsync(node.id);
   }
 
   /** `rpc` adds each owned call's first resolved RPC client path as `rpcPath` (null without it). */
   record(id: string, rpcSpec?: TraverseRpcSpec): AnalyzerRecord {
-    const rpc = rpcSpec === undefined ? undefined : this.rpcState(rpcSpec);
-    return this.recordOf(id, rpc);
+    return this.recordOf(this.node(id), rpcSpec === undefined ? undefined : this.rpcState(rpcSpec));
   }
 
-  private recordOf(id: string, rpc: RpcState | undefined): IndexedRecord {
-    const node = this.node(id);
-    return this.materializeRecord(node, this.sourceOf(node), rpc);
+  private recordOf(node: ExportedNode, rpc: RpcState | undefined): IndexedRecord {
+    if (node.label !== "METHOD") return this.materializeRecord(node);
+    let record = this.methodRecords.get(node.id);
+    if (record === undefined) this.methodRecords.set(node.id, record = this.materializeRecord(node));
+    if (rpc === undefined || !this.ownsCall(node.id)) return record;
+    let variant = rpc.records.get(node.id);
+    if (variant === undefined) rpc.records.set(node.id, variant = this.withRpcPaths(record, rpc));
+    return variant;
   }
 
-  private materializeRecord(node: ExportedNode, source: MethodSource | undefined, rpc: RpcState | undefined): IndexedRecord {
+  private ownsCall(methodId: string): boolean {
+    const ord = this.nodes.ordOf(methodId);
+    return (this.nodes.byLabel.get("CALL") ?? []).some((block) => {
+      const [from, to] = this.ownedRange(ord, block);
+      return from < to;
+    });
+  }
+
+  private materializeRecord(node: ExportedNode): IndexedRecord {
+    const source = this.sourceOf(node);
     const fields: IndexedFields = { ...node.props };
     if (node.code !== null) fields.code = node.code;
     if (node.methodId !== null && node.methodId !== node.id) fields.methodId = node.methodId;
     if (node.label === "METHOD") {
-      const owned = (this.owned.get(node.id) ?? []).map((id) => this.node(id));
-      const calls = [];
-      const controls = [];
-      let calleeIds: Set<string> | undefined;
-      for (const child of owned) {
-        const targets = this.nonVtaCallees(child.id);
-        if (targets !== undefined && targets.length > 0) {
-          calleeIds ??= new Set();
-          for (const target of targets) calleeIds.add(target);
-        }
-        if (child.label === "CALL") {
-          calls.push({
-            nodeId: child.id,
-            name: child.props.name ?? null,
-            methodFullName: child.props.methodFullName ?? null,
-            code: child.code,
-            lineNumber: child.lineNumber,
-            calleeIds: targets ?? [],
-            ...(this.vtaCandidateIds.has(child.id) ? { vtaCandidateIds: this.vtaCandidateIds.get(child.id) } : {}),
-            rpcPath: rpc === undefined ? null : (this.rpcResolved(rpc, child.id).paths[0] ?? null),
-          });
-        } else if (child.label === "CONTROL_STRUCTURE") {
-          controls.push({
-            nodeId: child.id,
-            controlStructureType: child.props.controlStructureType ?? null,
-            code: child.code,
-            lineNumber: child.lineNumber,
-          });
-        }
-      }
-      fields.calls = calls;
-      fields.controls = controls;
-      if (source !== undefined) {
-        const starts = source.text.lineStarts;
-        const from = starts[source.lineStart - 1] ?? 0;
-        const next = starts[source.lineEnd];
-        fields.sourceCode = source.text.text.slice(from, next === undefined ? undefined : next - 1);
-      }
-      this.writeOwnedEvidence(fields, node, owned, source, rpc);
-      fields.bodyStatus = this.bodyStatus(node);
-      // Distinct non-VTA CALL-edge targets of the calls it owns.
-      fields.calleeCount = calleeIds?.size ?? 0;
-    } else if (node.label === "FILE" || node.label === "ARTIFACT_BLOCK") {
+      this.defineEvidence(fields, node, source);
+    } else if (isArtifactLabel(node.label)) {
       if (source !== undefined) {
         fields.file = source.file;
         fields.lineStart = source.lineStart;
         fields.lineEnd = source.lineEnd;
-        const starts = source.text.lineStarts;
-        const from = starts[source.lineStart - 1] ?? 0;
-        const next = starts[source.lineEnd];
-        fields.sourceCode = source.text.text.slice(from, next === undefined ? undefined : next - 1);
+        fields.sourceCode = sourceText(source);
       }
       const extra = this.artifactFields?.get(node.id);
       if (extra !== undefined) Object.assign(fields, extra);
+    } else if (node.label === "CALL") {
+      const vtaCandidateIds = this.vtaCandidateIds(node.id);
+      if (vtaCandidateIds !== undefined) fields.vtaCandidateIds = vtaCandidateIds;
     }
-    if (node.label === "CALL" && this.vtaCandidateIds.has(node.id)) fields.vtaCandidateIds = this.vtaCandidateIds.get(node.id);
     const record: IndexedRecord = { nodeId: node.id, label: node.label, fields };
     if (source !== undefined) record.source = { file: source.file, lineStart: source.lineStart, lineEnd: source.lineEnd };
     return record;
   }
 
   private withRpcCallPaths<IdKey extends "nodeId" | "id">(
-    rows: readonly RpcCallRow<IdKey>[] | undefined,
+    rows: readonly RpcCallRow<IdKey>[],
     idKey: IdKey,
-    rpc: RpcState | undefined,
-  ): readonly RpcCallRow<IdKey>[] | undefined {
-    if (rows === undefined) return rows;
+    rpc: RpcState,
+  ): readonly RpcCallRow<IdKey>[] {
     let updated: RpcCallRow<IdKey>[] | undefined;
-    let index = 0;
-    for (const row of rows) {
-      const rowIndex = index++;
-      const rpcPath = rpc === undefined ? null : (this.rpcResolved(rpc, row[idKey]).paths[0] ?? null);
-      if (rpcPath === row.rpcPath) continue;
+    for (const [index, row] of rows.entries()) {
+      const rpcPath = this.rpcResolved(rpc, row[idKey]).paths[0];
+      if (rpcPath === undefined) continue;
       updated ??= rows.slice();
-      updated[rowIndex] = { ...row, rpcPath };
+      updated[index] = { ...row, rpcPath };
     }
     return updated ?? rows;
   }
 
-  private withRpcPaths(records: readonly IndexedRecord[], rpc: RpcState | undefined): readonly IndexedRecord[] {
-    // Share unchanged evidence; replace only the call rows with new paths.
-    let updated: IndexedRecord[] | undefined;
-    let index = 0;
-    for (const record of records) {
-      const recordIndex = index++;
-      if (record.label !== "METHOD") continue;
-      const { fields } = record;
-      const calls = this.withRpcCallPaths(fields.calls, "nodeId", rpc);
-      const ownedCalls = this.withRpcCallPaths(fields.ownedCalls, "id", rpc);
-      if (calls === fields.calls && ownedCalls === fields.ownedCalls) continue;
-      updated ??= records.slice();
-      updated[recordIndex] = { ...record, fields: { ...fields, calls, ownedCalls } };
+  /** The same evidence as `record`, computed at most once for both, with RPC paths on the call rows. */
+  private withRpcPaths(record: IndexedRecord, rpc: RpcState): IndexedRecord {
+    const shared = record.fields;
+    const fields: IndexedFields = {};
+    for (const key of Object.keys(shared)) {
+      if (key === "calls") defineLazy(fields, key, () => this.withRpcCallPaths(shared.calls ?? [], "nodeId", rpc));
+      else if (key === "ownedCalls") defineLazy(fields, key, () => this.withRpcCallPaths(shared.ownedCalls ?? [], "id", rpc));
+      else defineLazy(fields, key, () => shared[key]);
     }
-    return updated ?? records;
+    return { ...record, fields };
   }
 
-  private rememberSelect(key: string | undefined, rpcKey: string, records: IndexedRecord[]): AnalyzerRecord[] {
-    if (key === undefined) return records;
-    this.selectResults.set(key, new Map([[rpcKey, records]]));
-    // Only the records are shared; the caller owns the list.
-    return records.slice();
-  }
-
-  query(op: QueryOp): AnalyzerRecord[] {
+  query(op: QueryOp, hints: SelectHints = {}): AnalyzerRecord[] {
     const labels = new Set(typeof op.label === "string" ? [op.label] : op.label);
     if (op.rpc !== undefined) assertRpcSpec(op.rpc);
     switch (op.op) {
-      case "select": {
-        // Key hints carry per-attempt callbacks and are not reusable selects.
-        const cacheKey = op.keys === undefined ? selectResultKey(labels, op.scope) : undefined;
-        const rpcKey = cacheKey === undefined || op.rpc === undefined ? "" : rpcSpecKey(op.rpc);
-        const variants = cacheKey === undefined ? undefined : this.selectResults.get(cacheKey);
-        const cached = variants?.get(rpcKey);
-        if (cached !== undefined) return cached.slice();
-        const rpc = op.rpc === undefined ? undefined : this.rpcState(op.rpc);
-        if (variants !== undefined) {
-          const previous = variants.values().next().value;
-          if (previous !== undefined) {
-            const records = this.withRpcPaths(previous, rpc);
-            variants.set(rpcKey, records);
-            return records.slice();
-          }
-        }
-        const ids = typeof op.label === "string"
-          ? (this.byLabel.get(op.label) ?? [])
-          : [...labels].flatMap((label) => this.byLabel.get(label) ?? []).sort(compareNodeIds);
-        const scope = op.scope;
-        if (scope === undefined && op.keys === undefined) {
-          return this.rememberSelect(cacheKey, rpcKey, ids.map((id) => this.recordOf(id, rpc)));
-        }
-        let keys = op.keys;
-        const whereFields = new Set<string>();
-        let whereReadsSource = false;
-        for (const field of keys?.where?.paths ?? []) {
-          const [root, name] = field;
-          if (field.length === 1 && (root === "nodeId" || root === "label")) continue;
-          if (field.length === 2 && root === "source" && (name === "file" || name === "lineStart" || name === "lineEnd")) {
-            whereReadsSource = true;
-          } else if (field.length === 2 && root === "fields" && name !== undefined
-            && (name === "methodId" || name === "code" || EXPORTED_PROP_KEYS.some((prop) => prop === name))) {
-            whereFields.add(name);
-          } else {
-            keys = undefined;
-            break;
-          }
-        }
-        // Artifact fields can override raw fields. Ignore the hint rather than
-        // evaluating a different predicate or assigning different ordinals.
-        if ((keys?.field[0] === "fields" || whereFields.size > 0)
-          && (labels.has("FILE") || labels.has("ARTIFACT_BLOCK"))) keys = undefined;
-        if (scope === undefined && keys === undefined) return ids.map((id) => this.recordOf(id, rpc));
-        const out: IndexedRecord[] = [];
-        const needsSource = scope !== undefined || (keys?.where !== undefined && whereReadsSource);
-        let ordinal = 0;
-        for (const id of ids) {
-          const node = this.node(id);
-          const source = needsSource ? this.sourceOf(node) : undefined;
-          if (scope !== undefined && !sourceIntersectsDiff(source, scope.diff, scope.side)) continue;
-          if (keys !== undefined) {
-            const methodId = node.methodId === id ? null : node.methodId;
-            if (keys.where !== undefined) {
-              // Run where even on misses: it can fail, and passing misses count
-              // toward the original output ordinal of any later hit.
-              const fields: Record<string, unknown> = {};
-              for (const name of whereFields) {
-                if (name === "methodId") {
-                  if (methodId !== null) fields.methodId = methodId;
-                } else if (name === "code") {
-                  if (node.code !== null) fields.code = node.code;
-                } else {
-                  const raw = ownValue(node.props, name);
-                  if (raw.found) fields[name] = raw.value;
-                }
-              }
-              const preview: AnalyzerRecord = { nodeId: id, label: node.label, fields };
-              if (source !== undefined) preview.source = { file: source.file, lineStart: source.lineStart, lineEnd: source.lineEnd };
-              if (!keys.where.test(preview)) continue;
-            }
-            const index = ordinal++;
-            const key = keys.field[0] === "nodeId" ? id : keys.field[0] === "label" ? node.label : methodId;
-            // JSON.stringify is canonical for these string keys. Missing keys
-            // must reach the unchanged join so it can report the error.
-            if (key !== null && !keys.values.has(JSON.stringify(key))) continue;
-            keys.recordOrdinal(index);
-          }
-          out.push(this.materializeRecord(node, needsSource ? source : this.sourceOf(node), rpc));
-        }
-        return this.rememberSelect(cacheKey, rpcKey, out);
-      }
+      case "select":
+        return this.select(op, labels, hints);
       case "enclosing": {
         const out: AnalyzerRecord[] = [];
         for (const root of op.roots ?? []) {
@@ -1324,6 +1337,170 @@ export class CpgIndex {
       default:
         throw new ProviderError("unsupported", `query op ${JSON.stringify(op.op)} is not supported by the Joern provider`);
     }
+  }
+
+  private select({ scope, files, ...op }: QueryOp, labels: ReadonlySet<string>, { where, keys, recordOrdinal }: SelectHints): IndexedRecord[] {
+    const g = this.nodes;
+    const rpc = op.rpc === undefined ? undefined : this.rpcState(op.rpc);
+    const out: IndexedRecord[] = [];
+    const emit = (node: ExportedNode, ordinal: number): void => {
+      recordOrdinal?.(ordinal);
+      out.push(this.recordOf(node, rpc));
+    };
+    const paths = files ?? (scope === undefined ? undefined : diffSidePaths(scope.diff, scope.side));
+    const storedOnly = where !== undefined && readsStoredOnly(where);
+    const wanted = keys === undefined || keys.field[0] === "label" ? [] : this.keyOrdinals(keys.values);
+    const wantedNodes = keys?.field[0] === "nodeId" ? new Set(wanted) : undefined;
+    const wantedOwners = keys?.field[0] === "fields" ? new Set(wanted) : undefined;
+    const lastWanted = wantedNodes === undefined ? Number.POSITIVE_INFINITY : wanted.at(-1) ?? -1;
+    let ordinal = 0;
+    // Blocks and ordinals follow id order.
+    for (const block of g.blocks) {
+      if (!labels.has(block.label)) continue;
+      const ords = paths === undefined ? undefined : this.ordinalsInFiles(block, paths);
+      if (ords === undefined && where === undefined && wantedNodes !== undefined) {
+        for (const ord of wanted) {
+          if (ord >= block.start && ord < block.start + block.count) emit(g.node(ord), ordinal + ord - block.start);
+        }
+        ordinal += block.count;
+        continue;
+      }
+      const artifact = isArtifactLabel(block.label);
+      const verdictOf = where === undefined || artifact ? undefined : this.columnVerdicts(where, block);
+      const total = ords?.length ?? block.count;
+      for (let i = 0; i < total; i++) {
+        const ord = ords === undefined ? block.start + i : ords[i] ?? 0;
+        const verdict = where === undefined ? "accepted" : verdictOf?.(ord) ?? "unknown";
+        if (verdict === "rejected") continue;
+        // Past the last wanted node only an error of `where` still matters.
+        if (ord > lastWanted && verdict !== "unknown") continue;
+        if (files !== undefined && !sourceInDiffFiles(this.sourceOf(g.node(ord)), files)) continue;
+        if (scope !== undefined && !sourceIntersectsDiff(this.sourceOf(g.node(ord)), scope.diff, scope.side)) continue;
+        if (where !== undefined && verdict !== "accepted") {
+          // Runs on key misses too: it can fail, and they count toward later ordinals.
+          const node = g.node(ord);
+          const accepted = where.test(storedOnly && !artifact ? this.preview(node, where) : this.recordOf(node, rpc));
+          if (!accepted) continue;
+        }
+        const index = ordinal++;
+        if (keys !== undefined) {
+          const owner = g.owner[ord] ?? -1;
+          // A missing methodId must reach the join, which reports it.
+          const hit = wantedNodes?.has(ord) ?? (wantedOwners === undefined
+            ? keys.values.has(JSON.stringify(block.label))
+            : owner < 0 || owner === ord || wantedOwners.has(owner));
+          if (!hit) continue;
+        }
+        emit(g.node(ord), index);
+      }
+    }
+    return out;
+  }
+
+  /** Ordinals of the node ids among canonical JSON keys, ascending. */
+  private keyOrdinals(values: ReadonlySet<string>): number[] {
+    const ords: number[] = [];
+    for (const key of values) {
+      const id: unknown = JSON.parse(key);
+      const ord = typeof id === "string" ? this.nodes.ordOf(id) : -1;
+      if (ord >= 0) ords.push(ord);
+    }
+    return ords.sort((a, b) => a - b);
+  }
+
+  /** Ordinals of the `block` nodes located in `paths`, ascending. */
+  private ordinalsInFiles(block: LabelBlock, paths: ReadonlySet<string>): number[] {
+    const direct = block.label === "METHOD" || isArtifactLabel(block.label);
+    const ords: number[] = [];
+    for (const [file, located] of this.nodesByFile(direct ? block.label : "METHOD")) {
+      if (!paths.has(normalizePath(file))) continue;
+      for (const ord of located) {
+        if (direct) {
+          if (ord >= block.start && ord < block.start + block.count) ords.push(ord);
+          continue;
+        }
+        const [from, to] = this.ownedRange(ord, block);
+        for (let i = from; i < to; i++) ords.push(this.ownedRows.targets[i] ?? 0);
+      }
+    }
+    return ords.sort((a, b) => a - b);
+  }
+
+  /** Judges `where` by its conjuncts over one stored column, which have one answer per distinct value. */
+  private columnVerdicts(where: SelectWhere, block: LabelBlock): (ord: number) => WhereVerdict {
+    const columns: Array<{ data: Int32Array | undefined; answers: Map<number, boolean | undefined>; test: (stored: number) => boolean | undefined }> = [];
+    const lines = block.columns.get("lineNumber")?.data;
+    let listed = 0;
+    let decidable = true;
+    for (const { path, total, test } of where.conjuncts) {
+      const [root, name] = path;
+      if (root === "fields" && name !== undefined && isStoredKey(name)) {
+        const column = block.columns.get(name);
+        columns.push({
+          data: column?.data,
+          answers: new Map(),
+          test: (stored) => {
+            const fields: Record<string, unknown> = {};
+            if (column !== undefined && stored !== NONE) {
+              fields[name] = column.type === "str" ? this.nodes.string(stored) : column.type === "bool" ? stored === 1 : stored;
+            }
+            return test({ nodeId: "", label: block.label, fields });
+          },
+        });
+      } else if (total && root === "source" && block.label === "METHOD") {
+        // Only reading the file can fail, so read each one once, for METHODs whose `source` needs it.
+        decidable = false;
+        columns.push({
+          data: block.columns.get("filename")?.data.map((name, i) => ((lines?.[i] ?? NONE) < 1 ? NONE : name)),
+          answers: new Map(),
+          test: (name) => {
+            const rel = name === NONE ? undefined : this.resolveFile(this.nodes.string(name));
+            if (rel !== undefined && this.files.has(rel)) this.source(rel);
+            return true;
+          },
+        });
+      } else if (total && isStoredPath(path)) {
+        decidable = false;
+      } else {
+        break;
+      }
+      listed++;
+    }
+    const complete = where.exhaustive && listed === where.conjuncts.length;
+    const passed: WhereVerdict = !complete ? "unknown" : decidable ? "accepted" : "undecided";
+    return (ord) => {
+      for (const { data, answers, test } of columns) {
+        const stored = data?.[ord - block.start] ?? NONE;
+        let answer = answers.get(stored);
+        if (answer === undefined && !answers.has(stored)) answers.set(stored, answer = test(stored));
+        // The whole predicate must run and report its own error.
+        if (answer === undefined) return "unknown";
+        if (!answer) return "rejected";
+      }
+      return passed;
+    };
+  }
+
+  /** Record holding only the stored data `where` reads. */
+  private preview(node: ExportedNode, where: SelectWhere): AnalyzerRecord {
+    const fields: Record<string, unknown> = {};
+    let readsSource = false;
+    for (const [root, name] of where.paths ?? []) {
+      if (root === "source") readsSource = true;
+      if (root !== "fields" || name === undefined) continue;
+      if (name === "methodId") {
+        if (node.methodId !== null && node.methodId !== node.id) fields.methodId = node.methodId;
+      } else if (name === "code") {
+        if (node.code !== null) fields.code = node.code;
+      } else {
+        const stored = ownValue(node.props, name);
+        if (stored.found) fields[name] = stored.value;
+      }
+    }
+    const preview: AnalyzerRecord = { nodeId: node.id, label: node.label, fields };
+    const source = readsSource ? this.sourceOf(node) : undefined;
+    if (source !== undefined) preview.source = { file: source.file, lineStart: source.lineStart, lineEnd: source.lineEnd };
+    return preview;
   }
 
   /** Nearest proper AST ancestor carrying one of `labels` (level-order over actual AST parents). */
@@ -1376,10 +1553,10 @@ export class CpgIndex {
   /** METHOD: targets of CALL edges from CALL nodes it owns; CALL: its own CALL edge targets. */
   private callees(id: string): readonly string[] {
     const node = this.node(id);
-    if (node.label === "CALL") return this.callOut.get(id) ?? [];
+    if (node.label === "CALL") return this.callOut(id) ?? [];
     if (node.label !== "METHOD") return [];
     const targets = new Set<string>();
-    for (const owned of this.owned.get(id) ?? []) for (const t of this.callOut.get(owned) ?? []) targets.add(t);
+    for (const owned of this.owned.get(id) ?? []) for (const t of this.callOut(owned) ?? []) targets.add(t);
     return [...targets].sort(compareNodeIds);
   }
 
@@ -1387,7 +1564,7 @@ export class CpgIndex {
   private callers(id: string): readonly string[] {
     if (this.node(id).label !== "METHOD") return [];
     const owners = new Set<string>();
-    for (const call of this.callIn.get(id) ?? []) {
+    for (const call of this.callIn(id)) {
       const owner = this.node(call).methodId;
       if (owner !== null) owners.add(owner);
     }
@@ -1396,13 +1573,13 @@ export class CpgIndex {
 
   /** An aggregated METHOD hop is a candidate only when no exact CALL witnesses it. */
   private vtaHop(from: string, to: string, relation: TraverseSpec["relation"]): boolean {
-    if (this.vtaCandidateIds.size === 0 || (relation !== "callee" && relation !== "caller")) return false;
+    if (this.callEvidence === undefined || this.callEvidence.candidates.size === 0 || (relation !== "callee" && relation !== "caller")) return false;
     const [source, target] = relation === "callee" ? [from, to] : [to, from];
-    if (this.node(source).label === "CALL") return this.vtaCandidateIds.get(source)?.includes(target) === true;
+    if (this.node(source).label === "CALL") return this.vtaCandidateIds(source)?.includes(target) === true;
     let possible = false;
-    for (const call of this.callIn.get(target) ?? []) {
+    for (const call of this.callIn(target)) {
       if (this.node(call).methodId !== source) continue;
-      if (this.vtaCandidateIds.get(call)?.includes(target) !== true) return false;
+      if (this.vtaCandidateIds(call)?.includes(target) !== true) return false;
       possible = true;
     }
     return possible;
@@ -1440,7 +1617,7 @@ export class CpgIndex {
         resolved: new Map(),
         routerMaps: new Map(),
         routerCalls: undefined,
-        methodsByName: new Map(),
+        records: new Map(),
         methodReturns: new Map(),
       };
       this.rpcStates.set(key, state);
@@ -1449,10 +1626,15 @@ export class CpgIndex {
   }
 
   /** AST children sorted by `order`. */
-  private astChildren(id: string): string[] {
-    return (this.astOut.get(id) ?? [])
-      .slice()
-      .sort((a, b) => (this.nodes.get(a)?.order ?? 0) - (this.nodes.get(b)?.order ?? 0) || compareNodeIds(a, b));
+  private astChildren(id: string): readonly string[] {
+    let children = this.childrenByOrder.get(id);
+    if (children === undefined) {
+      const order = (child: string): number => this.nodes.get(child)?.order ?? 0;
+      children = this.astOut.get(id) ?? [];
+      if (children.length > 1) children = children.toSorted((a, b) => order(a) - order(b) || compareNodeIds(a, b));
+      this.childrenByOrder.set(id, children);
+    }
+    return children;
   }
 
   /**
@@ -1460,17 +1642,22 @@ export class CpgIndex {
    * with `argumentIndex >= 1`, plus children carrying no `argumentIndex` (BLOCK,
    * METHOD_REF, LITERAL) whose `order` exceeds the receiver's.
    */
-  private argIds(callId: string): string[] {
-    const children = this.astChildren(callId);
-    let receiverOrder = Number.NEGATIVE_INFINITY;
-    for (const id of children) {
-      const idx = this.node(id).props.argumentIndex;
-      if (typeof idx === "number" && idx <= 0) receiverOrder = Math.max(receiverOrder, this.node(id).order);
+  private argIds(callId: string): readonly string[] {
+    let args = this.callArguments.get(callId);
+    if (args === undefined) {
+      const children = this.astChildren(callId);
+      let receiverOrder = Number.NEGATIVE_INFINITY;
+      for (const id of children) {
+        const idx = this.node(id).props.argumentIndex;
+        if (typeof idx === "number" && idx <= 0) receiverOrder = Math.max(receiverOrder, this.node(id).order);
+      }
+      args = children.filter((id) => {
+        const idx = this.node(id).props.argumentIndex;
+        return typeof idx === "number" ? idx >= 1 : this.node(id).order > receiverOrder;
+      });
+      this.callArguments.set(callId, args);
     }
-    return children.filter((id) => {
-      const idx = this.node(id).props.argumentIndex;
-      return typeof idx === "number" ? idx >= 1 : this.node(id).order > receiverOrder;
-    });
+    return args;
   }
 
   /**
@@ -1578,11 +1765,16 @@ export class CpgIndex {
           const [lhsId, rhsId] = this.argIds(parentId);
           if (lhsId === id && rhsId !== undefined && !out.includes(rhsId)) out.push(rhsId);
         }
-        for (const edge of this.rdInVars.get(id) ?? []) {
-          if (edge.variable !== name || seen.has(edge.src)) continue;
-          seen.add(edge.src);
-          if (this.nodes.get(edge.src)?.label === "IDENTIFIER") next.push(edge.src);
-          else out.push(edge.src);
+        const { offsets, targets, variables } = this.rdInVars;
+        const ord = this.nodes.ordOf(id);
+        for (let i = offsets[ord] ?? 0; i < (offsets[ord + 1] ?? 0); i++) {
+          const variable = variables?.[i] ?? NONE;
+          if (variable === NONE || this.nodes.string(variable) !== name) continue;
+          const src = this.nodes.idOf(targets[i] ?? -1);
+          if (seen.has(src)) continue;
+          seen.add(src);
+          if (this.nodes.get(src)?.label === "IDENTIFIER") next.push(src);
+          else out.push(src);
         }
       }
       queue = next;
@@ -1594,13 +1786,11 @@ export class CpgIndex {
   /** Non-external METHOD with this fullName (first by id when repeated), lazily indexed. */
   private methodIdByFullName(fullName: string): string | undefined {
     if (this.methodsByFullName === undefined) {
-      this.methodsByFullName = new Map();
-      for (const id of this.byLabel.get("METHOD") ?? []) {
-        const m = this.node(id);
-        if (m.props.isExternal !== true && typeof m.props.fullName === "string" && !this.methodsByFullName.has(m.props.fullName)) {
-          this.methodsByFullName.set(m.props.fullName, id);
-        }
-      }
+      const byFullName = new Map<string, string>();
+      this.eachInternalMethod("fullName", (value, id) => {
+        if (!byFullName.has(value)) byFullName.set(value, id);
+      });
+      this.methodsByFullName = byFullName;
     }
     return this.methodsByFullName.get(fullName);
   }
@@ -1608,15 +1798,12 @@ export class CpgIndex {
   /** Non-external METHODs whose fullName ends in `:<className>:<methodName>`, `::<Type>::<method>`, or `.<Type>.<method>`, id-sorted. */
   private classMemberMethods(className: string, methodName: string): readonly string[] {
     if (this.methodsByClassMember === undefined) {
-      this.methodsByClassMember = new Map();
-      for (const id of this.byLabel.get("METHOD") ?? []) {
-        const m = this.node(id);
-        const fullName = m.props.fullName;
-        if (m.props.isExternal === true || typeof fullName !== "string") continue;
-        const pair = extractClassMemberPair(fullName, this.language);
-        if (pair === undefined) continue;
-        addEdge(this.methodsByClassMember, `${pair.className}:${pair.methodName}`, id);
-      }
+      const byMember: Adjacency = new Map();
+      this.eachInternalMethod("fullName", (value, id) => {
+        const pair = extractClassMemberPair(value, this.language);
+        if (pair !== undefined) addEdge(byMember, `${pair.className}:${pair.methodName}`, id);
+      });
+      this.methodsByClassMember = byMember;
     }
     return this.methodsByClassMember.get(`${className}:${methodName}`) ?? [];
   }
@@ -1677,7 +1864,7 @@ export class CpgIndex {
         const own = loc === undefined ? undefined : this.exactSpanOf(method, loc.text);
         if (loc !== undefined && own !== undefined) {
           let best: { id: string; size: number } | undefined;
-          for (const span of this.methodSpansByFile().exact.get(loc.file) ?? []) {
+          for (const span of this.methodSpansOf(loc.file).exact) {
             if (seen.has(span.id) || !(span.start <= own.start && own.end <= span.end)) continue;
             const size = span.end - span.start;
             if (size > own.end - own.start && (best === undefined || size < best.size)) best = { id: span.id, size };
@@ -1708,25 +1895,13 @@ export class CpgIndex {
     );
   }
 
-  /** Non-external METHODs by name, lazily indexed on first use. */
-  private methodsNamed(state: RpcState, name: string): string[] {
-    let methods = state.methodsByName.get(name);
-    if (methods === undefined) {
-      methods = (this.byLabel.get("METHOD") ?? []).filter(
-        (id) => this.node(id).props.name === name && this.node(id).props.isExternal !== true,
-      );
-      state.methodsByName.set(name, methods);
-    }
-    return methods;
-  }
-
   /**
    * Definition-site METHOD candidates for a call: non-external CALL-edge
    * targets first, else non-external METHODs named like the call — narrowed by
    * the call's `methodFullName` module (`file:name`) when it names a file,
    * falling back to name-only candidates when the hint selects nothing.
    */
-  private calleeMethods(state: RpcState, callId: string): string[] {
+  private calleeMethods(callId: string): readonly string[] {
     const direct = (this.nonVtaCallees(callId) ?? []).filter(
       (id) => this.nodes.get(id)?.label === "METHOD" && this.nodes.get(id)?.props.isExternal !== true,
     );
@@ -1734,7 +1909,7 @@ export class CpgIndex {
     const call = this.node(callId);
     const name = call.props.name;
     if (typeof name !== "string") return [];
-    const named = this.methodsNamed(state, name);
+    const named = this.internalMethodsNamed(name);
     const mfn = call.props.methodFullName;
     if (typeof mfn === "string" && !mfn.startsWith("<") && !mfn.includes("::")) {
       const colon = mfn.indexOf(":");
@@ -1773,10 +1948,7 @@ export class CpgIndex {
   private routerFactoryCalls(state: RpcState): string[] {
     if (state.routerCalls === undefined) {
       const names = new Set(state.spec.routerFactories);
-      state.routerCalls = (this.byLabel.get("CALL") ?? []).filter((id) => {
-        const name = this.node(id).props.name;
-        return typeof name === "string" && names.has(name);
-      });
+      state.routerCalls = this.nodes.idsWhere("CALL", "name", (name) => names.has(name));
     }
     return state.routerCalls;
   }
@@ -1996,7 +2168,7 @@ export class CpgIndex {
         }
         break;
       case "CALL":
-        for (const id of this.calleeMethods(state, exprId)) out.add(id);
+        for (const id of this.calleeMethods(exprId)) out.add(id);
         break;
       default:
         break;
@@ -2046,7 +2218,7 @@ export class CpgIndex {
           }
           break;
         }
-        for (const methodId of this.calleeMethods(state, exprId)) {
+        for (const methodId of this.calleeMethods(exprId)) {
           if (seen.has(methodId)) continue;
           seen.add(methodId);
           for (const retId of this.methodReturns(state, methodId)) {
@@ -2132,17 +2304,9 @@ export class CpgIndex {
    * traversal options and to split `ownedCalls` candidateIds.
    */
   private stubKind(id: string): StubKind | undefined {
-    const node = this.nodes.get(id);
-    if (node === undefined || node.label !== "METHOD" || node.props.isExternal !== true) return undefined;
-    const cached = this.externalStubKinds.get(id);
-    if (cached !== undefined) return cached ?? undefined;
-    let kind: StubKind | null = null;
-    if (this.bodyStatus(node) === "absent" && !(this.owned.get(id) ?? []).some((owned) => this.callOut.has(owned))) {
-      const fullName = node.props.fullName;
-      kind = typeof fullName === "string" && fullName.startsWith("<operator>.") ? "intrinsic" : "externalLeaf";
-    }
-    this.externalStubKinds.set(id, kind);
-    return kind ?? undefined;
+    if (!this.isAbsentStub(id)) return undefined;
+    const fullName = this.node(id).props.fullName;
+    return typeof fullName === "string" && fullName.startsWith("<operator>.") ? "intrinsic" : "externalLeaf";
   }
 
   /** Receiver-binding candidates of a CALL, or of every CALL a METHOD owns. */
@@ -2231,7 +2395,7 @@ export class CpgIndex {
       const unexplored: TraverseUnexplored[] = [];
       // RPC client calls with no proven server handler: recorded once per (from, call, path), never dropped.
       const rpcMisses = new Set<string>();
-      const recordImportMisses = spec.relation === "callee" && this.unresolvedImports.size > 0;
+      const recordImportMisses = spec.relation === "callee" && this.importResolver !== undefined;
       let importMisses = false;
       let levelDepth = 1;
       const next =
@@ -2240,10 +2404,7 @@ export class CpgIndex {
           : (id: string): readonly string[] => {
               const base = baseNext(id);
               if (recordImportMisses) {
-                const node = this.node(id);
-                const owner = node.label === "CALL" ? node.methodId : node.label === "METHOD" ? id : null;
-                for (const callId of owner === null ? [] : this.unresolvedImports.get(owner) ?? []) {
-                  if (node.label === "CALL" && callId !== id) continue;
+                for (const callId of this.unresolvedImports(id)) {
                   importMisses = true;
                   unexplored.push({ reason: "unresolvedImport", fromNodeId: id, nodeId: callId, depth: levelDepth });
                 }

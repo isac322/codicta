@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ProviderError } from "../src/spec/errors";
 import { extractArtifactBlocks } from "../src/providers/analyzer/artifact-index";
-import { EDGE_KINDS, parseCpgExportStream } from "../src/providers/analyzer/export-schema";
+import type { ColumnarCpg } from "../src/providers/analyzer/columns";
+import { EXPORTED_PROPS, type ExportedEdge, type ExportedNode, type ExportedPropKey } from "../src/providers/analyzer/export-schema";
 import { CpgIndex, normalizeSourcePath } from "../src/providers/analyzer/graph-index";
 import { evaluateOperand } from "../src/operand";
 import { isPlainObject } from "../src/operand/json";
@@ -14,6 +15,7 @@ import { parseJoernBuildOptions } from "../src/spec/analyzer-options";
 import { parseNodeConfig } from "../src/spec/catalog";
 import type { ValidationError } from "../src/spec/errors";
 import type { AnalyzerRecord, TraverseRpcSpec } from "../src/spec/types";
+import { columnsOf } from "./helpers/columns";
 
 const FILE = "src/a.ts";
 const TEXT = ["function outer(x) {", "  if (x) {", "    inner(x);", "  }", "}", "function inner(y) { return y; }", ""].join("\n");
@@ -21,13 +23,38 @@ const IF_START = TEXT.indexOf("if (x)");
 const IF_END = TEXT.indexOf("  }\n}") + 3;
 const OVERLAYS = { dataFlow: "dataflowOss", controlFlow: "controlflow", callGraph: "callgraph" };
 
-function node(id: string, label: string, methodId: string | null, lineNumber: number | null, extra: Record<string, unknown> = {}) {
-  return { id, label, methodId, code: `${label}#${id}`, order: 1, lineNumber, columnNumber: null, offset: null, offsetEnd: null, ...extra };
+function isPropKey(key: string): key is ExportedPropKey {
+  return Object.hasOwn(EXPORTED_PROPS, key);
 }
 
-function fixture(overrides: { overlays?: string[]; reachingDef?: unknown[]; cdg?: unknown[] } = {}) {
+/** `extra` holds base fields and properties side by side; null means absent. */
+function node(id: string, label: string, methodId: string | null, line: number | null, extra: Record<string, unknown> = {}): ExportedNode {
+  const { code = `${label}#${id}`, order = 1, lineNumber = line, columnNumber, offset, offsetEnd, ...rest } = extra;
+  const int = (value: unknown): number | null => (typeof value === "number" ? value : null);
+  const props: ExportedNode["props"] = {};
+  for (const [key, value] of Object.entries(rest)) {
+    if (value === null || value === undefined) continue;
+    if (!isPropKey(key) || (typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean")) {
+      throw new Error(`fixture node ${id} has an unknown property ${key}`);
+    }
+    props[key] = value;
+  }
   return {
-    schemaVersion: 1,
+    id,
+    label,
+    methodId,
+    code: typeof code === "string" ? code : null,
+    order: int(order) ?? 0,
+    lineNumber: int(lineNumber),
+    columnNumber: int(columnNumber),
+    offset: int(offset),
+    offsetEnd: int(offsetEnd),
+    props,
+  };
+}
+
+function fixture(overrides: { overlays?: string[]; reachingDef?: ReachingDef[]; cdg?: string[][] } = {}): FixtureExport {
+  return {
     overlays: overrides.overlays ?? Object.values(OVERLAYS),
     overlayNames: OVERLAYS,
     nodes: [
@@ -48,44 +75,37 @@ function fixture(overrides: { overlays?: string[]; reachingDef?: unknown[]; cdg?
       ref: [],
       reachingDef: overrides.reachingDef ?? [["11", "14", "y"], ["14", "15", null], ["11", "13", null], ["13", "15", null]],
     },
-    droppedEdges: { AST: 0, CALL: 0, CDG: 0, REF: 0, REACHING_DEF: 0 },
   };
 }
 
-/** Fields the NDJSON serializer needs; optional members are dropped from the header/footer lines. */
+type ReachingDef = readonly (string | null)[];
+
 interface FixtureExport {
-  schemaVersion: number;
-  overlays?: string[];
-  overlayNames: Record<string, string>;
-  nodes?: unknown[];
-  edges?: Record<string, unknown[]>;
-  droppedEdges?: Record<string, number>;
+  overlays: string[];
+  overlayNames: typeof OVERLAYS;
+  nodes: ExportedNode[];
+  edges: { ast: string[][]; call: string[][]; cdg: string[][]; ref: string[][]; reachingDef: readonly ReachingDef[] };
 }
 
-/** Serializes a fixture object into the exporter's NDJSON record protocol. */
-function ndjson(raw: FixtureExport): string[] {
-  const lines = [
-    JSON.stringify({
-      record: "header",
-      schemaVersion: raw.schemaVersion,
-      overlays: raw.overlays,
-      overlayNames: raw.overlayNames,
-    }),
-    ...(raw.nodes ?? []).map((n) => JSON.stringify({ record: "node", node: n })),
-  ];
-  const counts: Record<string, number> = { nodes: raw.nodes?.length ?? 0 };
-  for (const [kind, key] of Object.entries(EDGE_KINDS)) {
-    const edges = raw.edges?.[key] ?? [];
-    counts[kind] = edges.length;
-    for (const edge of edges) lines.push(JSON.stringify({ record: "edge", kind, edge }));
-  }
-  lines.push(JSON.stringify({ record: "footer", counts, droppedEdges: raw.droppedEdges }));
-  return lines;
+function columns({ overlays, overlayNames, nodes, edges }: FixtureExport): ColumnarCpg {
+  const pairs = (list: readonly string[][]): ExportedEdge[] => list.map(([src = "", dst = ""]) => [src, dst]);
+  return columnsOf({
+    overlays,
+    overlayNames,
+    nodes,
+    edges: {
+      ast: pairs(edges.ast),
+      call: pairs(edges.call),
+      cdg: pairs(edges.cdg),
+      ref: pairs(edges.ref),
+      reachingDef: edges.reachingDef.map(([src, dst, variable]) => ({ src: src ?? "", dst: dst ?? "", variable: variable ?? null })),
+    },
+  });
 }
 
 async function index(raw: FixtureExport = fixture()): Promise<CpgIndex> {
   return new CpgIndex({
-    export: await parseCpgExportStream(ndjson(raw)),
+    columns: columns(raw),
     files: new Map([[FILE, TEXT]]),
     resolveFile: (filename) => normalizeSourcePath(filename, "/repo", ["/repo"]),
   });
@@ -101,102 +121,25 @@ function providerError(fn: () => unknown): ProviderError {
   throw new Error("expected ProviderError");
 }
 
-async function providerErrorAsync(fn: () => Promise<unknown>): Promise<ProviderError> {
-  try {
-    await fn();
-  } catch (error) {
-    if (error instanceof ProviderError) return error;
-    throw error;
-  }
-  throw new Error("expected ProviderError");
-}
-
-/** Reads the `kind` member of an NDJSON record line for sorting; non-record lines get "". */
-function recordKind(line: string): string {
-  const parsed: unknown = JSON.parse(line);
-  if (typeof parsed === "object" && parsed !== null && "kind" in parsed && typeof parsed.kind === "string") {
-    return parsed.kind;
-  }
-  return "";
-}
-
 const isDecisionRef = (value: unknown): value is { id: unknown } => typeof value === "object" && value !== null && "id" in value;
 
 const isNestedMethodRef = (value: unknown): value is { nodeId: unknown; relation: unknown } =>
   typeof value === "object" && value !== null && "nodeId" in value && "relation" in value;
 
-describe("Joern export validation", () => {
-  test("rejects edges whose endpoints are not exported nodes", async () => {
+describe("exported graph", () => {
+  test("rejects edges whose endpoints are not exported nodes", () => {
     const raw = fixture();
     raw.edges.ast.push(["9", "999"]);
-    const error = await providerErrorAsync(() => parseCpgExportStream(ndjson(raw)));
-    expect(error.kind).toBe("provider");
-    expect(error.message).toContain("$.edges.ast[5]");
+    expect(providerError(() => columns(raw)).kind).toBe("provider");
   });
 
-  test("rejects methodId that does not reference a METHOD", async () => {
+  test("rejects methodId that does not reference a METHOD", () => {
     const raw = fixture();
     raw.nodes.push(node("30", "CALL", "12", 1));
-    const error = await providerErrorAsync(() => parseCpgExportStream(ndjson(raw)));
-    expect(error.message).toContain("$.nodes[8].methodId");
+    expect(providerError(() => columns(raw)).kind).toBe("provider");
   });
 
-  test("rejects missing fields and wrong schema version", async () => {
-    expect((await providerErrorAsync(() => parseCpgExportStream(ndjson({ ...fixture(), schemaVersion: 2 })))).kind).toBe(
-      "provider",
-    );
-    const { overlays: _omitted, ...rest } = fixture();
-    expect((await providerErrorAsync(() => parseCpgExportStream(ndjson(rest)))).message).toContain("$.overlays");
-  });
-});
-
-describe("Joern export stream", () => {
-  test("assembles header, nodes, edges and footer into the export", async () => {
-    const parsed = await parseCpgExportStream(ndjson(fixture()));
-    expect(parsed.overlays).toEqual(Object.values(OVERLAYS));
-    expect(parsed.overlayNames).toEqual(OVERLAYS);
-    expect(parsed.nodes.map((n) => n.id)).toEqual(["9", "12", "13", "14", "15", "10", "11", "20"]);
-    expect(parsed.nodes[0]?.props).toEqual({
-      name: "outer",
-      fullName: "a.ts::outer",
-      filename: FILE,
-      isExternal: false,
-      lineNumberEnd: 5,
-    });
-    expect(parsed.edges).toEqual({
-      ast: [["9", "12"], ["12", "13"], ["13", "14"], ["14", "15"], ["10", "11"]],
-      call: [["14", "10"]],
-      cdg: [["13", "14"]],
-      ref: [],
-      reachingDef: [
-        { src: "11", dst: "14", variable: "y" },
-        { src: "14", dst: "15", variable: null },
-        { src: "11", dst: "13", variable: null },
-        { src: "13", dst: "15", variable: null },
-      ],
-    });
-    expect(parsed.droppedEdges).toEqual({ AST: 0, CALL: 0, CDG: 0, REF: 0, REACHING_DEF: 0 });
-  });
-
-  test("routes edges by kind regardless of record order", async () => {
-    const lines = ndjson(fixture());
-    const footer = lines.pop() ?? "";
-    const edgeLines = lines.splice(1 + fixture().nodes.length);
-    edgeLines.sort((a, b) => recordKind(b).localeCompare(recordKind(a)));
-    lines.push(...edgeLines, footer);
-    const streamed = await parseCpgExportStream(lines);
-    expect(streamed.edges.call).toEqual([["14", "10"]]);
-    expect(streamed.edges.cdg).toEqual([["13", "14"]]);
-    expect(streamed.edges.ast).toEqual([["9", "12"], ["12", "13"], ["13", "14"], ["14", "15"], ["10", "11"]]);
-    expect(streamed.edges.reachingDef.map((e) => [e.src, e.dst, e.variable])).toEqual([
-      ["11", "14", "y"],
-      ["14", "15", null],
-      ["11", "13", null],
-      ["13", "15", null],
-    ]);
-  });
-
-  test("keeps real nodes and edges usable through the stream", async () => {
+  test("keeps real nodes and edges usable", async () => {
     const g = await index();
     const [outer] = g.query({ op: "select", label: "METHOD" });
     expect(outer?.fields.sourceCode).toBe(TEXT.split("\n").slice(0, 5).join("\n"));
@@ -213,42 +156,6 @@ describe("Joern export stream", () => {
     ]);
   });
 
-  test("rejects a truncated stream and footer count mismatches", async () => {
-    const lines = ndjson(fixture());
-    const truncated = await providerErrorAsync(() => parseCpgExportStream(lines.slice(0, -1)));
-    expect(truncated.message).toContain("footer");
-
-    const footerJson: unknown = JSON.parse(lines[lines.length - 1] ?? "{}");
-    if (typeof footerJson !== "object" || footerJson === null || !("counts" in footerJson)) {
-      throw new Error("expected a footer record with counts");
-    }
-    const counts = footerJson.counts;
-    if (typeof counts !== "object" || counts === null || !("nodes" in counts) || typeof counts.nodes !== "number") {
-      throw new Error("expected a numeric footer counts.nodes");
-    }
-    counts.nodes += 1;
-    const miscounted = [...lines.slice(0, -1), JSON.stringify(footerJson)];
-    const error = await providerErrorAsync(() => parseCpgExportStream(miscounted));
-    expect(error.message).toContain("counts.nodes");
-  });
-
-  test("rejects malformed records, missing header, and records after the footer", async () => {
-    const lines = ndjson(fixture());
-    const bad = [...lines.slice(0, 2), "{not json", ...lines.slice(3)];
-    expect((await providerErrorAsync(() => parseCpgExportStream(bad))).message).toContain("line 3");
-    expect((await providerErrorAsync(() => parseCpgExportStream(lines.slice(1)))).message).toContain("before header");
-    expect((await providerErrorAsync(() => parseCpgExportStream([]))).message).toContain("header");
-    expect((await providerErrorAsync(() => parseCpgExportStream([...lines, lines[0] ?? ""]))).message).toContain("after footer");
-  });
-
-  test("rejects a node record after the edge section starts", async () => {
-    const lines = ndjson(fixture());
-    const nodeCount = fixture().nodes.length;
-    const [edge] = lines.splice(1 + nodeCount, 1);
-    lines.splice(nodeCount, 0, edge ?? "");
-    const error = await providerErrorAsync(() => parseCpgExportStream(lines));
-    expect(error.message).toContain("node record after edges");
-  });
 });
 
 describe("source paths", () => {
@@ -367,7 +274,7 @@ function nestedFixture(lambda30: Record<string, unknown> = { lineNumberEnd: 5, c
 
 async function nestedIndex(raw: FixtureExport): Promise<CpgIndex> {
   return new CpgIndex({
-    export: await parseCpgExportStream(ndjson(raw)),
+    columns: columns(raw),
     files: new Map([[FILE, NESTED_TEXT]]),
     resolveFile: (filename) => normalizeSourcePath(filename, "/repo", ["/repo"]),
   });
@@ -491,6 +398,13 @@ interface Tree {
 }
 let treeIds = 5000;
 const tid = (id: string, label: string, extra: Record<string, unknown> = {}, ...kids: Tree[]): Tree => ({ id, label, extra, kids });
+const namedIds = new Map<string, string>();
+/** Node id for a readable name, stable within the file. */
+function named(name: string): string {
+  const id = namedIds.get(name) ?? String(100_000 + namedIds.size);
+  namedIds.set(name, id);
+  return id;
+}
 const t = (label: string, extra: Record<string, unknown> = {}, ...kids: Tree[]): Tree => tid(String(treeIds++), label, extra, ...kids);
 const ident = (name: string, argumentIndex: number, extra: Record<string, unknown> = {}) => t("IDENTIFIER", { name, argumentIndex, code: name, ...extra });
 const lit = (code: string) => t("LITERAL", { code });
@@ -506,7 +420,7 @@ const methodT = (id: string, name: string, extra: Record<string, unknown>, ...ki
   tid(id, "METHOD", { name, fullName: `a.ts::${name}`, filename: FILE, isExternal: false, lineNumberEnd: 1, ...extra }, ...kids);
 
 /** Flattens trees into exporter nodes: METHOD subtrees own themselves, siblings get 1-based `order` unless given. */
-function flatten(root: Tree, owner: string | null, nodes: unknown[], ast: string[][]): void {
+function flatten(root: Tree, owner: string | null, nodes: ExportedNode[], ast: string[][]): void {
   const methodId = root.label === "METHOD" ? root.id : owner;
   nodes.push(node(root.id, root.label, methodId, 1, root.extra));
   root.kids.forEach((kid, i) => {
@@ -529,11 +443,11 @@ const NARROW_LINES = [
 const FACTS_TEXT = NARROW_LINES.join("\n");
 
 async function factsIndex(methods: Tree[], ref: string[][] = [], text = FACTS_TEXT): Promise<CpgIndex> {
-  const nodes: unknown[] = [];
+  const nodes: ExportedNode[] = [];
   const ast: string[][] = [];
   for (const m of methods) flatten(m, null, nodes, ast);
   return new CpgIndex({
-    export: await parseCpgExportStream(ndjson({ ...fixture(), nodes, edges: { ast, call: [], cdg: [], ref, reachingDef: [] } })),
+    columns: columns({ ...fixture(), nodes, edges: { ast, call: [], cdg: [], ref, reachingDef: [] } }),
     files: new Map([[FILE, text]]),
     resolveFile: (filename) => normalizeSourcePath(filename, "/repo", ["/repo"]),
   });
@@ -1780,13 +1694,15 @@ describe("METHOD structural facts", () => {
     const member = methodT("1850", "sanitize", { fullName: "lib/sanitizer.ts::program:DefaultPayloadCompressor:sanitize" });
     const other = methodT("1860", "sanitize", { fullName: "lib/other.ts::program:OtherSanitizer:sanitize" });
     const stub = node("1870", "METHOD", "1870", null, { name: "sanitize", fullName: "sanitizer.sanitize", filename: "<empty>", isExternal: true });
-    const nodes: unknown[] = [stub];
+    const nodes: ExportedNode[] = [stub];
     const ast: string[][] = [];
     for (const m of [compact, member, other]) flatten(m, null, nodes, ast);
     const g = new CpgIndex({
-      export: await parseCpgExportStream(
-        ndjson({ ...fixture(), nodes, edges: { ast, call: [["1810", "1870"], ["1820", "1860"]], cdg: [], ref: [], reachingDef: [] } }),
-      ),
+      columns: columns({
+        ...fixture(),
+        nodes,
+        edges: { ast, call: [["1810", "1870"], ["1820", "1860"]], cdg: [], ref: [], reachingDef: [] },
+      }),
       files: new Map([[FILE, FACTS_TEXT]]),
       resolveFile: (filename) => normalizeSourcePath(filename, "/repo", ["/repo"]),
     });
@@ -1950,7 +1866,7 @@ describe("callee traversal options", () => {
   const stub = (id: string, fullName: string, extra: Record<string, unknown> = {}) =>
     node(id, "METHOD", id, null, { name: fullName, fullName, filename: "<empty>", isExternal: true, ...extra });
   /** Root METHOD 100 owns CALL 101, whose CALL edges lead to the given targets. */
-  const calleeFixture = (nodes: unknown[], call: string[][], ast: string[][] = []) => ({
+  const calleeFixture = (nodes: ExportedNode[], call: string[][], ast: string[][] = []) => ({
     ...fixture(),
     nodes: [internal("100"), node("101", "CALL", "100", 6, { name: "f", methodFullName: "f" }), ...nodes],
     edges: { ast: [["100", "101"], ...ast], call, cdg: [], ref: [], reachingDef: [] },
@@ -2506,7 +2422,6 @@ describe("provider configuration", () => {
       "",
     ].join("\n");
     const raw: FixtureExport = {
-      schemaVersion: 1,
       overlays: Object.values(OVERLAYS),
       overlayNames: OVERLAYS,
       nodes: [
@@ -2554,10 +2469,9 @@ describe("provider configuration", () => {
         ref: [],
         reachingDef: [],
       },
-      droppedEdges: { AST: 0, CALL: 0, CDG: 0, REF: 0, REACHING_DEF: 0 },
     };
     const pyIndex = new CpgIndex({
-      export: await parseCpgExportStream(ndjson(raw)),
+      columns: columns(raw),
       files: new Map([[pyFile, pyText]]),
       resolveFile: (f) => normalizeSourcePath(f, "/repo", ["/repo"]),
       language: "PYTHONSRC",
@@ -2660,25 +2574,17 @@ async function langIndex(
   file: string,
   text: string,
   methods: Tree[],
-  edges: { ref?: string[][]; call?: string[][]; reachingDef?: unknown[][] } = {},
+  edges: { ref?: string[][]; call?: string[][]; reachingDef?: ReachingDef[] } = {},
 ): Promise<CpgIndex> {
-  const nodes: unknown[] = [];
+  const nodes: ExportedNode[] = [];
   const ast: string[][] = [];
   for (const m of methods) flatten(m, null, nodes, ast);
   return new CpgIndex({
-    export: await parseCpgExportStream(
-      ndjson({
-        ...fixture(),
-        nodes,
-        edges: {
-          ast,
-          call: edges.call ?? [],
-          cdg: [],
-          ref: edges.ref ?? [],
-          reachingDef: edges.reachingDef ?? [],
-        },
-      }),
-    ),
+    columns: columns({
+      ...fixture(),
+      nodes,
+      edges: { ast, call: edges.call ?? [], cdg: [], ref: edges.ref ?? [], reachingDef: edges.reachingDef ?? [] },
+    }),
     files: new Map([[file, text]]),
     resolveFile: (f) => normalizeSourcePath(f, "/repo", ["/repo"]),
     language,
@@ -2724,8 +2630,8 @@ describe("Rust (RUST / rust2cpg) CpgIndex and StructuralFacts parity", () => {
       (lines[8] ?? "").slice(0, closureEndCol),
     ].join("\n");
 
-    const makeRepoCall = callT("r_make_repo", "make_repo", "make_repo()", 1);
-    const svcNewCall = tid("r_svc_new", "CALL", {
+    const makeRepoCall = callT(named("r_make_repo"), "make_repo", "make_repo()", 1);
+    const svcNewCall = tid(named("r_svc_new"), "CALL", {
       name: "new",
       methodFullName: "crate::orders::OrderService::new",
       dispatchType: "STATIC_DISPATCH",
@@ -2733,31 +2639,31 @@ describe("Rust (RUST / rust2cpg) CpgIndex and StructuralFacts parity", () => {
       code: "OrderService::new(make_repo())",
     }, makeRepoCall);
 
-    const buildQueryCall = callT("r_build_query", "build_query", "build_query()", 1, ...[]);
+    const buildQueryCall = callT(named("r_build_query"), "build_query", "build_query()", 1, ...[]);
     buildQueryCall.extra.argumentName = "query";
-    const orderReqInit = tid("r_req_init", "CALL", {
+    const orderReqInit = tid(named("r_req_init"), "CALL", {
       name: "<init>",
       methodFullName: "crate::orders::OrderReq::<init>",
       dispatchType: "STATIC_DISPATCH",
       argumentIndex: -1,
       code: "OrderReq { query: build_query() }",
     }, ident("tmp0", 0), buildQueryCall);
-    const orderReqBlock = tid("r_req_block", "BLOCK", { code: "OrderReq { query: build_query() }", argumentIndex: 1 },
+    const orderReqBlock = tid(named("r_req_block"), "BLOCK", { code: "OrderReq { query: build_query() }", argumentIndex: 1 },
       t("LOCAL", { name: "tmp0" }),
       op("assignment", "tmp0 = <operator>.alloc", -1, ident("tmp0", 1), op("alloc", "<operator>.alloc", 2)),
       orderReqInit,
       ident("tmp0", -1),
     );
-    const saveCall = tid("r_save_call", "CALL", {
+    const saveCall = tid(named("r_save_call"), "CALL", {
       name: "save",
       methodFullName: "OrderService::save",
       dispatchType: "STATIC_DISPATCH",
       argumentIndex: 1,
       code: "svc.save(OrderReq { query: build_query() })",
-    }, tid("r_save_svc", "IDENTIFIER", { name: "svc", code: "svc", argumentIndex: 0 }), orderReqBlock);
+    }, tid(named("r_save_svc"), "IDENTIFIER", { name: "svc", code: "svc", argumentIndex: 0 }), orderReqBlock);
     const awaitCall = op("await", "svc.save(...).await", 1, saveCall);
 
-    const closureMethod = tid("r_closure", "METHOD", {
+    const closureMethod = tid(named("r_closure"), "METHOD", {
       name: "<lambda>0",
       fullName: "crate::orders::handle_orders::<lambda>0",
       filename: file,
@@ -2769,14 +2675,14 @@ describe("Rust (RUST / rust2cpg) CpgIndex and StructuralFacts parity", () => {
       code: closureCode,
     }, t("BLOCK", { code: closureCode }, awaitCall));
 
-    const newLimiterCall = callT("r_new_limiter", "new_limiter", "new_limiter()", 2);
+    const newLimiterCall = callT(named("r_new_limiter"), "new_limiter", "new_limiter()", 2);
     const limitAssign = op("assignment", "let limit = new_limiter()", -1, ident("limit", 1), newLimiterCall);
-    const closureRef = tid("r_closure_ref", "METHOD_REF", {
+    const closureRef = tid(named("r_closure_ref"), "METHOD_REF", {
       methodFullName: "crate::orders::handle_orders::<lambda>0",
       code: closureCode,
       argumentIndex: 1,
     });
-    const limitCall = tid("r_limit_call", "CALL", {
+    const limitCall = tid(named("r_limit_call"), "CALL", {
       name: "limit",
       methodFullName: "crate::orders::limit",
       dispatchType: "STATIC_DISPATCH",
@@ -2786,7 +2692,7 @@ describe("Rust (RUST / rust2cpg) CpgIndex and StructuralFacts parity", () => {
     const forLoop = cs("WHILE", "for item in items {", { lineNumber: 4 },
       t("BLOCK", { code: "{ limit(...); }" }, limitCall),
     );
-    const handleMethod = tid("r_handle", "METHOD", {
+    const handleMethod = tid(named("r_handle"), "METHOD", {
       name: "handle_orders",
       fullName: "crate::orders::handle_orders",
       filename: file,
@@ -2802,7 +2708,7 @@ describe("Rust (RUST / rust2cpg) CpgIndex and StructuralFacts parity", () => {
       t("BLOCK", { code: handleCode }, limitAssign, forLoop),
     );
 
-    const newMethod = tid("r_new_method", "METHOD", {
+    const newMethod = tid(named("r_new_method"), "METHOD", {
       name: "new",
       fullName: "crate::orders::OrderService::new",
       filename: file,
@@ -2815,7 +2721,7 @@ describe("Rust (RUST / rust2cpg) CpgIndex and StructuralFacts parity", () => {
       t("BLOCK", {}, op("assignment", "self.repo = repo", -1, fieldOf(ident("self", 1), "repo", 1, "self.repo"), ident("repo", 2))),
     );
 
-    const insertCall = tid("r_insert_call", "CALL", {
+    const insertCall = tid(named("r_insert_call"), "CALL", {
       name: "insert",
       methodFullName: "Repo::insert",
       dispatchType: "STATIC_DISPATCH",
@@ -2823,7 +2729,7 @@ describe("Rust (RUST / rust2cpg) CpgIndex and StructuralFacts parity", () => {
       code: "self.repo.insert(req)",
     }, fieldOf(ident("self", 1), "repo", 0, "self.repo"), ident("req", 1));
 
-    const saveMethod = tid("r_save_method", "METHOD", {
+    const saveMethod = tid(named("r_save_method"), "METHOD", {
       name: "save",
       fullName: "<crate::orders::OrderService as crate::orders::Handler>::save",
       filename: file,
@@ -2837,7 +2743,7 @@ describe("Rust (RUST / rust2cpg) CpgIndex and StructuralFacts parity", () => {
       t("BLOCK", {}, insertCall),
     );
 
-    const mainMethod = tid("r_main", "METHOD", {
+    const mainMethod = tid(named("r_main"), "METHOD", {
       name: "main",
       fullName: "crate::orders::main",
       filename: file,
@@ -2848,8 +2754,8 @@ describe("Rust (RUST / rust2cpg) CpgIndex and StructuralFacts parity", () => {
     }, t("BLOCK", {}, op("assignment", "let svc = OrderService::new(make_repo())", -1, ident("svc", 1), svcNewCall)));
 
     const idx = await langIndex("RUST", file, text, [handleMethod, closureMethod, newMethod, saveMethod, mainMethod], {
-      ref: [["r_closure_ref", "r_closure"]],
-      reachingDef: [["r_svc_new", "r_save_svc", "svc"]],
+      ref: [[named("r_closure_ref"), named("r_closure")]],
+      reachingDef: [[named("r_svc_new"), named("r_save_svc"), "svc"]],
     });
 
     const byName = new Map(idx.query({ op: "select", label: "METHOD" }).map((m) => [String(m.fields.name), m]));
@@ -2868,15 +2774,15 @@ describe("Rust (RUST / rust2cpg) CpgIndex and StructuralFacts parity", () => {
     expect(String(handle.fields.ownedSourceCode)).toContain("limit(");
 
     expect(closure.fields.passedAs).toMatchObject({
-      callId: "r_limit_call",
+      callId: named("r_limit_call"),
       callName: "limit",
       argumentIndex: 1,
-      enclosingMethodId: "r_handle",
+      enclosingMethodId: named("r_handle"),
       calleeBinding: { name: "limit", callName: "new_limiter" },
     });
 
     const handleCalls = Array.isArray(handle.fields.ownedCalls) ? handle.fields.ownedCalls : [];
-    const limitRow = handleCalls.find((c) => typeof c === "object" && c !== null && "id" in c && c.id === "r_limit_call");
+    const limitRow = handleCalls.find((c) => typeof c === "object" && c !== null && "id" in c && c.id === named("r_limit_call"));
     expect(limitRow).toMatchObject({
       callName: "limit",
       loops: [{ kind: "forOf", nodeId: forLoop.id, lineStart: 4 }],
@@ -2884,30 +2790,30 @@ describe("Rust (RUST / rust2cpg) CpgIndex and StructuralFacts parity", () => {
     });
 
     const closureCalls = Array.isArray(closure.fields.ownedCalls) ? closure.fields.ownedCalls : [];
-    const saveRow = closureCalls.find((c) => typeof c === "object" && c !== null && "id" in c && c.id === "r_save_call");
-    const buildRow = closureCalls.find((c) => typeof c === "object" && c !== null && "id" in c && c.id === "r_build_query");
+    const saveRow = closureCalls.find((c) => typeof c === "object" && c !== null && "id" in c && c.id === named("r_save_call"));
+    const buildRow = closureCalls.find((c) => typeof c === "object" && c !== null && "id" in c && c.id === named("r_build_query"));
     expect(saveRow).toMatchObject({
       receiver: "svc",
       callName: "save",
-      bindingCandidateIds: ["r_save_method"],
+      bindingCandidateIds: [named("r_save_method")],
     });
     expect(buildRow).toMatchObject({ propertyKey: "query" });
 
     const saveCalls = Array.isArray(save.fields.ownedCalls) ? save.fields.ownedCalls : [];
-    const insertRow = saveCalls.find((c) => typeof c === "object" && c !== null && "id" in c && c.id === "r_insert_call");
+    const insertRow = saveCalls.find((c) => typeof c === "object" && c !== null && "id" in c && c.id === named("r_insert_call"));
     expect(insertRow).toMatchObject({
       receiver: "self.repo",
       receiverBinding: { name: "self.repo", callName: "make_repo" },
     });
 
-    const trav = idx.traverse(["r_handle"], {
+    const trav = idx.traverse([named("r_handle")], {
       relation: "callee",
       maxDepth: 3,
       maxNodesPerRoot: 20,
       followNestedMethods: true,
       resolveReceiverBindings: true,
     });
-    expect(trav.records.map((r) => r.nodeId)).toEqual(expect.arrayContaining(["r_closure", "r_save_method"]));
+    expect(trav.records.map((r) => r.nodeId)).toEqual(expect.arrayContaining([named("r_closure"), named("r_save_method")]));
   });
 
   test("extracts Rust error handling: map_err resultHandler, paramUses, match, source() causeWalks, and constructs", async () => {
@@ -2933,21 +2839,21 @@ describe("Rust (RUST / rust2cpg) CpgIndex and StructuralFacts parity", () => {
     ];
     const text = lines.join("\n");
 
-    const toStringCall = tid("re_to_str", "CALL", {
+    const toStringCall = tid(named("re_to_str"), "CALL", {
       name: "to_string",
       methodFullName: "alloc::string::ToString::to_string",
       dispatchType: "STATIC_DISPATCH",
       argumentIndex: 0,
       code: "err.to_string()",
     }, ident("err", 0));
-    const toLowerCall = tid("re_to_low", "CALL", {
+    const toLowerCall = tid(named("re_to_low"), "CALL", {
       name: "to_lowercase",
       methodFullName: "str::to_lowercase",
       dispatchType: "STATIC_DISPATCH",
       argumentIndex: 0,
       code: "err.to_string().to_lowercase()",
     }, toStringCall);
-    const containsCall = tid("re_contains", "CALL", {
+    const containsCall = tid(named("re_contains"), "CALL", {
       name: "contains",
       methodFullName: "str::contains",
       dispatchType: "STATIC_DISPATCH",
@@ -2957,7 +2863,7 @@ describe("Rust (RUST / rust2cpg) CpgIndex and StructuralFacts parity", () => {
 
     const errFieldArg = ident("err", 1);
     errFieldArg.extra.argumentName = "source";
-    const wrappedInit = tid("re_wrap_init", "CALL", {
+    const wrappedInit = tid(named("re_wrap_init"), "CALL", {
       name: "<init>",
       methodFullName: "crate::err::WrappedError::<init>",
       dispatchType: "STATIC_DISPATCH",
@@ -2970,7 +2876,7 @@ describe("Rust (RUST / rust2cpg) CpgIndex and StructuralFacts parity", () => {
         t("JUMP_TARGET", { name: "case _ =>" }),
       ),
     );
-    const handleMethod = tid("re_handle", "METHOD", {
+    const handleMethod = tid(named("re_handle"), "METHOD", {
       name: "handle",
       fullName: "crate::err::handle",
       filename: file,
@@ -2983,7 +2889,7 @@ describe("Rust (RUST / rust2cpg) CpgIndex and StructuralFacts parity", () => {
       t("BLOCK", {}, containsCall, wrappedInit, matchStmt),
     );
 
-    const sourceCall = tid("re_source", "CALL", {
+    const sourceCall = tid(named("re_source"), "CALL", {
       name: "source",
       methodFullName: "core::error::Error::source",
       dispatchType: "DYNAMIC_DISPATCH",
@@ -2993,7 +2899,7 @@ describe("Rust (RUST / rust2cpg) CpgIndex and StructuralFacts parity", () => {
     const walkLoop = cs("WHILE", "while let Some(next) = cur.source() {", { lineNumber: 10 },
       t("BLOCK", {}, op("assignment", "cur = next", -1, ident("cur", 1), sourceCall)),
     );
-    const walkMethod = tid("re_walk", "METHOD", {
+    const walkMethod = tid(named("re_walk"), "METHOD", {
       name: "walk",
       fullName: "crate::err::walk",
       filename: file,
@@ -3003,7 +2909,7 @@ describe("Rust (RUST / rust2cpg) CpgIndex and StructuralFacts parity", () => {
       code: lines.slice(8, 13).join("\n"),
     }, t("BLOCK", {}, walkLoop));
 
-    const handlerMethod = tid("re_err_cb", "METHOD", {
+    const handlerMethod = tid(named("re_err_cb"), "METHOD", {
       name: "<lambda>0",
       fullName: "crate::err::map_call::<lambda>0",
       filename: file,
@@ -3014,9 +2920,9 @@ describe("Rust (RUST / rust2cpg) CpgIndex and StructuralFacts parity", () => {
     },
       t("METHOD_PARAMETER_IN", { name: "e", index: 1 }),
       t("BLOCK", {},
-        callT("re_log", "log", "log(e)", 1, ident("e", 1)),
+        callT(named("re_log"), "log", "log(e)", 1, ident("e", 1)),
         t("RETURN", { code: "return AppError::new(e)" },
-          tid("re_app_new", "CALL", {
+          tid(named("re_app_new"), "CALL", {
             name: "new",
             methodFullName: "crate::err::AppError::new",
             dispatchType: "STATIC_DISPATCH",
@@ -3026,20 +2932,20 @@ describe("Rust (RUST / rust2cpg) CpgIndex and StructuralFacts parity", () => {
         ),
       ),
     );
-    const parseCall = callT("re_parse", "parse", "parse(input)", 0, ident("input", 1));
-    const cbRef = tid("re_cb_ref", "METHOD_REF", {
+    const parseCall = callT(named("re_parse"), "parse", "parse(input)", 0, ident("input", 1));
+    const cbRef = tid(named("re_cb_ref"), "METHOD_REF", {
       methodFullName: "crate::err::map_call::<lambda>0",
       code: "|e| { ... }",
       argumentIndex: 1,
     });
-    const mapErrCall = tid("re_map_err", "CALL", {
+    const mapErrCall = tid(named("re_map_err"), "CALL", {
       name: "map_err",
       methodFullName: "core::result::Result::map_err",
       dispatchType: "STATIC_DISPATCH",
       argumentIndex: 1,
       code: "parse(input).map_err(|e| ...)",
     }, parseCall, cbRef);
-    const mapCallMethod = tid("re_map_call", "METHOD", {
+    const mapCallMethod = tid(named("re_map_call"), "METHOD", {
       name: "map_call",
       fullName: "crate::err::map_call",
       filename: file,
@@ -3050,10 +2956,10 @@ describe("Rust (RUST / rust2cpg) CpgIndex and StructuralFacts parity", () => {
     }, t("BLOCK", {}, mapErrCall));
 
     const idx = await langIndex("RUST", file, text, [handleMethod, walkMethod, mapCallMethod, handlerMethod], {
-      ref: [["re_cb_ref", "re_err_cb"]],
+      ref: [[named("re_cb_ref"), named("re_err_cb")]],
     });
 
-    const handle = idx.record("re_handle");
+    const handle = idx.record(named("re_handle"));
     expect(handle.fields.paramUses).toEqual(expect.arrayContaining([
       expect.objectContaining({
         access: "message",
@@ -3067,19 +2973,19 @@ describe("Rust (RUST / rust2cpg) CpgIndex and StructuralFacts parity", () => {
       expect.objectContaining({ constructs: "WrappedError", param: "err", passesCause: true }),
     ]);
 
-    const walk = idx.record("re_walk");
+    const walk = idx.record(named("re_walk"));
     expect(walk.fields.causeWalks).toEqual([expect.objectContaining({ loopId: walkLoop.id })]);
 
-    const mapCall = idx.record("re_map_call");
+    const mapCall = idx.record(named("re_map_call"));
     expect(mapCall.fields.catchClauses).toEqual([
       expect.objectContaining({
-        id: "re_map_err",
+        id: named("re_map_err"),
         kind: "resultHandler",
         paramName: "e",
-        handlerMethodId: "re_err_cb",
+        handlerMethodId: named("re_err_cb"),
         swallows: null,
-        tryCallIds: ["re_parse"],
-        calls: ["re_log", "re_app_new"],
+        tryCallIds: [named("re_parse")],
+        calls: [named("re_log"), named("re_app_new")],
         constructs: [expect.objectContaining({ constructs: "AppError::new", passesCause: false })],
       }),
     ]);
@@ -3120,14 +3026,14 @@ describe("Go (GOLANG / gosrc2cpg) CpgIndex and StructuralFacts parity", () => {
       (lines[6] ?? "").slice(0, lambdaEndCol),
     ].join("\n");
 
-    const saveCall = tid("g_save_call", "CALL", {
+    const saveCall = tid(named("g_save_call"), "CALL", {
       name: "Save",
       methodFullName: "pkg.(*OrderService).Save",
       dispatchType: "STATIC_DISPATCH",
       argumentIndex: 1,
       code: "svc.Save(item)",
-    }, tid("g_save_svc", "IDENTIFIER", { name: "svc", code: "svc", argumentIndex: 0 }), ident("item", 1));
-    const lambdaMethod = tid("g_lambda", "METHOD", {
+    }, tid(named("g_save_svc"), "IDENTIFIER", { name: "svc", code: "svc", argumentIndex: 0 }), ident("item", 1));
+    const lambdaMethod = tid(named("g_lambda"), "METHOD", {
       name: "<lambda>0",
       fullName: "pkg.Process.<lambda>0",
       filename: file,
@@ -3141,14 +3047,14 @@ describe("Go (GOLANG / gosrc2cpg) CpgIndex and StructuralFacts parity", () => {
 
     const limitAssign = op("assignment", "limit := newLimiter()", -1,
       ident("limit", 1),
-      callT("g_new_limiter", "newLimiter", "newLimiter()", 2),
+      callT(named("g_new_limiter"), "newLimiter", "newLimiter()", 2),
     );
-    const lambdaRef = tid("g_lambda_ref", "METHOD_REF", {
+    const lambdaRef = tid(named("g_lambda_ref"), "METHOD_REF", {
       methodFullName: "pkg.Process.<lambda>0",
       code: lambdaCode,
       argumentIndex: 1,
     });
-    const limitCall = tid("g_limit_call", "CALL", {
+    const limitCall = tid(named("g_limit_call"), "CALL", {
       name: "limit",
       methodFullName: "pkg.limit",
       dispatchType: "STATIC_DISPATCH",
@@ -3160,7 +3066,7 @@ describe("Go (GOLANG / gosrc2cpg) CpgIndex and StructuralFacts parity", () => {
       op("range", "range items", -1),
       t("BLOCK", { code: "{ limit(...); }" }, limitCall),
     );
-    const procMethod = tid("g_process", "METHOD", {
+    const procMethod = tid(named("g_process"), "METHOD", {
       name: "Process",
       fullName: "pkg.Process",
       filename: file,
@@ -3176,14 +3082,14 @@ describe("Go (GOLANG / gosrc2cpg) CpgIndex and StructuralFacts parity", () => {
       t("BLOCK", { code: procCode }, limitAssign, rangeLoop),
     );
 
-    const insertCall = tid("g_insert_call", "CALL", {
+    const insertCall = tid(named("g_insert_call"), "CALL", {
       name: "Insert",
       methodFullName: "pkg.Repo.Insert",
       dispatchType: "STATIC_DISPATCH",
       argumentIndex: 1,
       code: "s.repo.Insert(item)",
     }, fieldOf(ident("s", 1), "repo", 0, "s.repo"), ident("item", 1));
-    const saveMethod = tid("g_save_method", "METHOD", {
+    const saveMethod = tid(named("g_save_method"), "METHOD", {
       name: "Save",
       fullName: "pkg.(*OrderService).Save",
       filename: file,
@@ -3197,8 +3103,8 @@ describe("Go (GOLANG / gosrc2cpg) CpgIndex and StructuralFacts parity", () => {
       t("BLOCK", {}, insertCall),
     );
 
-    const makeRepoCall = callT("g_make_repo", "makeRepo", "makeRepo()", 1);
-    const structLit = tid("g_struct_lit", "CALL", {
+    const makeRepoCall = callT(named("g_make_repo"), "makeRepo", "makeRepo()", 1);
+    const structLit = tid(named("g_struct_lit"), "CALL", {
       name: "OrderService",
       methodFullName: "pkg.OrderService.<init>",
       dispatchType: "STATIC_DISPATCH",
@@ -3206,7 +3112,7 @@ describe("Go (GOLANG / gosrc2cpg) CpgIndex and StructuralFacts parity", () => {
       code: "OrderService{repo: makeRepo()}",
     }, makeRepoCall);
     const addrLit = op("addressOf", "&OrderService{repo: makeRepo()}", 2, structLit);
-    const newAppMethod = tid("g_new_app", "METHOD", {
+    const newAppMethod = tid(named("g_new_app"), "METHOD", {
       name: "NewApp",
       fullName: "pkg.NewApp",
       filename: file,
@@ -3217,55 +3123,55 @@ describe("Go (GOLANG / gosrc2cpg) CpgIndex and StructuralFacts parity", () => {
     },
       t("BLOCK", {},
         op("assignment", "svc := &OrderService{repo: makeRepo()}", -1, ident("svc", 1), addrLit),
-        callT("g_call_proc", "Process", "Process(svc, nil)", 1, ident("svc", 1), lit("nil")),
+        callT(named("g_call_proc"), "Process", "Process(svc, nil)", 1, ident("svc", 1), lit("nil")),
       ),
     );
 
     const idx = await langIndex("GOLANG", file, text, [procMethod, lambdaMethod, saveMethod, newAppMethod], {
-      ref: [["g_lambda_ref", "g_lambda"]],
-      reachingDef: [[addrLit.id, "g_save_svc", "svc"]],
+      ref: [[named("g_lambda_ref"), named("g_lambda")]],
+      reachingDef: [[addrLit.id, named("g_save_svc"), "svc"]],
     });
 
-    const proc = idx.record("g_process");
-    const lambda = idx.record("g_lambda");
-    const save = idx.record("g_save_method");
+    const proc = idx.record(named("g_process"));
+    const lambda = idx.record(named("g_lambda"));
+    const save = idx.record(named("g_save_method"));
     expect(proc.fields.isAsync).toBe(false);
     expect(String(proc.fields.ownedSourceCode)).not.toContain("svc.Save");
     expect(String(proc.fields.ownedSourceCode)).toContain("limit(");
     expect(lambda.fields.passedAs).toMatchObject({
-      callId: "g_limit_call",
+      callId: named("g_limit_call"),
       callName: "limit",
-      enclosingMethodId: "g_process",
+      enclosingMethodId: named("g_process"),
       calleeBinding: { name: "limit", callName: "newLimiter" },
     });
 
     const procCalls = Array.isArray(proc.fields.ownedCalls) ? proc.fields.ownedCalls : [];
-    expect(procCalls.find((c) => typeof c === "object" && c !== null && "id" in c && c.id === "g_limit_call")).toMatchObject({
+    expect(procCalls.find((c) => typeof c === "object" && c !== null && "id" in c && c.id === named("g_limit_call"))).toMatchObject({
       loops: [{ kind: "forOf", nodeId: rangeLoop.id, lineStart: 4 }],
     });
 
     const lambdaCalls = Array.isArray(lambda.fields.ownedCalls) ? lambda.fields.ownedCalls : [];
-    expect(lambdaCalls.find((c) => typeof c === "object" && c !== null && "id" in c && c.id === "g_save_call")).toMatchObject({
+    expect(lambdaCalls.find((c) => typeof c === "object" && c !== null && "id" in c && c.id === named("g_save_call"))).toMatchObject({
       receiver: "svc",
       callName: "Save",
-      receiverBinding: { name: "svc", callName: "OrderService", callId: "g_struct_lit" },
-      bindingCandidateIds: ["g_save_method"],
+      receiverBinding: { name: "svc", callName: "OrderService", callId: named("g_struct_lit") },
+      bindingCandidateIds: [named("g_save_method")],
     });
 
     const saveCalls = Array.isArray(save.fields.ownedCalls) ? save.fields.ownedCalls : [];
-    expect(saveCalls.find((c) => typeof c === "object" && c !== null && "id" in c && c.id === "g_insert_call")).toMatchObject({
+    expect(saveCalls.find((c) => typeof c === "object" && c !== null && "id" in c && c.id === named("g_insert_call"))).toMatchObject({
       receiver: "s.repo",
       receiverBinding: { name: "s.repo", callName: "makeRepo" },
     });
 
-    const trav = idx.traverse(["g_process"], {
+    const trav = idx.traverse([named("g_process")], {
       relation: "callee",
       maxDepth: 3,
       maxNodesPerRoot: 20,
       followNestedMethods: true,
       resolveReceiverBindings: true,
     });
-    expect(trav.records.map((r) => r.nodeId)).toEqual(expect.arrayContaining(["g_lambda", "g_save_method"]));
+    expect(trav.records.map((r) => r.nodeId)).toEqual(expect.arrayContaining([named("g_lambda"), named("g_save_method")]));
   });
 
   test("extracts Go error handling: err.Error(), errors.Is, switch err.(type), errors.Unwrap causeWalks, and fmt.Errorf %w", async () => {
@@ -3291,21 +3197,21 @@ describe("Go (GOLANG / gosrc2cpg) CpgIndex and StructuralFacts parity", () => {
     ];
     const text = lines.join("\n");
 
-    const errorCall = tid("ge_error_call", "CALL", {
+    const errorCall = tid(named("ge_error_call"), "CALL", {
       name: "Error",
       methodFullName: "error.Error",
       dispatchType: "STATIC_DISPATCH",
       argumentIndex: 0,
       code: "err.Error()",
     }, ident("err", 0));
-    const containsCall = tid("ge_contains", "CALL", {
+    const containsCall = tid(named("ge_contains"), "CALL", {
       name: "Contains",
       methodFullName: "strings.Contains",
       dispatchType: "STATIC_DISPATCH",
       argumentIndex: 1,
       code: 'strings.Contains(err.Error(), "timeout")',
     }, errorCall, lit('"timeout"'));
-    const fmtWrap = tid("ge_fmt_wrap", "CALL", {
+    const fmtWrap = tid(named("ge_fmt_wrap"), "CALL", {
       name: "Errorf",
       methodFullName: "fmt.Errorf",
       dispatchType: "STATIC_DISPATCH",
@@ -3313,7 +3219,7 @@ describe("Go (GOLANG / gosrc2cpg) CpgIndex and StructuralFacts parity", () => {
       argumentIndex: 1,
       code: 'fmt.Errorf("wrap: %w", err)',
     }, lit('"wrap: %w"'), ident("err", 2));
-    const errorsIs = tid("ge_errors_is", "CALL", {
+    const errorsIs = tid(named("ge_errors_is"), "CALL", {
       name: "Is",
       methodFullName: "errors.Is",
       dispatchType: "STATIC_DISPATCH",
@@ -3321,7 +3227,7 @@ describe("Go (GOLANG / gosrc2cpg) CpgIndex and StructuralFacts parity", () => {
       argumentIndex: 1,
       code: "errors.Is(err, sql.ErrNoRows)",
     }, ident("err", 1), fieldOf(ident("sql", 2), "ErrNoRows", 2, "sql.ErrNoRows"));
-    const fmtLose = tid("ge_fmt_lose", "CALL", {
+    const fmtLose = tid(named("ge_fmt_lose"), "CALL", {
       name: "Errorf",
       methodFullName: "fmt.Errorf",
       dispatchType: "STATIC_DISPATCH",
@@ -3333,7 +3239,7 @@ describe("Go (GOLANG / gosrc2cpg) CpgIndex and StructuralFacts parity", () => {
       op("is", "err.(type)", -1, ident("err", 1)),
       t("BLOCK", {}, t("JUMP_TARGET", { name: "case *net.OpError" })),
     );
-    const unwrapCall = tid("ge_unwrap", "CALL", {
+    const unwrapCall = tid(named("ge_unwrap"), "CALL", {
       name: "Unwrap",
       methodFullName: "errors.Unwrap",
       dispatchType: "STATIC_DISPATCH",
@@ -3345,7 +3251,7 @@ describe("Go (GOLANG / gosrc2cpg) CpgIndex and StructuralFacts parity", () => {
       op("notEquals", "err != nil", -1, ident("err", 1), lit("nil")),
       t("BLOCK", {}, op("assignment", "err = errors.Unwrap(err)", -1, ident("err", 1), unwrapCall)),
     );
-    const classifyMethod = tid("ge_classify", "METHOD", {
+    const classifyMethod = tid(named("ge_classify"), "METHOD", {
       name: "classify",
       fullName: "pkg.classify",
       filename: file,
@@ -3359,7 +3265,7 @@ describe("Go (GOLANG / gosrc2cpg) CpgIndex and StructuralFacts parity", () => {
     );
 
     const idx = await langIndex("GOLANG", file, text, [classifyMethod]);
-    const rec = idx.record("ge_classify");
+    const rec = idx.record(named("ge_classify"));
     expect(rec.fields.paramUses).toEqual(expect.arrayContaining([
       expect.objectContaining({ access: "message", field: "Error", method: "Contains", comparedTo: ["timeout"] }),
       expect.objectContaining({ access: "instanceof", method: "Is", comparedTo: ["sql.ErrNoRows"] }),
@@ -3398,7 +3304,7 @@ describe("Go (GOLANG / gosrc2cpg) CpgIndex and StructuralFacts parity", () => {
     ].join("\n");
     const procCode = lines.slice(4, 10).join("\n");
 
-    const saveMethod = tid("g1_save", "METHOD", {
+    const saveMethod = tid(named("g1_save"), "METHOD", {
       name: "Save",
       fullName: "pkg.OrderService.Save",
       filename: file,
@@ -3409,7 +3315,7 @@ describe("Go (GOLANG / gosrc2cpg) CpgIndex and StructuralFacts parity", () => {
       columnNumberEnd: saveLine.length + 1,
       code: saveLine,
     }, t("BLOCK", {}));
-    const lambdaMethod = tid("g1_lambda", "METHOD", {
+    const lambdaMethod = tid(named("g1_lambda"), "METHOD", {
       name: "<lambda>0",
       fullName: "pkg.Process.<lambda>0",
       filename: file,
@@ -3419,8 +3325,8 @@ describe("Go (GOLANG / gosrc2cpg) CpgIndex and StructuralFacts parity", () => {
       lineNumberEnd: 8,
       columnNumberEnd: lambdaEndCol,
       code: lambdaCode,
-    }, t("BLOCK", {}, callT("g1_call", "Save", "svc.Save(x)", 1, ident("svc", 0), ident("x", 1))));
-    const procMethod = tid("g1_proc", "METHOD", {
+    }, t("BLOCK", {}, callT(named("g1_call"), "Save", "svc.Save(x)", 1, ident("svc", 0), ident("x", 1))));
+    const procMethod = tid(named("g1_proc"), "METHOD", {
       name: "Process",
       fullName: "pkg.Process",
       filename: file,
@@ -3431,15 +3337,15 @@ describe("Go (GOLANG / gosrc2cpg) CpgIndex and StructuralFacts parity", () => {
       columnNumberEnd: 2,
       code: procCode,
     },
-      t("BLOCK", {}, op("assignment", "f := func(x string) { ... }", -1, ident("f", 1), tid("g1_ref", "METHOD_REF", { code: lambdaCode }))),
+      t("BLOCK", {}, op("assignment", "f := func(x string) { ... }", -1, ident("f", 1), tid(named("g1_ref"), "METHOD_REF", { code: lambdaCode }))),
     );
 
     const idx = await langIndex("GOLANG", file, text, [saveMethod, lambdaMethod, procMethod], {
-      ref: [["g1_ref", "g1_lambda"]],
+      ref: [[named("g1_ref"), named("g1_lambda")]],
     });
-    const save = idx.record("g1_save");
-    const lambda = idx.record("g1_lambda");
-    const proc = idx.record("g1_proc");
+    const save = idx.record(named("g1_save"));
+    const lambda = idx.record(named("g1_lambda"));
+    const proc = idx.record(named("g1_proc"));
     expect(save.fields.ownedSourceCode).toBe(saveLine);
     expect(lambda.fields.ownedSourceCode).toBe(" ".repeat(lambdaStartCol - 1) + lambdaCode);
     expect(proc.fields.ownedSourceCode).not.toBeNull();
@@ -3471,7 +3377,7 @@ describe("Rust (RUST / rust2cpg) v4.0.701 real-CPG shapes", () => {
     ];
     const text = lines.join("\n");
 
-    const traitSave = tid("rb_trait_save", "METHOD", {
+    const traitSave = tid(named("rb_trait_save"), "METHOD", {
       name: "save",
       fullName: "demo::Handler::save",
       filename: file,
@@ -3479,7 +3385,7 @@ describe("Rust (RUST / rust2cpg) v4.0.701 real-CPG shapes", () => {
       lineNumber: 1,
       code: "save",
     });
-    const borrowMethod = tid("rb_borrow", "METHOD", {
+    const borrowMethod = tid(named("rb_borrow"), "METHOD", {
       name: "borrow_len",
       fullName: "demo::borrow_len",
       filename: file,
@@ -3488,7 +3394,7 @@ describe("Rust (RUST / rust2cpg) v4.0.701 real-CPG shapes", () => {
       code: "borrow_len",
     }, t("BLOCK", {}, t("LITERAL", { code: "r#\"no } here\"#", argumentIndex: 1, lineNumber: 3 })));
 
-    const deref1 = tid("rb_deref1", "CALL", {
+    const deref1 = tid(named("rb_deref1"), "CALL", {
       name: "deref",
       methodFullName: "<alloc::string::String as core::ops::deref::Deref>::deref",
       dispatchType: "STATIC_DISPATCH",
@@ -3497,7 +3403,7 @@ describe("Rust (RUST / rust2cpg) v4.0.701 real-CPG shapes", () => {
       code: "err.deref()",
     }, ident("err", 0, { lineNumber: 9 }));
     const addr1 = op("addressOf", "&err.deref()", 0, deref1);
-    const toLower = tid("rb_lower", "CALL", {
+    const toLower = tid(named("rb_lower"), "CALL", {
       name: "to_lowercase",
       methodFullName: "str::to_lowercase",
       dispatchType: "STATIC_DISPATCH",
@@ -3505,7 +3411,7 @@ describe("Rust (RUST / rust2cpg) v4.0.701 real-CPG shapes", () => {
       argumentIndex: 0,
       code: "err.to_lowercase()",
     }, addr1);
-    const deref2 = tid("rb_deref2", "CALL", {
+    const deref2 = tid(named("rb_deref2"), "CALL", {
       name: "deref",
       methodFullName: "<alloc::string::String as core::ops::deref::Deref>::deref",
       dispatchType: "STATIC_DISPATCH",
@@ -3514,7 +3420,7 @@ describe("Rust (RUST / rust2cpg) v4.0.701 real-CPG shapes", () => {
       code: "err.to_lowercase().deref()",
     }, toLower);
     const addr2 = op("addressOf", "&err.to_lowercase().deref()", 0, deref2);
-    const contains = tid("rb_contains", "CALL", {
+    const contains = tid(named("rb_contains"), "CALL", {
       name: "contains",
       methodFullName: "str::contains",
       dispatchType: "STATIC_DISPATCH",
@@ -3523,7 +3429,7 @@ describe("Rust (RUST / rust2cpg) v4.0.701 real-CPG shapes", () => {
       code: 'err.to_lowercase().contains("timeout")',
     }, addr2, t("LITERAL", { code: '"timeout"', argumentIndex: 1, lineNumber: 9 }));
 
-    const closureMethod = tid("rb_closure", "METHOD", {
+    const closureMethod = tid(named("rb_closure"), "METHOD", {
       name: "<lambda>0",
       fullName: "demo::check_err::<lambda>0",
       filename: file,
@@ -3531,7 +3437,7 @@ describe("Rust (RUST / rust2cpg) v4.0.701 real-CPG shapes", () => {
       lineNumber: 10,
       code: "<lambda>0",
     }, t("BLOCK", {}, t("LITERAL", { code: "1", argumentIndex: 1, lineNumber: 11 })));
-    const checkMethod = tid("rb_check", "METHOD", {
+    const checkMethod = tid(named("rb_check"), "METHOD", {
       name: "check_err",
       fullName: "demo::check_err",
       filename: file,
@@ -3540,17 +3446,17 @@ describe("Rust (RUST / rust2cpg) v4.0.701 real-CPG shapes", () => {
       code: "check_err",
     },
       t("METHOD_PARAMETER_IN", { name: "err", index: 1 }),
-      t("BLOCK", {}, contains, tid("rb_ref", "METHOD_REF", { code: "<lambda>0", lineNumber: 10 }), t("LITERAL", { code: "1", argumentIndex: 1, lineNumber: 14 })),
+      t("BLOCK", {}, contains, tid(named("rb_ref"), "METHOD_REF", { code: "<lambda>0", lineNumber: 10 }), t("LITERAL", { code: "1", argumentIndex: 1, lineNumber: 14 })),
     );
 
     const idx = await langIndex("RUST", file, text, [traitSave, borrowMethod, closureMethod, checkMethod], {
-      ref: [["rb_ref", "rb_closure"]],
+      ref: [[named("rb_ref"), named("rb_closure")]],
     });
 
-    const saveRec = idx.record("rb_trait_save");
-    const borrowRec = idx.record("rb_borrow");
-    const closureRec = idx.record("rb_closure");
-    const checkRec = idx.record("rb_check");
+    const saveRec = idx.record(named("rb_trait_save"));
+    const borrowRec = idx.record(named("rb_borrow"));
+    const closureRec = idx.record(named("rb_closure"));
+    const checkRec = idx.record(named("rb_check"));
 
     expect(saveRec.fields.isAsync).toBe(false);
     expect(saveRec.source).toEqual({ file, lineStart: 1, lineEnd: 1 });

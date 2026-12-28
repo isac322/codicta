@@ -6,9 +6,10 @@ import { fileURLToPath } from "node:url";
 import { JoernAnalyzerProvider, type AnalyzerGraph, type AnalyzerRecord, type JoernAnalyzerProviderConfig } from "../src/api";
 import { isPlainObject } from "../src/operand/json";
 import { CallEvidenceIndex } from "../src/providers/analyzer/call-evidence";
-import type { CpgExport, ExportedNode } from "../src/providers/analyzer/export-schema";
+import type { ExportedNode } from "../src/providers/analyzer/export-schema";
 import { CpgIndex } from "../src/providers/analyzer/graph-index";
 import { collectPythonEvidence } from "../src/providers/analyzer/py-evidence";
+import { columnsOf } from "./helpers/columns";
 
 const JOERN_HOME = process.env.JOERN_HOME;
 const GO = process.env.CODICTA_TEST_GO;
@@ -215,7 +216,7 @@ function pyIndex(repo: string) {
   const node = (id: string, label: string, lineNumber: number, columnNumber: number, props: ExportedNode["props"], code: string | null = null): ExportedNode => ({
     id, label, methodId: label === "CALL" ? "1" : id, code, order: 1, lineNumber, columnNumber, offset: null, offsetEnd: null, props,
   });
-  const exported: CpgExport = {
+  const columns = columnsOf({
     overlays: ["callgraph"], overlayNames: { dataFlow: "dataflowOss", controlFlow: "controlflow", callGraph: "callgraph" },
     nodes: [
       node("1", "METHOD", 1, 1, { name: "entry", filename: "a.py", isExternal: false, lineNumberEnd: 2 }),
@@ -225,11 +226,10 @@ function pyIndex(repo: string) {
       node("5", "METHOD", 1, 1, { name: "target", fullName: "a.py:<module>.target", isExternal: true }),
     ],
     edges: { ast: [["1", "2"]], call: [["2", "5"]], cdg: [], ref: [], reachingDef: [] },
-    droppedEdges: {},
-  };
+  });
   const resolveFile = (file: string) => file === "a.py" || file === join(repo, "a.py") ? "a.py" : undefined;
-  const callEvidence = new CallEvidenceIndex("PYTHONSRC", exported, files, resolveFile, resolveFile);
-  return { exported, files, resolveFile, callEvidence };
+  const callEvidence = new CallEvidenceIndex("PYTHONSRC", columns, files, resolveFile, resolveFile);
+  return { columns, files, resolveFile, callEvidence };
 }
 
 test("ambiguous callable definitions leave the stub in both call graph directions", () => {
@@ -239,7 +239,7 @@ test("ambiguous callable definitions leave the stub in both call graph direction
     { file: "/fixture/a.py", line: 5, column: 5 },
     { file: "/other/a.py", line: 3, column: 5 },
   ]);
-  const graph = new CpgIndex({ ...fixture, export: fixture.exported, language: "PYTHONSRC" });
+  const graph = new CpgIndex({ ...fixture, language: "PYTHONSRC" });
   expect(graph.traverse(["2"], CALLEE).records.map((row) => row.nodeId)).toEqual(["5"]);
   expect(graph.traverse(["5"], CALLER).records.map((row) => row.nodeId)).toEqual(["1"]);
   expect(graph.traverse(["3", "4"], CALLER).records).toEqual([]);
@@ -251,7 +251,7 @@ test("one callable definition survives duplicate, noncallable and out-of-snapsho
   fixture.callEvidence.pythonAnswer("2", [
     target, target, { file: "/other/a.py", line: 5, column: 5 }, { file: "/fixture/a.py", line: 2, column: 5 },
   ]);
-  const graph = new CpgIndex({ ...fixture, export: fixture.exported, language: "PYTHONSRC" });
+  const graph = new CpgIndex({ ...fixture, language: "PYTHONSRC" });
   expect(graph.traverse(["2"], CALLEE).records.map((row) => row.nodeId)).toEqual(["3"]);
   expect(graph.traverse(["3"], CALLER).records.map((row) => row.nodeId)).toEqual(["1"]);
   expect(graph.traverse(["5"], CALLER).records).toEqual([]);
@@ -274,7 +274,7 @@ function goEvidenceFixture() {
     props: ExportedNode["props"], code: string | null = null): ExportedNode => ({
     id, label, methodId, code, order: 1, lineNumber, columnNumber, offset: null, offsetEnd: null, props,
   });
-  const exported: CpgExport = {
+  const columns = columnsOf({
     overlays: ["callgraph"], overlayNames: { dataFlow: "dataflowOss", controlFlow: "controlflow", callGraph: "callgraph" },
     nodes: [
       node("1", "METHOD", "1", 1, 1, { name: "boundedEntry", filename: file, isExternal: false }),
@@ -287,11 +287,10 @@ function goEvidenceFixture() {
       node("8", "METHOD", "8", 1, 1, { name: "", fullName: "fixture.", isExternal: true }),
     ],
     edges: { ast: [["1", "2"], ["5", "6"]], call: [["2", "4"], ["6", "8"]], cdg: [], ref: [], reachingDef: [] },
-    droppedEdges: {},
-  };
+  });
   const resolveFile = (name: string) => name === file || name === "/fixture/main.go" ? file : undefined;
-  const callEvidence = new CallEvidenceIndex("GOLANG", exported, files, resolveFile, resolveFile);
-  return { export: exported, files, resolveFile, callEvidence, language: "GOLANG" as const, byteStart, expression, broken };
+  const callEvidence = new CallEvidenceIndex("GOLANG", columns, files, resolveFile, resolveFile);
+  return { columns, files, resolveFile, callEvidence, language: "GOLANG" as const, byteStart, expression, broken };
 }
 
 test("VTA candidates remain traversable without promoting an external interface call to internal", () => {

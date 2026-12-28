@@ -8,7 +8,10 @@ export {
 } from "./environment";
 export {
   JoernAnalyzerProvider,
+  type IncrementalConfig,
   type JoernAnalyzerProviderConfig,
   type JoernBuildOptions,
   type JoernLanguage,
+  type PrebuildResult,
+  type PrebuildSource,
 } from "./joern";

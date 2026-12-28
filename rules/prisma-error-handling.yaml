@@ -183,6 +183,8 @@ nodes:
                   - name
               - literal: :program
     onError: route
+  # Scoped by the owner join below, not by the site's own position: a CATCH may
+  # have no line number while its method and TRY block do.
   - id: headSiteNodes
     type: query
     config:
@@ -198,6 +200,40 @@ nodes:
               - node:
                   - fields
                   - methodId
+          # Implied by the last operand; one field each, so the analyzer can
+          # reject almost every node on that field alone.
+          - op: Any
+            operands:
+              - op: Not
+                operands:
+                  - op: Exists
+                    operands:
+                      - node:
+                          - fields
+                          - name
+              - op: In
+                operands:
+                  - node:
+                      - fields
+                      - name
+                  - literal:
+                      - catch
+                      - then
+          - op: Any
+            operands:
+              - op: Not
+                operands:
+                  - op: Exists
+                    operands:
+                      - node:
+                          - fields
+                          - controlStructureType
+              - op: Equals
+                operands:
+                  - node:
+                      - fields
+                      - controlStructureType
+                  - literal: CATCH
           - op: Any
             operands:
               - op: All
@@ -1953,10 +1989,13 @@ nodes:
         coverageIncomplete:
           literal: false
     onError: route
+  # Every method of a changed file: unchanged base methods are pairing candidates.
   - id: baseMethods
     type: query
     config:
       op: select
+      inDiffFiles: true
+      diffSide: base
       label: METHOD
       where:
         op: All
@@ -1994,77 +2033,6 @@ nodes:
                   - name
               - literal: :program
     onError: route
-  - id: baseMethodsTagged
-    type: compose
-    config:
-      fields:
-        nodeId:
-          field:
-            - nodeId
-        label:
-          field:
-            - label
-        fields:
-          field:
-            - fields
-        source:
-          field:
-            - source
-        inDiff:
-          op: In
-          operands:
-            - field:
-                - source
-                - file
-            - op: Flatten
-              operands:
-                - map:
-                    over:
-                      array:
-                        - input: diff
-                    to:
-                      op: Concat
-                      operands:
-                        - map:
-                            over:
-                              elem:
-                                - files
-                            to:
-                              elem:
-                                - path
-                        - map:
-                            over:
-                              filter:
-                                over:
-                                  elem:
-                                    - files
-                                where:
-                                  op: All
-                                  operands:
-                                    - op: Exists
-                                      operands:
-                                        - elem:
-                                            - oldPath
-                                    - op: Not
-                                      operands:
-                                        - op: IsNull
-                                          operands:
-                                            - elem:
-                                                - oldPath
-                            to:
-                              elem:
-                                - oldPath
-    onError: route
-  - id: baseMethodsChanged
-    type: filter
-    config:
-      where:
-        op: Equals
-        operands:
-          - field:
-              - inDiff
-          - literal: true
-    onError: route
   - id: baseSiteNodes
     type: query
     config:
@@ -2080,6 +2048,40 @@ nodes:
               - node:
                   - fields
                   - methodId
+          # Implied by the last operand; one field each, so the analyzer can
+          # reject almost every node on that field alone.
+          - op: Any
+            operands:
+              - op: Not
+                operands:
+                  - op: Exists
+                    operands:
+                      - node:
+                          - fields
+                          - name
+              - op: In
+                operands:
+                  - node:
+                      - fields
+                      - name
+                  - literal:
+                      - catch
+                      - then
+          - op: Any
+            operands:
+              - op: Not
+                operands:
+                  - op: Exists
+                    operands:
+                      - node:
+                          - fields
+                          - controlStructureType
+              - op: Equals
+                operands:
+                  - node:
+                      - fields
+                      - controlStructureType
+                  - literal: CATCH
           - op: Any
             operands:
               - op: All
@@ -6140,6 +6142,9 @@ nodes:
         coverageIncomplete:
           field:
             - coverageIncomplete
+        structuredBeforeMessage:
+          field:
+            - structuredBeforeMessage
         causeChainOnBase:
           field:
             - causeChainOnBase
@@ -8709,138 +8714,224 @@ nodes:
                 - field:
                     - base
                     - sigB1
+        # "Existing" needs proof that the violation is old: the base site was flagged
+        # too, and every flagged use of the head is on an unchanged line that was
+        # flagged in the base. A use that lost the guard above it is new, although its
+        # own line did not change.
         existingB2:
           op: All
           operands:
-            - op: Equals
+            - { op: Equals, operands: [ { field: [ pairing ] }, { literal: paired } ] }
+            - { op: NotEquals, operands: [ { field: [ head, sigB2 ] }, { literal: "" } ] }
+            - { op: Equals, operands: [ { field: [ head, sigB2 ] }, { field: [ base, sigB2 ] } ] }
+            - { op: NotEquals, operands: [ { field: [ base, sigB2 ] }, { literal: "" } ] }
+            - { op: Not, operands: [ { op: In, operands: [ { literal: true }, { map: { over: { field: [ head, p2025Uses ] }, to: { op: If, operands: [ { op: IsNull, operands: [ { elem: [ line ] } ] }, { literal: true }, { op: IntersectsHunks, operands: [ { elem: [ line ] }, { elem: [ line ] }, { field: [ head, hunks ] } ] } ] } } } ] } ] }
+            - op: Not
               operands:
-                - field:
-                    - pairing
-                - literal: paired
-            - op: NotEquals
-              operands:
-                - field:
-                    - head
-                    - sigB2
-                - literal: ""
-            - op: Equals
-              operands:
-                - field:
-                    - head
-                    - sigB2
-                - field:
-                    - base
-                    - sigB2
+                - op: In
+                  operands:
+                    - literal: true
+                    - map:
+                        over: { field: [ head, p2025Uses ] }
+                        to:
+                          op: Not
+                          operands:
+                            - op: In
+                              operands:
+                                - { op: Join, operands: [ { array: [ { op: Coalesce, operands: [ { elem: [ line ] }, { literal: "?" } ] }, { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] } ] }, { literal: ": " } ] }
+                                - map:
+                                    over: { filter: { over: { field: [ base, p2025Uses ] }, where: { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ line ] } ] } ] } } }
+                                    to:
+                                      op: Join
+                                      operands:
+                                        - array:
+                                            - op: Coalesce
+                                              operands:
+                                                - { op: MapLine, operands: [ { array: [ { object: { path: { field: [ head, headPath ] }, hunks: { field: [ head, hunks ] } } } ] }, { field: [ head, headPath ] }, { elem: [ line ] } ] }
+                                                - { literal: "changed" }
+                                            - { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] }
+                                        - { literal: ": " }
         existingB3msg:
           op: All
           operands:
-            - op: Equals
+            - { op: Equals, operands: [ { field: [ pairing ] }, { literal: paired } ] }
+            - op: If
               operands:
-                - field:
-                    - pairing
-                - literal: paired
-            - op: NotEquals
-              operands:
-                - field:
-                    - head
-                    - sigB3msg
-                - literal: ""
-            - op: Equals
-              operands:
-                - field:
-                    - head
-                    - sigB3msg
-                - field:
-                    - base
-                    - sigB3msg
+                - { op: Equals, operands: [ { field: [ head, sigB3msg ] }, { literal: "" } ] }
+                - { op: Not, operands: [ { field: [ head, hasChangedMessageUses ] } ] }
+                - op: All
+                  operands:
+                    - { op: NotEquals, operands: [ { field: [ base, sigB3msg ] }, { literal: "" } ] }
+                    - { op: Not, operands: [ { field: [ head, hasChangedMessageUses ] } ] }
+                    - op: Not
+                      operands:
+                        - op: In
+                          operands:
+                            - literal: true
+                            - map:
+                                over: { field: [ head, messageUses ] }
+                                to:
+                                  op: Not
+                                  operands:
+                                    - op: In
+                                      operands:
+                                        - { op: Join, operands: [ { array: [ { op: Coalesce, operands: [ { elem: [ line ] }, { literal: "?" } ] }, { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] } ] }, { literal: ": " } ] }
+                                        - map:
+                                            over: { filter: { over: { field: [ base, messageUses ] }, where: { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ line ] } ] } ] } } }
+                                            to:
+                                              op: Join
+                                              operands:
+                                                - array:
+                                                    - op: Coalesce
+                                                      operands:
+                                                        - { op: MapLine, operands: [ { array: [ { object: { path: { field: [ head, headPath ] }, hunks: { field: [ head, hunks ] } } } ] }, { field: [ head, headPath ] }, { elem: [ line ] } ] }
+                                                        - { literal: "changed" }
+                                                    - { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] }
+                                                - { literal: ": " }
         existingB3status:
           op: All
           operands:
-            - op: Equals
+            - { op: Equals, operands: [ { field: [ pairing ] }, { literal: paired } ] }
+            - op: If
               operands:
-                - field:
-                    - pairing
-                - literal: paired
-            - op: NotEquals
-              operands:
-                - field:
-                    - head
-                    - sigB3status
-                - literal: ""
-            - op: Equals
-              operands:
-                - field:
-                    - head
-                    - sigB3status
-                - field:
-                    - base
-                    - sigB3status
+                - { op: Equals, operands: [ { field: [ head, sigB3status ] }, { literal: "" } ] }
+                - { op: Not, operands: [ { field: [ head, hasChangedStatusUses ] } ] }
+                - op: All
+                  operands:
+                    - { op: NotEquals, operands: [ { field: [ base, sigB3status ] }, { literal: "" } ] }
+                    - { op: Not, operands: [ { field: [ head, hasChangedStatusUses ] } ] }
+                    - op: Not
+                      operands:
+                        - op: In
+                          operands:
+                            - literal: true
+                            - map:
+                                over: { field: [ head, statusUses ] }
+                                to:
+                                  op: Not
+                                  operands:
+                                    - op: In
+                                      operands:
+                                        - { op: Join, operands: [ { array: [ { op: Coalesce, operands: [ { elem: [ line ] }, { literal: "?" } ] }, { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] } ] }, { literal: ": " } ] }
+                                        - map:
+                                            over: { filter: { over: { field: [ base, statusUses ] }, where: { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ line ] } ] } ] } } }
+                                            to:
+                                              op: Join
+                                              operands:
+                                                - array:
+                                                    - op: Coalesce
+                                                      operands:
+                                                        - { op: MapLine, operands: [ { array: [ { object: { path: { field: [ head, headPath ] }, hunks: { field: [ head, hunks ] } } } ] }, { field: [ head, headPath ] }, { elem: [ line ] } ] }
+                                                        - { literal: "changed" }
+                                                    - { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] }
+                                                - { literal: ": " }
         existingB4:
           op: All
           operands:
-            - op: Equals
+            - { op: Equals, operands: [ { field: [ pairing ] }, { literal: paired } ] }
+            - op: If
               operands:
-                - field:
-                    - pairing
-                - literal: paired
-            - op: NotEquals
-              operands:
-                - field:
-                    - head
-                    - sigB4
-                - literal: ""
-            - op: Equals
-              operands:
-                - field:
-                    - head
-                    - sigB4
-                - field:
-                    - base
-                    - sigB4
+                - { op: Equals, operands: [ { field: [ head, sigB4 ] }, { literal: "" } ] }
+                - { op: Not, operands: [ { field: [ head, hasChangedConstructsNoCause ] } ] }
+                - op: All
+                  operands:
+                    - { op: NotEquals, operands: [ { field: [ base, sigB4 ] }, { literal: "" } ] }
+                    - { op: Not, operands: [ { field: [ head, hasChangedConstructsNoCause ] } ] }
+                    - op: Not
+                      operands:
+                        - op: In
+                          operands:
+                            - literal: true
+                            - map:
+                                over: { field: [ head, constructsNoCause ] }
+                                to:
+                                  op: Not
+                                  operands:
+                                    - op: In
+                                      operands:
+                                        - { op: Join, operands: [ { array: [ { op: Coalesce, operands: [ { elem: [ line ] }, { literal: "?" } ] }, { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] } ] }, { literal: ": " } ] }
+                                        - map:
+                                            over: { filter: { over: { field: [ base, constructsNoCause ] }, where: { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ line ] } ] } ] } } }
+                                            to:
+                                              op: Join
+                                              operands:
+                                                - array:
+                                                    - op: Coalesce
+                                                      operands:
+                                                        - { op: MapLine, operands: [ { array: [ { object: { path: { field: [ head, headPath ] }, hunks: { field: [ head, hunks ] } } } ] }, { field: [ head, headPath ] }, { elem: [ line ] } ] }
+                                                        - { literal: "changed" }
+                                                    - { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] }
+                                                - { literal: ": " }
         existingB5:
           op: All
           operands:
-            - op: Equals
+            - { op: Equals, operands: [ { field: [ pairing ] }, { literal: paired } ] }
+            - { op: NotEquals, operands: [ { field: [ head, sigB5 ] }, { literal: "" } ] }
+            - { op: Equals, operands: [ { field: [ head, sigB5 ] }, { field: [ base, sigB5 ] } ] }
+            - { op: NotEquals, operands: [ { field: [ base, sigB5 ] }, { literal: "" } ] }
+            - { op: Not, operands: [ { op: In, operands: [ { literal: true }, { map: { over: { field: [ head, site, causeWalks ] }, to: { op: If, operands: [ { op: IsNull, operands: [ { elem: [ line ] } ] }, { literal: true }, { op: IntersectsHunks, operands: [ { elem: [ line ] }, { elem: [ line ] }, { field: [ head, hunks ] } ] } ] } } } ] } ] }
+            - op: Not
               operands:
-                - field:
-                    - pairing
-                - literal: paired
-            - op: NotEquals
-              operands:
-                - field:
-                    - head
-                    - sigB5
-                - literal: ""
-            - op: Equals
-              operands:
-                - field:
-                    - head
-                    - sigB5
-                - field:
-                    - base
-                    - sigB5
+                - op: In
+                  operands:
+                    - literal: true
+                    - map:
+                        over: { field: [ head, site, causeWalks ] }
+                        to:
+                          op: Not
+                          operands:
+                            - op: In
+                              operands:
+                                - { op: Join, operands: [ { array: [ { op: Coalesce, operands: [ { elem: [ line ] }, { literal: "?" } ] }, { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] } ] }, { literal: ": " } ] }
+                                - map:
+                                    over: { filter: { over: { field: [ base, site, causeWalks ] }, where: { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ line ] } ] } ] } } }
+                                    to:
+                                      op: Join
+                                      operands:
+                                        - array:
+                                            - op: Coalesce
+                                              operands:
+                                                - { op: MapLine, operands: [ { array: [ { object: { path: { field: [ head, headPath ] }, hunks: { field: [ head, hunks ] } } } ] }, { field: [ head, headPath ] }, { elem: [ line ] } ] }
+                                                - { literal: "changed" }
+                                            - { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] }
+                                        - { literal: ": " }
         existingB6:
           op: All
           operands:
-            - op: Equals
+            - { op: Equals, operands: [ { field: [ pairing ] }, { literal: paired } ] }
+            - op: If
               operands:
-                - field:
-                    - pairing
-                - literal: paired
-            - op: NotEquals
-              operands:
-                - field:
-                    - head
-                    - sigB6
-                - literal: ""
-            - op: Equals
-              operands:
-                - field:
-                    - head
-                    - sigB6
-                - field:
-                    - base
-                    - sigB6
+                - { op: Equals, operands: [ { field: [ head, sigB6 ] }, { literal: "" } ] }
+                - { op: Not, operands: [ { field: [ head, hasChangedB6Uses ] } ] }
+                - op: All
+                  operands:
+                    - { op: NotEquals, operands: [ { field: [ base, sigB6 ] }, { literal: "" } ] }
+                    - { op: Not, operands: [ { field: [ head, hasChangedB6Uses ] } ] }
+                    - op: Not
+                      operands:
+                        - op: In
+                          operands:
+                            - literal: true
+                            - map:
+                                over: { field: [ head, b6Uses ] }
+                                to:
+                                  op: Not
+                                  operands:
+                                    - op: In
+                                      operands:
+                                        - { op: Join, operands: [ { array: [ { op: Coalesce, operands: [ { elem: [ line ] }, { literal: "?" } ] }, { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] } ] }, { literal: ": " } ] }
+                                        - map:
+                                            over: { filter: { over: { field: [ base, b6Uses ] }, where: { op: Not, operands: [ { op: IsNull, operands: [ { elem: [ line ] } ] } ] } } }
+                                            to:
+                                              op: Join
+                                              operands:
+                                                - array:
+                                                    - op: Coalesce
+                                                      operands:
+                                                        - { op: MapLine, operands: [ { array: [ { object: { path: { field: [ head, headPath ] }, hunks: { field: [ head, hunks ] } } } ] }, { field: [ head, headPath ] }, { elem: [ line ] } ] }
+                                                        - { literal: "changed" }
+                                                    - { op: Coalesce, operands: [ { elem: [ code ] }, { literal: "" } ] }
+                                                - { literal: ": " }
         askSyncUserWrite:
           op: All
           operands:
@@ -11066,10 +11157,19 @@ nodes:
                         - literal: paired
                     - op: If
                       operands:
-                        - field:
-                            - existingB2
+                        - field: [ existingB2 ]
                         - literal: existing
-                        - literal: new
+                        # Same violation text on changed lines (moved): old or new is not provable.
+                        - op: If
+                          operands:
+                            - op: All
+                              operands:
+                                - { op: Exists, operands: [ { field: [ head, sigB2 ] } ] }
+                                - { op: Exists, operands: [ { field: [ base, sigB2 ] } ] }
+                                - { op: NotEquals, operands: [ { field: [ head, sigB2 ] }, { literal: "" } ] }
+                                - { op: Equals, operands: [ { field: [ head, sigB2 ] }, { field: [ base, sigB2 ] } ] }
+                            - literal: ambiguous
+                            - literal: new
                     - literal: ambiguous
             - object:
                 clause:
@@ -11089,16 +11189,18 @@ nodes:
                         - literal: paired
                     - op: If
                       operands:
-                        - op: Any
+                        - field: [ existingB3msg ]
+                        - literal: existing
+                        - op: If
                           operands:
-                            - field: [ existingB3msg ]
                             - op: All
                               operands:
-                                - { op: Exists, operands: [ { field: [ head, hasChangedMessageUses ] } ] }
-                                - { op: Not, operands: [ { op: IsNull, operands: [ { field: [ head, hasChangedMessageUses ] } ] } ] }
-                                - { op: Not, operands: [ { field: [ head, hasChangedMessageUses ] } ] }
-                        - literal: existing
-                        - literal: new
+                                - { op: Exists, operands: [ { field: [ head, sigB3msg ] } ] }
+                                - { op: Exists, operands: [ { field: [ base, sigB3msg ] } ] }
+                                - { op: NotEquals, operands: [ { field: [ head, sigB3msg ] }, { literal: "" } ] }
+                                - { op: Equals, operands: [ { field: [ head, sigB3msg ] }, { field: [ base, sigB3msg ] } ] }
+                            - literal: ambiguous
+                            - literal: new
                     - op: If
                       operands:
                         - op: Equals
@@ -11126,16 +11228,18 @@ nodes:
                         - literal: paired
                     - op: If
                       operands:
-                        - op: Any
+                        - field: [ existingB3status ]
+                        - literal: existing
+                        - op: If
                           operands:
-                            - field: [ existingB3status ]
                             - op: All
                               operands:
-                                - { op: Exists, operands: [ { field: [ head, hasChangedStatusUses ] } ] }
-                                - { op: Not, operands: [ { op: IsNull, operands: [ { field: [ head, hasChangedStatusUses ] } ] } ] }
-                                - { op: Not, operands: [ { field: [ head, hasChangedStatusUses ] } ] }
-                        - literal: existing
-                        - literal: new
+                                - { op: Exists, operands: [ { field: [ head, sigB3status ] } ] }
+                                - { op: Exists, operands: [ { field: [ base, sigB3status ] } ] }
+                                - { op: NotEquals, operands: [ { field: [ head, sigB3status ] }, { literal: "" } ] }
+                                - { op: Equals, operands: [ { field: [ head, sigB3status ] }, { field: [ base, sigB3status ] } ] }
+                            - literal: ambiguous
+                            - literal: new
                     - op: If
                       operands:
                         - op: Equals
@@ -11163,16 +11267,18 @@ nodes:
                         - literal: paired
                     - op: If
                       operands:
-                        - op: Any
+                        - field: [ existingB4 ]
+                        - literal: existing
+                        - op: If
                           operands:
-                            - field: [ existingB4 ]
                             - op: All
                               operands:
-                                - { op: Exists, operands: [ { field: [ head, hasChangedConstructsNoCause ] } ] }
-                                - { op: Not, operands: [ { op: IsNull, operands: [ { field: [ head, hasChangedConstructsNoCause ] } ] } ] }
-                                - { op: Not, operands: [ { field: [ head, hasChangedConstructsNoCause ] } ] }
-                        - literal: existing
-                        - literal: new
+                                - { op: Exists, operands: [ { field: [ head, sigB4 ] } ] }
+                                - { op: Exists, operands: [ { field: [ base, sigB4 ] } ] }
+                                - { op: NotEquals, operands: [ { field: [ head, sigB4 ] }, { literal: "" } ] }
+                                - { op: Equals, operands: [ { field: [ head, sigB4 ] }, { field: [ base, sigB4 ] } ] }
+                            - literal: ambiguous
+                            - literal: new
                     - op: If
                       operands:
                         - op: Equals
@@ -11200,10 +11306,18 @@ nodes:
                         - literal: paired
                     - op: If
                       operands:
-                        - field:
-                            - existingB5
+                        - field: [ existingB5 ]
                         - literal: existing
-                        - literal: new
+                        - op: If
+                          operands:
+                            - op: All
+                              operands:
+                                - { op: Exists, operands: [ { field: [ head, sigB5 ] } ] }
+                                - { op: Exists, operands: [ { field: [ base, sigB5 ] } ] }
+                                - { op: NotEquals, operands: [ { field: [ head, sigB5 ] }, { literal: "" } ] }
+                                - { op: Equals, operands: [ { field: [ head, sigB5 ] }, { field: [ base, sigB5 ] } ] }
+                            - literal: ambiguous
+                            - literal: new
                     - op: If
                       operands:
                         - op: Equals
@@ -11231,16 +11345,18 @@ nodes:
                         - literal: paired
                     - op: If
                       operands:
-                        - op: Any
+                        - field: [ existingB6 ]
+                        - literal: existing
+                        - op: If
                           operands:
-                            - field: [ existingB6 ]
                             - op: All
                               operands:
-                                - { op: Exists, operands: [ { field: [ head, hasChangedB6Uses ] } ] }
-                                - { op: Not, operands: [ { op: IsNull, operands: [ { field: [ head, hasChangedB6Uses ] } ] } ] }
-                                - { op: Not, operands: [ { field: [ head, hasChangedB6Uses ] } ] }
-                        - literal: existing
-                        - literal: new
+                                - { op: Exists, operands: [ { field: [ head, sigB6 ] } ] }
+                                - { op: Exists, operands: [ { field: [ base, sigB6 ] } ] }
+                                - { op: NotEquals, operands: [ { field: [ head, sigB6 ] }, { literal: "" } ] }
+                                - { op: Equals, operands: [ { field: [ head, sigB6 ] }, { field: [ base, sigB6 ] } ] }
+                            - literal: ambiguous
+                            - literal: new
                     - op: If
                       operands:
                         - op: Equals
@@ -13890,8 +14006,6 @@ nodes:
         - headSitesWith
         - headSitesBare
         - baseMethods
-        - baseMethodsTagged
-        - baseMethodsChanged
         - baseSiteNodes
         - baseSiteJoin
         - baseClauseRows
@@ -14047,15 +14161,13 @@ edges:
     to: headSitesBare.items
   - from: baseGraph.graph
     to: baseMethods.graph
-  - from: baseMethods.nodes
-    to: baseMethodsTagged.items
-  - from: baseMethodsTagged.states
-    to: baseMethodsChanged.items
+  - from: diff.diff
+    to: baseMethods.diff
   - from: baseGraph.graph
     to: baseSiteNodes.graph
   - from: baseSiteNodes.nodes
     to: baseSiteJoin.left
-  - from: baseMethodsChanged.matched
+  - from: baseMethods.nodes
     to: baseSiteJoin.right
   - from: baseSiteJoin.joined
     to: baseClauseRows.items
@@ -14063,7 +14175,7 @@ edges:
     to: baseClauseKept.items
   - from: baseClauseKept.matched
     to: baseClauseSites.items
-  - from: baseMethodsChanged.matched
+  - from: baseMethods.nodes
     to: baseFnRows.items
   - from: baseFnRows.states
     to: baseFnSites.items
@@ -14071,7 +14183,7 @@ edges:
     to: baseSites.clauses
   - from: baseFnSites.matched
     to: baseSites.functions
-  - from: baseMethodsChanged.matched
+  - from: baseMethods.nodes
     to: baseRoots.items
   - from: baseGraph.graph
     to: baseCallees.graph
@@ -14255,10 +14367,6 @@ edges:
     to: itemErrors.headSitesBare
   - from: baseMethods.errors
     to: itemErrors.baseMethods
-  - from: baseMethodsTagged.errors
-    to: itemErrors.baseMethodsTagged
-  - from: baseMethodsChanged.errors
-    to: itemErrors.baseMethodsChanged
   - from: baseSiteNodes.errors
     to: itemErrors.baseSiteNodes
   - from: baseSiteJoin.errors
@@ -14400,8 +14508,6 @@ edges:
     to: diagnostics.itemErrors
   - from: matchers.value
     to: headCalleeFacts.matchers
-  - from: diff.diff
-    to: baseMethodsTagged.diff
   - from: matchers.value
     to: baseCalleeFacts.matchers
   - from: matchers.value

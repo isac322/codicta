@@ -1,6 +1,7 @@
 import { readdir, readFile } from "node:fs/promises";
 import * as path from "node:path";
-import type { CpgExport, ExportedNode } from "./export-schema";
+import { appendNodes, type ColumnarCpg } from "./columns";
+import type { ExportedEdge, ExportedNode } from "./export-schema";
 import { normalizeSourcePath } from "./graph-index";
 
 export interface ArtifactBlockSummary {
@@ -77,9 +78,7 @@ export function matchIncludePatterns(relPath: string, patterns: readonly string[
 
 function computeLineStarts(text: string): number[] {
   const starts = [0];
-  for (let i = 0; i < text.length; i++) {
-    if (text.charCodeAt(i) === 10) starts.push(i + 1);
-  }
+  for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) starts.push(i + 1);
   return starts;
 }
 
@@ -376,12 +375,11 @@ function extractMissingDocPaths(
 /** Rule-agnostic structural block extraction based on file syntax family. */
 export function extractArtifactBlocks(file: string, text: string): ArtifactBlockSummary[] {
   const ext = path.posix.extname(file).toLowerCase();
-  const lineStarts = computeLineStarts(text);
-  if (ext === ".sql") return extractSqlStatements(text, lineStarts);
+  if (ext === ".sql") return extractSqlStatements(text, computeLineStarts(text));
   if (ext === ".md" || ext === ".mdx") return extractMarkdownSections(text);
   const isHcl = ext === ".tf" || ext === ".hcl";
   if (isHcl || ext === ".prisma" || ext === ".css" || ext === ".graphql" || ext === ".proto") {
-    return extractBraceBlocks(text, lineStarts, isHcl);
+    return extractBraceBlocks(text, computeLineStarts(text), isHcl);
   }
   return [];
 }
@@ -429,7 +427,8 @@ export async function scanArtifactFiles(
     } catch {
       continue;
     }
-    const lineCount = computeLineStarts(text).length;
+    let lineCount = 1;
+    for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) lineCount += 1;
     const name = path.posix.basename(rel);
     const ext = path.posix.extname(rel);
     const blocks = extractArtifactBlocks(rel, text);
@@ -452,24 +451,22 @@ export async function scanArtifactFiles(
   return out;
 }
 
-export function injectArtifactsIntoExport(
-  exported: CpgExport,
-  filesMap: Map<string, string>,
-  artifacts: readonly SynthesizedArtifactFile[],
-): Map<string, Record<string, unknown>> {
-  let maxId = 0n;
-  for (const node of exported.nodes) {
-    if (/^\d+$/.test(node.id)) {
-      const n = BigInt(node.id);
-      if (n > maxId) maxId = n;
-    }
-  }
-  let nextId = maxId + 1000000n;
-  const extraFields = new Map<string, Record<string, unknown>>();
+export interface ArtifactGraph {
+  columns: ColumnarCpg;
+  /** Structured record fields of the added nodes. */
+  fields: Map<string, Record<string, unknown>>;
+}
+
+/** Adds a FILE node per artifact and an ARTIFACT_BLOCK child per block. */
+export function withArtifacts(base: ColumnarCpg, artifacts: readonly SynthesizedArtifactFile[]): ArtifactGraph {
+  const fields = new Map<string, Record<string, unknown>>();
+  if (artifacts.length === 0) return { columns: base, fields };
+  let nextId = (base.ids.at(-1) ?? 0) + 1_000_000;
+  const nodes: ExportedNode[] = [];
+  const ast: ExportedEdge[] = [];
   for (const art of artifacts) {
-    if (!filesMap.has(art.file)) filesMap.set(art.file, art.text);
     const fileNodeId = String(++nextId);
-    const fileNode: ExportedNode = {
+    nodes.push({
       id: fileNodeId,
       label: "FILE",
       methodId: null,
@@ -486,9 +483,8 @@ export function injectArtifactsIntoExport(
         isExternal: false,
         lineNumberEnd: art.lineCount,
       },
-    };
-    exported.nodes.push(fileNode);
-    extraFields.set(fileNodeId, {
+    });
+    fields.set(fileNodeId, {
       file: art.file,
       name: art.name,
       ext: art.ext,
@@ -503,7 +499,7 @@ export function injectArtifactsIntoExport(
     for (let idx = 0; idx < art.blocks.length; idx++) {
       const b = art.blocks[idx]!;
       const blockNodeId = String(++nextId);
-      const blockNode: ExportedNode = {
+      nodes.push({
         id: blockNodeId,
         label: "ARTIFACT_BLOCK",
         methodId: null,
@@ -521,10 +517,9 @@ export function injectArtifactsIntoExport(
           controlStructureType: b.kind,
           lineNumberEnd: b.lineEnd,
         },
-      };
-      exported.nodes.push(blockNode);
-      exported.edges.ast.push([fileNodeId, blockNodeId]);
-      extraFields.set(blockNodeId, {
+      });
+      ast.push([fileNodeId, blockNodeId]);
+      fields.set(blockNodeId, {
         file: art.file,
         kind: b.kind,
         name: b.name,
@@ -535,5 +530,5 @@ export function injectArtifactsIntoExport(
       });
     }
   }
-  return extraFields;
+  return { columns: appendNodes(base, nodes, ast), fields };
 }

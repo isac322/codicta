@@ -90,6 +90,8 @@ export type SelectQueryConfig = {
   labels: string[];
   where?: CheckedOperand;
   intersectsDiff: boolean;
+  /** Keep every record of a changed file, unchanged lines included. Exclusive with `intersectsDiff`. */
+  inDiffFiles: boolean;
   diffSide: DiffSide;
   /** Opt-in: fill `rpcPath` on emitted METHOD records' call rows. */
   rpc?: TraverseRpcSpec;
@@ -435,7 +437,7 @@ function parseQuery(r: ConfigReader, config: Record<string, unknown>): TypedConf
     if (rpc !== undefined && !rpc.ok) return undefined;
     return { type: "query", config: rpc === undefined ? { op, label: labelValue } : { op, label: labelValue, rpc: rpc.spec } };
   }
-  if (!r.keys(config, ["op", "label", "where", "intersectsDiff", "diffSide", "rpc"])) return undefined;
+  if (!r.keys(config, ["op", "label", "where", "intersectsDiff", "inDiffFiles", "diffSide", "rpc"])) return undefined;
   const labels = typeof labelValue === "string" ? [labelValue] : labelValue;
   let ok = true;
   if (!Array.isArray(labels) || labels.length === 0 || !labels.every((label) => typeof label === "string" && label.length > 0)) {
@@ -445,12 +447,18 @@ function parseQuery(r: ConfigReader, config: Record<string, unknown>): TypedConf
   if (intersects !== undefined && typeof intersects !== "boolean") {
     ok = r.error(`${r.path}.intersectsDiff`, `'intersectsDiff' must be a boolean`) ?? false;
   }
+  const inFiles = r.value(config, "inDiffFiles");
+  if (inFiles !== undefined && typeof inFiles !== "boolean") {
+    ok = r.error(`${r.path}.inDiffFiles`, `'inDiffFiles' must be a boolean`) ?? false;
+  } else if (inFiles === true && intersects === true) {
+    ok = r.error(`${r.path}.inDiffFiles`, `'inDiffFiles' and 'intersectsDiff' are mutually exclusive`) ?? false;
+  }
   const side = r.value(config, "diffSide");
   if (side !== undefined && side !== "head" && side !== "base") {
     ok = r.error(`${r.path}.diffSide`, `'diffSide' must be "head" or "base"`) ?? false;
   }
-  if (side !== undefined && intersects !== true) {
-    ok = r.error(`${r.path}.diffSide`, `'diffSide' requires 'intersectsDiff: true'`) ?? false;
+  if (side !== undefined && intersects !== true && inFiles !== true) {
+    ok = r.error(`${r.path}.diffSide`, `'diffSide' requires 'intersectsDiff: true' or 'inDiffFiles: true'`) ?? false;
   }
   const where = r.value(config, "where") === undefined ? null : r.operand(config, "where", { query: true });
   const rpc = parseRpcOption(r, config, `${r.path}.rpc`);
@@ -461,6 +469,7 @@ function parseQuery(r: ConfigReader, config: Record<string, unknown>): TypedConf
     op,
     labels: stringLabels,
     intersectsDiff: intersects === true,
+    inDiffFiles: inFiles === true,
     diffSide: side === "base" ? "base" : "head",
   };
   if (where !== null) select.where = where;
@@ -629,7 +638,7 @@ export function inputPorts(typed: TypedConfig): InputPortContract[] {
     case "query":
       return typed.config.op === "enclosing"
         ? [GRAPH_PORT, { name: "roots", mode: "items", type: ANALYZER_RECORD_TYPE, required: true }]
-        : [GRAPH_PORT, { name: "diff", mode: "single", type: named("Diff"), required: typed.config.intersectsDiff }];
+        : [GRAPH_PORT, { name: "diff", mode: "single", type: named("Diff"), required: typed.config.intersectsDiff || typed.config.inDiffFiles }];
     case "traverse":
       return [GRAPH_PORT, { name: "roots", mode: "items", type: ANALYZER_RECORD_TYPE, required: true }];
     case "filter":

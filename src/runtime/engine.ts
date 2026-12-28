@@ -1,16 +1,20 @@
 import { disposeWorktree, diff as gitDiff, materialize } from "../nodes/git";
+import type { SnapshotLease } from "../nodes/git-snapshots";
 import { envelope, getItems, makeItem, snapshot } from "../nodes/items";
 import { executeCollection } from "../nodes/records";
 import { MISSING, OperandError, canonicalKey, type OperandNode } from "../operand";
 import { evaluateOperandTree } from "../operand/evaluate";
-import { defineOwn, type JsonObject } from "../operand/json";
+import { defineOwn, readComputed, type JsonObject } from "../operand/json";
 import { matchIncludePatterns } from "../providers/analyzer/artifact-index";
-import { freezeDataTree, queryAnalyzer, traverseAnalyzer } from "../providers/analyzer/boundary";
+import { freezeDataTree, queryAnalyzer, traverseAnalyzer, type SelectHints, type SelectWhere } from "../providers/analyzer/boundary";
 import { JOERN_LANGUAGES, parseJoernLanguage } from "../spec/analyzer-options";
+import { diffSidePaths, sourceInDiffFiles } from "../spec/diff-scope";
 import { ProviderError, isRetryable } from "../spec/errors";
 import type { PortRef, ResolvedNode, ValidatedGraph } from "../spec/graph";
 import type { CheckedOperand, NamedOperand } from "../spec/catalog";
 import type {
+  AnalyzerBuildInfo,
+  AnalyzerBuildMeta,
   AnalyzerGraph,
   AnalyzerProvider,
   AnalyzerRecord,
@@ -32,13 +36,13 @@ import type {
   WorktreeDir,
 } from "../spec/types";
 import type { ResolvedRunOptions } from "./options";
-import { intersectsDiff, isAnalyzerGraph, isAnalyzerRecord, isDiff, isWorktreeDir, recordSource } from "./values";
+import { intersectsDiff as recordIntersectsDiff, isAnalyzerGraph, isAnalyzerRecord, isDiff, isWorktreeDir, recordSource } from "./values";
 
-type SelectKeys = NonNullable<QueryOp["keys"]>;
+type SelectKeys = NonNullable<SelectHints["keys"]>;
 
+/** The inner joins a select feeds; a record that matches none of their keys has no effect. */
 interface SelectJoin {
   field: SelectKeys["field"];
-  wherePaths: readonly (readonly string[])[];
   sources: Array<{ port: PortRef; key: CheckedOperand }>;
 }
 
@@ -78,10 +82,6 @@ function selectJoin(graph: ValidatedGraph, node: ResolvedNode): SelectJoin | und
   if (node.typed.type !== "query" || node.typed.config.op !== "select") return undefined;
   const targets = node.outputs.find((port) => port.name === "nodes")?.targets;
   if (targets === undefined || targets.length === 0) return undefined;
-  const where = node.typed.config.where;
-  const wherePaths: string[][] = [];
-  if (where !== undefined && !collectWherePaths(where.tree, wherePaths)) return undefined;
-
   let field: SelectKeys["field"] | undefined;
   const sources: SelectJoin["sources"] = [];
   for (const target of targets) {
@@ -99,7 +99,7 @@ function selectJoin(graph: ValidatedGraph, node: ResolvedNode): SelectJoin | und
     field = raw;
     sources.push({ port: source, key: left ? join.typed.config.rightKey : join.typed.config.leftKey });
   }
-  return field === undefined ? undefined : { field, wherePaths, sources };
+  return field === undefined ? undefined : { field, sources };
 }
 
 interface SelectJoinPlan {
@@ -180,15 +180,44 @@ function keyUnion(plan: SelectJoin, runtimes: Readonly<Record<string, NodeRuntim
     const runtime = runtimes[port.nodeId];
     if (runtime?.status !== "ok" || runtime.errorCount !== 0) return undefined;
     try {
-      for (const item of getItems(values.get(`${port.nodeId}.${port.port}`))) {
-        keys.add(canonicalKey(evaluateOperandTree(key.tree, { field: item.value, meta: envelope(item) })));
-      }
+      readComputed(() => {
+        for (const item of getItems(values.get(`${port.nodeId}.${port.port}`))) {
+          keys.add(canonicalKey(evaluateOperandTree(key.tree, { field: item.value, meta: envelope(item) })));
+        }
+      });
     } catch {
-      // Let the unchanged join report the original key error in input order.
+      // Let the unchanged join compute lazy keys and report the original key error in input order.
       return undefined;
     }
   }
   return keys;
+}
+
+function whereHint(where: CheckedOperand): SelectWhere {
+  const { tree } = where;
+  const paths: string[][] = [];
+  const shallow = collectWherePaths(tree, paths);
+  const conjuncts: Array<SelectWhere["conjuncts"][number]> = [];
+  const parts = tree.kind === "op" && tree.op === "All" ? tree.operands : [tree];
+  for (const part of parts) {
+    const read: string[][] = [];
+    if (!collectWherePaths(part, read)) break;
+    const [path] = read;
+    if (path === undefined || read.some((other) => other.length !== path.length || other.some((name, i) => name !== path[i]))) break;
+    conjuncts.push({
+      path,
+      total: part.kind === "op" && part.op === "Exists" && part.operands.every(({ kind }) => kind === "node"),
+      test: (record) => {
+        try {
+          const result = evaluateOperandTree(part, { node: record });
+          return typeof result === "boolean" ? result : undefined;
+        } catch {
+          return undefined;
+        }
+      },
+    });
+  }
+  return { ...(shallow ? { paths } : {}), conjuncts, exhaustive: conjuncts.length === parts.length, test: (record) => matchesWhere(record, where) };
 }
 
 interface Failure {
@@ -211,6 +240,7 @@ class NodeState {
   readonly errorItems: Item[] = [];
   readonly routedErrors: RuntimeError[] = [];
   readonly incomplete: RuntimeIncomplete[] = [];
+  build?: AnalyzerBuildInfo;
 
   constructor(readonly node: ResolvedNode) {}
 
@@ -244,7 +274,8 @@ export class Run {
   readonly #outputs: Record<string, Record<string, unknown>> = {};
   readonly #graphs: Array<{ nodeId: string; graph: AnalyzerGraph }> = [];
   readonly #graphRevisions = new Map<string, string>();
-  readonly #worktrees: Array<{ nodeId: string; dir: WorktreeDir }> = [];
+  /** `lease` is set when the caller's `providers.git` owns the directory instead of this run. */
+  readonly #worktrees: Array<{ nodeId: string; repo: string; dir: WorktreeDir; lease: SnapshotLease | undefined }> = [];
   #jevCalls = 0;
   #aborted = false;
   #current: string | undefined;
@@ -296,7 +327,7 @@ export class Run {
       // Cleanup is part of the run's wall time; a run that crossed its deadline never reports "completed".
       this.#checkDeadline();
     }
-    freezeDataTree(this.#outputs);
+    Object.freeze(this.#outputs);
     return {
       outputs: this.#outputs,
       runtime: {
@@ -342,9 +373,10 @@ export class Run {
         this.#errors.push({ nodeId, kind: "provider", message: `cleanup failed: ${describeFailure(error).message}`, routed: false });
       }
     }
-    for (const { nodeId, dir } of this.#worktrees.toReversed()) {
+    for (const { nodeId, dir, lease } of this.#worktrees.toReversed()) {
       try {
-        await disposeWorktree(ctx, dir);
+        if (lease === undefined) await disposeWorktree(ctx, dir);
+        else lease.release();
       } catch (error) {
         this.#errors.push({ nodeId, kind: "provider", message: `cleanup failed: ${describeFailure(error).message}`, routed: false });
       }
@@ -384,6 +416,7 @@ export class Run {
     this.#checkDeadline();
     const runtime: NodeRuntime = { status: "ok", durationMs: performance.now() - started, retries: state.retries };
     if (inputCount !== undefined) runtime.inputCount = inputCount;
+    if (state.build !== undefined) runtime.build = state.build;
     this.#nodes[node.id] = runtime;
 
     if (this.#aborted) {
@@ -522,8 +555,10 @@ export class Run {
       case "git.materialize": {
         const repo = requireString(inputs, "repo");
         const revision = requireString(inputs, "revision");
-        const dir = await this.#attempt(state, () => materialize(this.#ctx, repo, revision));
-        this.#worktrees.push({ nodeId: node.id, dir });
+        const { git } = this.#options;
+        const lease = git === undefined ? undefined : await this.#attempt(state, () => git.materialize(this.#ctx, repo, revision));
+        const dir = lease?.dir ?? await this.#attempt(state, () => materialize(this.#ctx, repo, revision));
+        this.#worktrees.push({ nodeId: node.id, repo, dir, lease });
         state.ports.set("dir", dir);
         return;
       }
@@ -531,7 +566,10 @@ export class Run {
         const repo = requireString(inputs, "repo");
         const base = requireString(inputs, "base");
         const head = requireString(inputs, "head");
-        const diff = await this.#attempt(state, () => gitDiff(this.#ctx, repo, base, head));
+        const { git } = this.#options;
+        const diff = await this.#attempt(state, () =>
+          git === undefined ? gitDiff(this.#ctx, repo, base, head) : git.diff(this.#ctx, repo, base, head),
+        );
         state.ports.set("diff", diff);
         if (node.outputs.some((port) => port.name === "files" && port.targets.length > 0)) {
           state.ports.set("files", diff.files.map((file, index) =>
@@ -545,6 +583,14 @@ export class Run {
         const dir = isWorktreeDir(dirValue) ? dirValue.path : dirValue;
         if (typeof dir !== "string") throw new ProviderError("provider", "analyzer.build 'dir' must be a WorktreeDir or path string");
         const revision = isWorktreeDir(dirValue) ? dirValue.revision : undefined;
+        const meta: AnalyzerBuildMeta = {};
+        if (revision !== undefined) meta.revision = revision;
+        const worktree = this.#worktrees.find((candidate) => candidate.dir.path === dir);
+        if (worktree !== undefined) {
+          meta.repo = worktree.repo;
+          // A run-owned directory is gone when the run ends, so only a shared one can be retained.
+          if (worktree.lease !== undefined) meta.retain = worktree.lease.retain;
+        }
         const provider = this.#analyzer();
         const inherited: unknown = inputs.get("includeFiles");
         if (inherited !== undefined && (!Array.isArray(inherited) || !inherited.every((value: unknown) => typeof value === "string"))) {
@@ -573,10 +619,9 @@ export class Run {
                 ...(inherited === undefined ? {} : { includeFiles: inherited }),
                 ...(inputLanguage === undefined ? {} : { language: inputLanguage }),
               };
-        const graph = await this.#attempt(state, () =>
-          provider.build(this.#ctx, dir, options, revision === undefined ? undefined : { revision }),
-        );
+        const graph = await this.#attempt(state, () => provider.build(this.#ctx, dir, options, meta));
         this.#graphs.push({ nodeId: node.id, graph });
+        if (graph.build !== undefined) state.build = { ...graph.build };
         if (revision !== undefined) this.#graphRevisions.set(graph.id, revision);
         state.ports.set("graph", graph);
         const scopedDiff = inputs.get("scopeDiff");
@@ -727,6 +772,8 @@ export class Run {
       case "output": {
         const ports: Record<string, unknown> = {};
         for (const declared of typed.config.inputs) defineOwn(ports, declared.name, inputs.get(declared.name));
+        // Detach the output from the run's graphs while a failing lazy field is still this node's error.
+        freezeDataTree(ports);
         defineOwn(this.#outputs, typed.config.name, ports);
         return;
       }
@@ -767,35 +814,38 @@ export class Run {
       return;
     }
 
-    // `select` is a single-mode node (RFC §5.3): `where`/`intersectsDiff` run here, and an
+    // `select` is a single-mode node (RFC §5.3): `where` and the diff scope run here, and an
     // evaluation error is a node-level failure. Zero surviving records is a normal empty output.
-    const { labels, where, diffSide } = config;
-    const diff = config.intersectsDiff ? requireDiff(inputs.get("diff")) : undefined;
+    const { labels, where, diffSide, intersectsDiff, inDiffFiles } = config;
+    const diff = intersectsDiff || inDiffFiles ? requireDiff(inputs.get("diff")) : undefined;
+    const files = diff !== undefined && inDiffFiles ? diffSidePaths(diff, diffSide) : undefined;
     const plan = this.#schedule.joins.get(node.id);
-    const values = plan === undefined ? undefined : keyUnion(plan, this.#nodes, this.#values);
+    const keys = plan === undefined ? undefined : keyUnion(plan, this.#nodes, this.#values);
+    const op: QueryOp = {
+      op: "select",
+      label: labels,
+      ...(config.rpc === undefined ? {} : { rpc: config.rpc }),
+      ...(files !== undefined ? { files } : diff !== undefined ? { scope: { diff, side: diffSide } } : {}),
+    };
+    const hints: SelectHints = {
+      ...(where === undefined ? {} : { where: whereHint(where) }),
+      ...(plan === undefined || keys === undefined ? {} : { keys: { field: plan.field, values: keys } }),
+    };
+    // A provider that takes the hints reports positions in the unpruned select, so lineage does not change.
     const { records, ordinals } = await this.#attempt(state, async () => {
-      const op: QueryOp = {
-        op: "select",
-        label: labels,
-        ...(config.rpc === undefined ? {} : { rpc: config.rpc }),
-        ...(diff === undefined ? {} : { scope: { diff, side: diffSide } }),
-      };
-      if (plan === undefined || values === undefined) return { records: await queryAnalyzer(this.#ctx, provider, graph, op) };
-      // The provider may ignore the hint. If used, its ordinals include records
-      // where accepted but the join cannot match, so matched lineage is unchanged.
       const ordinals: number[] = [];
-      op.keys = {
-        field: plan.field,
-        values,
-        ...(where === undefined ? {} : {
-          where: { paths: plan.wherePaths, test: (record) => keepRecord(record, where, undefined, diffSide) },
-        }),
+      const records = await queryAnalyzer(this.#ctx, provider, graph, op, {
+        ...hints,
         recordOrdinal: (ordinal) => { ordinals.push(ordinal); },
-      };
-      return { records: await queryAnalyzer(this.#ctx, provider, graph, op), ordinals };
+      });
+      return { records, ordinals: ordinals.length === records.length ? ordinals : undefined };
     });
     for (const [index, record] of records.entries()) {
-      if (keepRecord(record, where, diff, diffSide)) emit(record, [], ordinals?.[index]);
+      if (!isAnalyzerRecord(record)) throw new ProviderError("provider", "analyzer returned a malformed record");
+      if (files !== undefined && !sourceInDiffFiles(record.source, files)) continue;
+      if (diff !== undefined && files === undefined && !recordIntersectsDiff(record, diff, diffSide)) continue;
+      if (where !== undefined && !matchesWhere(record, where)) continue;
+      emit(record, [], ordinals?.[index]);
     }
     state.ports.set("nodes", outputs);
   }
@@ -818,10 +868,7 @@ function requireDiff(value: unknown): Diff {
   return value;
 }
 
-function keepRecord(record: AnalyzerRecord, where: CheckedOperand | undefined, diff: Diff | undefined, side: DiffSide): boolean {
-  if (!isAnalyzerRecord(record)) throw new ProviderError("provider", "analyzer returned a malformed record");
-  if (diff !== undefined && !intersectsDiff(record, diff, side)) return false;
-  if (where === undefined) return true;
+function matchesWhere(record: AnalyzerRecord, where: CheckedOperand): boolean {
   const result = evaluateOperandTree(where.tree, { node: record });
   if (typeof result !== "boolean") throw new OperandError("type", "query 'where' did not produce a boolean");
   return result;

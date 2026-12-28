@@ -1,11 +1,11 @@
 #!/usr/bin/env bun
 import { execFileSync } from "node:child_process";
-import { statSync, writeFileSync } from "node:fs";
-import * as os from "node:os";
+import { writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   CloudflareClefProvider,
+  GitSnapshots,
   HttpJevProvider,
   JoernAnalyzerProvider,
   loadRepoRules,
@@ -19,6 +19,7 @@ import {
   type JevRequest,
   type RunResult,
 } from "../src/api";
+import { joernConfig, snapshotOptions } from "./joern-config";
 import { isItem } from "../src/nodes/items";
 import { isPlainObject } from "../src/operand/json";
 import { matchIncludePatterns } from "../src/providers/analyzer/artifact-index";
@@ -419,40 +420,12 @@ async function main(): Promise<void> {
     process.exit(2);
   }
   jev.assertConfigured();
-  const resolveJoernHome = (): string | undefined => {
-    const candidates = [process.env.JOERN_HOME, process.env.JOERN_PATH].filter((v): v is string => typeof v === "string" && v !== "");
-    for (const candidate of candidates) {
-      const resolved = path.resolve(candidate);
-      try {
-        return statSync(resolved).isDirectory() ? resolved : path.dirname(resolved);
-      } catch {
-        // try the next candidate
-      }
-    }
-    return undefined;
-  };
-  const joernHome = resolveJoernHome();
-  if (joernHome === undefined) {
+  const analyzerConfig = joernConfig();
+  if (analyzerConfig === undefined) {
     console.error("run-repo-rules: set JOERN_HOME or JOERN_PATH");
     process.exit(2);
   }
-  const env: Record<string, string> = {
-    PATH: process.env.PATH ?? "/usr/bin:/bin",
-    HOME: process.env.HOME ?? os.homedir(),
-    TMPDIR: process.env.TMPDIR ?? os.tmpdir(),
-  };
-  for (const key of ["LANG", "CARGO_HOME", "RUSTUP_HOME", "GOPATH", "GOMODCACHE", "GOROOT", "GOCACHE"] as const) {
-    const value = process.env[key];
-    if (typeof value === "string" && value !== "") env[key] = value;
-  }
-  const analyzer = new JoernAnalyzerProvider({
-    joernHome,
-    env,
-    ...(typeof process.env.JAVA_HOME === "string" && process.env.JAVA_HOME !== "" ? { javaHome: process.env.JAVA_HOME } : {}),
-    ...(typeof process.env.JAVA_MAX_HEAP === "string" && process.env.JAVA_MAX_HEAP !== ""
-      ? { maxHeap: process.env.JAVA_MAX_HEAP }
-      : {}),
-  });
+  const analyzer = new JoernAnalyzerProvider(analyzerConfig);
 
   const ruleResults: Array<Record<string, unknown>> = [];
   const allFindings: Array<Record<string, unknown>> = [];
@@ -489,69 +462,78 @@ async function main(): Promise<void> {
     removedByFile.set(key, result);
     return result;
   };
-  for (const entry of loaded.rules) {
-    const r0 = performance.now();
-    const c0 = meteredJev.calls;
-    const in0 = meteredJev.inputTokens;
-    const out0 = meteredJev.outputTokens;
-    const res = await runGraph(
-      entry.spec,
-      {
-        repo: absDir,
-        base,
-        head,
-        profile: entry.profile,
-        matchers: entry.matchers,
-      },
-      {
-        providers: { analyzer, jev: meteredJev },
-      },
-    );
-    const findings = outputItems(res, "findings").map(summarizeReportItem);
-    const uncertain = outputItems(res, "uncertain").map(summarizeReportItem);
-    const clean = outputItems(res, "clean").map(summarizeReportItem);
-    const excluded = outputItems(res, "excluded");
-    const graphIncludes = entry.spec.nodes
-      .filter((node) => node.type === "analyzer.build")
-      .map((node) => asObject(node.config.options).includeFiles);
-    const incomplete = summarizeIncomplete(res, entry.binding.id, entry.spec.name ?? entry.binding.rule, {
-      files: () => [...new Set(changedFiles.filter((file) => matchIncludePatterns(file, entry.binding.filePatterns)))].sort(),
-      locate,
-      deletion: {
-        includes: (file) => matchIncludePatterns(file, entry.binding.filePatterns) && !excludesPath(file, entry.matchers) &&
-          graphIncludes.some((patterns) => !Array.isArray(patterns) ||
-            matchIncludePatterns(file, patterns.filter((pattern: unknown): pattern is string => typeof pattern === "string"))),
-        removed,
-      },
-    });
-    allIncomplete.push(...incomplete);
+  // Every rule reads the same two commits.
+  const git = new GitSnapshots(snapshotOptions());
+  try {
+    for (const entry of loaded.rules) {
+      const r0 = performance.now();
+      const c0 = meteredJev.calls;
+      const in0 = meteredJev.inputTokens;
+      const out0 = meteredJev.outputTokens;
+      const res = await runGraph(
+        entry.spec,
+        {
+          repo: absDir,
+          base,
+          head,
+          profile: entry.profile,
+          matchers: entry.matchers,
+        },
+        {
+          providers: { analyzer, jev: meteredJev, git },
+        },
+      );
+      const findings = outputItems(res, "findings").map(summarizeReportItem);
+      const uncertain = outputItems(res, "uncertain").map(summarizeReportItem);
+      const clean = outputItems(res, "clean").map(summarizeReportItem);
+      const excluded = outputItems(res, "excluded");
+      const graphIncludes = entry.spec.nodes
+        .filter((node) => node.type === "analyzer.build")
+        .map((node) => asObject(node.config.options).includeFiles);
+      const incomplete = summarizeIncomplete(res, entry.binding.id, entry.spec.name ?? entry.binding.rule, {
+        files: () => [...new Set(changedFiles.filter((file) => matchIncludePatterns(file, entry.binding.filePatterns)))].sort(),
+        locate,
+        deletion: {
+          includes: (file) => matchIncludePatterns(file, entry.binding.filePatterns) && !excludesPath(file, entry.matchers) &&
+            graphIncludes.some((patterns) => !Array.isArray(patterns) ||
+              matchIncludePatterns(file, patterns.filter((pattern: unknown): pattern is string => typeof pattern === "string"))),
+          removed,
+        },
+      });
+      allIncomplete.push(...incomplete);
 
-    for (const f of findings) allFindings.push({ bindingId: entry.binding.id, ...f });
-    for (const u of uncertain) allUncertain.push({ bindingId: entry.binding.id, ...u });
-    for (const c of clean) allClean.push({ bindingId: entry.binding.id, ...c });
+      for (const f of findings) allFindings.push({ bindingId: entry.binding.id, ...f });
+      for (const u of uncertain) allUncertain.push({ bindingId: entry.binding.id, ...u });
+      for (const c of clean) allClean.push({ bindingId: entry.binding.id, ...c });
 
-    ruleResults.push({
-      id: entry.binding.id,
-      rule: entry.binding.rule,
-      profile: entry.binding.profile,
-      status: res.runtime.status,
-      elapsedMs: Math.round(performance.now() - r0),
-      counts: {
-        findings: findings.length,
-        uncertain: uncertain.length,
-        clean: clean.length,
-        excluded: excluded.length,
-        incomplete: incomplete.length,
-      },
-      jevUsage: {
-        calls: meteredJev.calls - c0,
-        inputTokens: meteredJev.inputTokens - in0,
-        outputTokens: meteredJev.outputTokens - out0,
-      },
-      errors: res.runtime.errors.map((e) => ({ nodeId: e.nodeId, kind: e.kind, message: e.message.slice(0, 500) })),
-      findings,
-      uncertain,
-    });
+      ruleResults.push({
+        id: entry.binding.id,
+        rule: entry.binding.rule,
+        profile: entry.binding.profile,
+        status: res.runtime.status,
+        elapsedMs: Math.round(performance.now() - r0),
+        counts: {
+          findings: findings.length,
+          uncertain: uncertain.length,
+          clean: clean.length,
+          excluded: excluded.length,
+          incomplete: incomplete.length,
+        },
+        jevUsage: {
+          calls: meteredJev.calls - c0,
+          inputTokens: meteredJev.inputTokens - in0,
+          outputTokens: meteredJev.outputTokens - out0,
+        },
+        errors: res.runtime.errors.map((e) => ({ nodeId: e.nodeId, kind: e.kind, message: e.message.slice(0, 500) })),
+        findings,
+        uncertain,
+      });
+    }
+  } finally {
+    // Idle indexes keep their snapshot directories, so they go first.
+    const ctx = { signal: new AbortController().signal };
+    await analyzer.close(ctx);
+    await git.dispose(ctx);
   }
 
   const elapsedMs = Math.round(performance.now() - t0);
