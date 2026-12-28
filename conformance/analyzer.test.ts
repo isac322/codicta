@@ -1044,6 +1044,26 @@ describe("METHOD structural facts", () => {
     ]);
   });
 
+  test("a captured use inside a method that references itself is collected once", async () => {
+    // jssrc links a local that shares its method's name to that METHOD (`const alias = …` inside `alias`).
+    const param = t("METHOD_PARAMETER_IN", { name: "err", index: 1, code: "err" });
+    const outer = tid(
+      "1950",
+      "METHOD",
+      { name: "outer", fullName: "a.ts::outer" },
+      param,
+      t("BLOCK", {}, tid("1951", "METHOD_REF", { code: "inner" })),
+    );
+    const inner = tid(
+      "1960",
+      "METHOD",
+      { name: "inner", fullName: "a.ts::outer:inner" },
+      t("BLOCK", {}, callT("1961", "use", "use(err)", -1, ident("use", -1), ident("this", 0), ident("err", 1)), tid("1962", "METHOD_REF", { code: "inner" })),
+    );
+    const g = await factsIndex([outer, inner], [["1951", "1960"], ["1962", "1960"]]);
+    expect(g.record("1950").fields.paramUses).toEqual([expect.objectContaining({ access: "passed-to-call", method: "use", inNestedMethodId: "1960" })]);
+  });
+
   test("Error normalization marks the instanceof guard and non-Error fallback construction", async () => {
     const code = "error instanceof Error ? error : new Error(String(error))";
     const normalize = methodT(

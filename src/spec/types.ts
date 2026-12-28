@@ -393,7 +393,12 @@ export interface RunResult {
   outputs: Record<string, Record<string, unknown>>;
   runtime: {
     schemaVersion: string;
-    status: "completed" | "aborted";
+    /**
+     * `completed`: every declared output exists. `failed`: the run finished, but
+     * a routed node failure left at least one declared output missing.
+     * `aborted`: the run stopped early.
+     */
+    status: "completed" | "failed" | "aborted";
     nodes: Record<string, NodeRuntime>;
     errors: RuntimeError[];
     incomplete: RuntimeIncomplete[];

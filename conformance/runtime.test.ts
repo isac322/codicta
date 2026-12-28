@@ -455,7 +455,7 @@ edges:
 `,
       { rows: ROWS },
     );
-    expect(result.runtime.status).toBe("completed");
+    expect(result.runtime.status).toBe("failed");
     expect(result.runtime.nodes.byMissing?.status).toBe("failed");
     expect(result.runtime.nodes.summary).toMatchObject({ status: "skipped", skippedBecause: ["byMissing"] });
     expect(result.runtime.nodes.out).toMatchObject({ status: "skipped", skippedBecause: ["summary"] });

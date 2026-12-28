@@ -113,6 +113,7 @@ Use `listBuiltinRules()` and `getBuiltinRulesDir()` to discover or load rules bu
 Key runtime behavior:
 
 - `runGraph` validates the graph spec, declared inputs, and provider configuration before launching subprocesses or HTTP requests, returning an `aborted` status on failure instead of throwing.
+- `runtime.status` is `completed` only when every declared output exists. A run whose routed node failure leaves an output missing reports `failed`; treat both `failed` and `aborted` as "no verdict", never as "no findings".
 - Temporary snapshot worktrees and Joern subprocesses created during `git.materialize` and `analyzer.build` are cleaned up when the run finishes without modifying the target repository.
 - Provider credentials stay out of logs, errors, and serialized `RunResult` payloads.
 - `RunResult` outputs, Jev request state, and records returned by direct analyzer `query`/`traverse` calls are frozen: a provider index shares records across runs, so copy a value before modifying it.

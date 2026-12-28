@@ -279,7 +279,7 @@ async function main(): Promise<void> {
   }
   console.log(`result artifact: ${outputPath}`);
 
-  process.exit(result.runtime.status === "aborted" || result.runtime.errors.length > 0 ? 1 : 0);
+  process.exit(result.runtime.status !== "completed" || result.runtime.errors.length > 0 ? 1 : 0);
 }
 
 await main();

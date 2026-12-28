@@ -301,12 +301,17 @@ export class Run {
       outputs: this.#outputs,
       runtime: {
         schemaVersion: this.#graph.schemaVersion,
-        status: this.#aborted ? "aborted" : "completed",
+        status: this.#aborted ? "aborted" : this.#missesOutput() ? "failed" : "completed",
         nodes: reordered ? orderedRuntimes(this.#graph, this.#nodes) : this.#nodes,
         errors: this.#errors,
         incomplete: this.#incomplete,
       },
     };
+  }
+
+  /** An output node that did not run leaves its declared name out of `outputs`. */
+  #missesOutput(): boolean {
+    return [...this.#graph.nodes.values()].some((node) => node.typed.type === "output" && this.#nodes[node.id]?.status !== "ok");
   }
 
   /** Single budget abort record, shared by the timer and every deadline check. */

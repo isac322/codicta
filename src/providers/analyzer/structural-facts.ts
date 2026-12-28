@@ -1588,6 +1588,7 @@ export class StructuralFacts {
     exclude: ReadonlySet<string>,
     nestedIn: string | null,
     entries: Array<{ id: string; use: ParamUse }>,
+    visited: ReadonlySet<string>,
   ): void {
     const pure = direct.access === "bare" && direct.transforms.length === 0;
     let reassigned: string | undefined;
@@ -1622,8 +1623,9 @@ export class StructuralFacts {
       });
     }
     for (const frame of this.captureFrames(scope, alias.name, exclude)) {
+      if (visited.has(frame.methodId)) continue;
       if (this.order(alias.lhs, frame.refId) >= 0 || (reassigned !== undefined && this.order(frame.refId, reassigned) >= 0)) continue;
-      this.aliasUses(frame.scope, alias, direct, new Set(), frame.methodId, entries);
+      this.aliasUses(frame.scope, alias, direct, new Set(), frame.methodId, entries, new Set([...visited, frame.methodId]));
     }
   }
 
@@ -1638,6 +1640,7 @@ export class StructuralFacts {
     param: string,
     exclude: ReadonlySet<string>,
     nestedIn: string | null = null,
+    visited: ReadonlySet<string> = new Set(scope.slice(0, 1).flatMap((id) => this.view.node(id).methodId ?? [])),
   ): { entries: Array<{ id: string; use: ParamUse }>; aliases: string[] } {
     const entries: Array<{ id: string; use: ParamUse }> = [];
     const aliases: string[] = [];
@@ -1651,10 +1654,12 @@ export class StructuralFacts {
       const alias = this.aliasOf(direct.outer);
       if (alias === undefined) continue;
       if (!aliases.includes(alias.name)) aliases.push(alias.name);
-      this.aliasUses(scope, alias, use, exclude, nestedIn, entries);
+      this.aliasUses(scope, alias, use, exclude, nestedIn, entries, visited);
     }
     for (const frame of this.captureFrames(scope, param, exclude)) {
-      entries.push(...this.collectUses(frame.scope, param, new Set(), frame.methodId).entries);
+      // A local sharing its method's name is a METHOD_REF to that method: never re-enter one.
+      if (visited.has(frame.methodId)) continue;
+      entries.push(...this.collectUses(frame.scope, param, new Set(), frame.methodId, new Set([...visited, frame.methodId])).entries);
     }
     entries.sort((x, y) => this.order(x.id, y.id));
     return { entries, aliases };
