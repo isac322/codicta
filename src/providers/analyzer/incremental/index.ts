@@ -124,7 +124,7 @@ export interface RebuiltGraphs {
   key: CpgExportKey;
 }
 
-export type IncrementalOutcome = { snapshot: CpgSnapshot } | { fallback: AnalyzerBuildFallback };
+export type IncrementalOutcome = { snapshot: CpgSnapshot } | { fallback: AnalyzerBuildFallback; detail?: string };
 
 /** Builds graphs of a revision from the closest prebuilt default-branch graph. */
 export class IncrementalBuilds {
@@ -223,9 +223,11 @@ export class IncrementalBuilds {
     try {
       if (!(await this.toolchain.supported())) return { fallback: "unsupportedJoern" };
       return await this.rebuild(ctx, target, meta.repo, meta.revision, publish);
-    } catch {
+    } catch (error) {
       ctx.signal.throwIfAborted();
-      return { fallback: "sidecarFailed" };
+      const log = error instanceof ProviderError ? error.detail?.trim() : undefined;
+      const message = error instanceof Error ? error.message : String(error);
+      return { fallback: "sidecarFailed", detail: log ? `${message}\n${log}` : message };
     }
   }
 

@@ -333,9 +333,9 @@ describe("sidecar process", () => {
   }
   const outcome = (work: Promise<void>): Promise<unknown> => work.then(() => "answered", (error: unknown) => error);
   test("a JVM that closes its output or exits fails its requests and leaves no process behind", async () => {
-    for (const end of ["exec >&-; sleep 60", "sleep 60 & exit 1"]) {
+    for (const [end, status] of [["exec >&-; sleep 60", "signal SIGKILL"], ["sleep 60 & exit 1", "exit code 1"]]) {
       const sidecar = await sidecarRunning(`read line; ${end}`);
-      expect(await outcome(sidecar.rebuild(CTX, request))).toMatchObject({ message: "incremental sidecar exited" });
+      expect(await outcome(sidecar.rebuild(CTX, request))).toMatchObject({ message: `incremental sidecar exited with ${status}` });
       await sidecar.close();
     }
   }, 10_000);
@@ -563,6 +563,20 @@ describe.skipIf(joernHome === undefined || joernHome === "")("incremental builds
     const analyzer = provider("damaged");
     expect(await buildInfo(analyzer, commits.get("edited") ?? "")).toEqual({ mode: "whole", reason: "invalidArtifact" });
     expect(await artifactsIn(join(root, "damaged"))).toEqual([]);
+  }, 300_000);
+
+  test("a copied directory still rebuilds from its graph", async () => {
+    await cp(join(root, "base"), join(root, "copied"), { recursive: true });
+    expect(await buildInfo(provider("copied"), commits.get("edited") ?? "")).toEqual({ mode: "incremental" });
+  }, 300_000);
+
+  test("a failed rebuild is a whole build that says why", async () => {
+    await cp(join(root, "base"), join(root, "broken"), { recursive: true });
+    const [sidecar = ""] = (await readdir(join(root, "broken"))).filter((name) => name.startsWith("sidecar-"));
+    for (const name of await readdir(join(root, "broken", sidecar))) await writeFile(join(root, "broken", sidecar, name), "");
+    expect(await buildInfo(provider("broken"), commits.get("edited") ?? "")).toEqual({
+      mode: "whole", reason: "sidecarFailed", detail: expect.stringMatching(/^incremental sidecar exited with exit code 1\n[^]*codicta\.incremental\.Main/),
+    });
   }, 300_000);
 
   test("aborting stops the JVM and deletes scratch files", async () => {

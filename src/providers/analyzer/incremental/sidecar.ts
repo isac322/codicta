@@ -35,6 +35,8 @@ class SidecarProcess {
   private readonly abandoned = new Set<number>();
   private lastId = 0;
   private log = "";
+  /** Why it was killed, if its own output was the reason. */
+  private failure: string | undefined;
 
   constructor(toolchain: Toolchain) {
     const [java, ...args] = toolchain.command();
@@ -53,16 +55,16 @@ class SidecarProcess {
     child.once("exit", () => this.kill());
     const { promise, resolve } = Promise.withResolvers<void>();
     this.exited = promise;
-    const end = (cause?: Error): void => {
+    const end = (status: string, cause?: Error): void => {
       this.ended = true;
       for (const { reject } of this.pending.values()) {
-        reject(new ProviderError("provider", "incremental sidecar exited", { detail: this.log, cause }));
+        reject(new ProviderError("provider", `incremental sidecar ${this.failure ?? status}`, { detail: this.log, cause }));
       }
       this.pending.clear();
       resolve();
     };
-    child.once("error", end);
-    child.once("close", () => end());
+    child.once("error", (error) => end(`did not start: ${error.message}`, error));
+    child.once("close", (code, signal) => end(`exited with ${code === null ? `signal ${signal ?? "unknown"}` : `exit code ${code}`}`));
   }
 
   get open(): number {
@@ -104,6 +106,7 @@ class SidecarProcess {
     const answer = typeof id === "number" ? this.pending.get(id) : undefined;
     if (!isPlainObject(message) || typeof id !== "number" || answer === undefined) {
       // Not our protocol any more, so no answer can be trusted.
+      this.failure = `wrote an unexpected line: ${line.slice(0, 200)}`;
       this.kill();
       return;
     }

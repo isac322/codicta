@@ -70,11 +70,15 @@ export class SidecarToolchain {
         .map((name) => path.join(home, "frontends", "jssrc2cpg", "lib", name)),
     ];
     const fingerprint = createHash("sha256").update(JSON.stringify([VERIFIED_JOERN, texts])).digest("hex").slice(0, 16);
-    const platform = createHash("sha256").update(JSON.stringify([runtime, jars])).digest("hex").slice(0, 16);
     const target = path.join(this.directory, `sidecar-${fingerprint}`);
+    // The JVM rejects a class archive once a jar has another path, so a moved directory gets a new archive.
+    const platform = createHash("sha256").update(JSON.stringify([runtime, jars, target])).digest("hex").slice(0, 16);
     const options = [
       ...(env.JAVA_OPTS ?? "").split(/\s+/).filter((option) => option !== ""),
       "-XX:+UseG1GC",
+      // JVM warnings go to stdout by default, where the sidecar writes its answers.
+      "-Xlog:disable",
+      "-Xlog:all=warning:stderr",
       `-Dlog4j.configurationFile=${path.join(home, "conf", "log4j2.xml")}`,
     ];
     if (!(await exists(path.join(target, JAR)))) {

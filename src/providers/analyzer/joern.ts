@@ -416,7 +416,8 @@ export class JoernAnalyzerProvider implements AnalyzerProvider {
     }
     const outcome = await this.incremental.build(ctx, target, meta, publish);
     if ("snapshot" in outcome) return { snapshot: outcome.snapshot, build: { mode: "incremental" } };
-    return { snapshot: await whole(), build: { mode: "whole", reason: outcome.fallback } };
+    const { fallback: reason, detail } = outcome;
+    return { snapshot: await whole(), build: { mode: "whole", reason, ...(detail !== undefined ? { detail } : {}) } };
   }
 
   private async loadExport(
