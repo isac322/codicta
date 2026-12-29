@@ -1970,6 +1970,29 @@ describe("callee traversal options", () => {
     expect(result.coverage[0]?.unexplored).toEqual([{ reason: "maxDepth", fromNodeId: "400", nodeId: "700", depth: 2 }]);
   });
 
+  test("resolvedCallsOnly follows a call with one known target and names the root calls that lead on", async () => {
+    const port = internal("300", { name: "save", fullName: "a.ts::program:Port<interface>:save" });
+    const g = await index(calleeFixture(
+      [
+        node("102", "CALL", "100", 6, { name: "save" }), port, internal("400"),
+        node("103", "CALL", "100", 6, { name: "create" }), internal("500"), internal("510"),
+        node("104", "CALL", "100", 6, { name: "again" }), internal("600"),
+        node("401", "CALL", "400", 6, { name: "deep" }), node("601", "CALL", "600", 6, { name: "deep" }), internal("700"),
+      ],
+      // 101 has one target, 102 a port and its implementation, 103 two methods of its name.
+      [["101", "600"], ["102", "300"], ["102", "400"], ["103", "500"], ["103", "510"], ["104", "400"], ["401", "700"], ["601", "700"]],
+      [["100", "102"], ["100", "103"], ["100", "104"], ["400", "401"], ["600", "601"]],
+    ));
+    const spec = { relation: "callee", maxDepth: 3, maxNodesPerRoot: 10 } as const;
+    const walk = (extra: object) => g.traverse(["100"], { ...spec, ...extra }).records.map((record) => [record.nodeId, record.viaCalls]);
+    expect(walk({ resolvedCallsOnly: true })).toEqual([["400", ["102", "104"]], ["600", ["101"]], ["700", ["101", "102", "104"]]]);
+    expect(walk({ resolvedCallsOnly: true, maxDepth: 1 })).toEqual([["400", ["102", "104"]], ["600", ["101"]]]);
+    expect(walk({}).map(([id]) => id)).toEqual(["300", "400", "500", "510", "600", "700"]);
+    for (const wrong of [{ relation: "caller" }, { resolveReceiverBindings: true }, { followNestedMethods: true }] as const) {
+      expect(providerError(() => g.traverse(["100"], { ...spec, resolvedCallsOnly: true, ...wrong })).kind).toBe("config");
+    }
+  });
+
   test("ownedCalls splits raw candidates into proven external leaf stubs and everything else", async () => {
     const g = await index(
       calleeFixture(

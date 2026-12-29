@@ -1,5 +1,5 @@
 import { OperandError, canonicalKey } from "../operand";
-import { evaluateOperandTree, headPathOf, mapLine } from "../operand/evaluate";
+import { evaluateOperandTree, headPathOf, mapLine, shrinks } from "../operand/evaluate";
 import { describe, isPlainObject, ownValue } from "../operand/json";
 import type { CheckedOperand, MatchConfig } from "../spec/catalog";
 import type { Item, MatchValue } from "../spec/types";
@@ -14,12 +14,18 @@ interface Site {
   /** `<head path>\n<head line>`; undefined when no line of the other side corresponds. */
   place: string | undefined;
   method: string;
+  /** Path in the base revision for a base site, and in the head revision. */
+  file: string;
+  path: string;
+  similar: readonly unknown[];
 }
 
 /**
  * Says for every head site whether the base revision has the same code: `kept` on the same unchanged
  * line or in the same method, `moved` when it left another place of the base, `new` otherwise. Every
  * base site explains one kept site, and a base site that is still there explains no other.
+ * A new site and a base site whose method left a file that the change deletes or shrinks are
+ * paired, as `base`, when they are similar to no other such site.
  */
 export function executeMatch(nodeId: string, config: MatchConfig, head: Item[], base: Item[], diff: unknown): Item[] {
   const files = isPlainObject(diff) ? ownValue(diff, "files") : undefined;
@@ -48,6 +54,17 @@ export function executeMatch(nodeId: string, config: MatchConfig, head: Item[], 
       const origins = [...gone].filter((old) => site.facts === undefined || old.facts === undefined || site.facts === old.facts);
       results.set(site, result(site, origins.length === 0 ? "new" : "moved", origins));
     }
+  }
+  const explained = new Set([...results.values()].flatMap(({ origins }) => origins));
+  const methods = new Set(heads.map(({ method }) => method));
+  const left = bases.filter((old) => old.similar.length > 0 && !explained.has(old) && !methods.has(old.method) && shrinks(changed, old.file));
+  const pairs: Array<[site: Site, old: Site]> = [];
+  for (const [site, { state }] of results) {
+    if (state !== "new") continue;
+    for (const old of left) if (old.path !== site.path && old.similar.some((name) => site.similar.includes(name))) pairs.push([site, old]);
+  }
+  for (const [site, old] of pairs) {
+    if (pairs.filter((pair) => pair[0] === site || pair[1] === old).length === 1) results.set(site, { ...result(site, "new", [old]), bases: 0 });
   }
   return heads.flatMap((site, index) => {
     const found = results.get(site);
@@ -95,6 +112,8 @@ function readSite(
   if (typeof method !== "string") return fail("method", "a string", method);
   const key = list("key", config.key);
   const facts = config.facts === undefined ? undefined : list("facts", config.facts);
+  const similar = config.similar === undefined ? [] : read("similar", config.similar);
+  if (!Array.isArray(similar)) return fail("similar", "a list", similar);
   const path = headPath(file);
   const at = line === null ? null : headLine(file, line);
   return {
@@ -103,5 +122,8 @@ function readSite(
     facts: facts === undefined ? undefined : JSON.stringify(facts.map(canonicalKey).sort()),
     place: at === null ? undefined : `${path}\n${at}`,
     method: `${path}\n${method}`,
+    file,
+    path,
+    similar: similar.filter((name) => name !== null && name !== "" && !(Array.isArray(name) && name.includes(null))).map(canonicalKey),
   };
 }

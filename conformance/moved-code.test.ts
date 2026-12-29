@@ -39,6 +39,8 @@ interface Scenario {
   crlf?: { base?: boolean; head?: boolean };
   /** `<file>` -> buckets of its records in the head, in line order. */
   expected: Record<string, string[]>;
+  /** Head file -> the base file its only finding names as similar, or null when it names none. */
+  similar?: Record<string, string | null>;
 }
 
 interface ReportRow {
@@ -47,6 +49,7 @@ interface ReportRow {
   bucket: string;
   reasonCode: unknown;
   baseSite: unknown;
+  baseSiteSimilar: unknown;
 }
 
 /**
@@ -71,18 +74,22 @@ const indent = (text: string, by: string): string => text.split("\n").map((line)
 const fn = (name: string, body: string): string => `export async function ${name}(prisma, ids) {\n${indent(body, "  ")}\n}\n`;
 const note = (text: string): string => `console.info("${text}");`;
 
+const MOVED = "moved to a new file";
+const ANONYMOUS = "an edited callback without a name";
+const SIMILAR = "moved and edited in the function of its name";
+
 /**
  * The scenarios every rule shares. `site` renders the violating statement for a model name, so no
  * two scenarios have the same text; `edited` renders it doing more; `kept` is the bucket of a
  * violation that stays in its function.
  */
-function shared(site: (model: string) => string, edited: (model: string) => string, kept: string): Scenario[] {
+function shared(site: (model: string) => string, edited: (model: string) => string, kept: string, other: string): Scenario[] {
   const keep = (name: string): string => fn("other", note(name));
   // Longer than any site, so the diff keeps these lines and moves the site.
   const rest = Array.from({ length: 9 }, (_, step) => note(`after ${step}`)).join("\n");
   return [
     {
-      name: "moved to a new file",
+      name: MOVED,
       base: { "old.ts": fn("run", site("alpha")) + keep("a") },
       head: { "old.ts": keep("a"), "new.ts": fn("run", site("alpha")) },
       expected: { "new.ts": ["uncertain"] },
@@ -122,6 +129,62 @@ function shared(site: (model: string) => string, edited: (model: string) => stri
       base: { "old.ts": fn("run", site("golf")) },
       head: { "new.ts": fn("start", edited("golf")) },
       expected: { "new.ts": ["finding"] },
+    },
+    {
+      name: SIMILAR,
+      base: { "old.ts": fn("sierra", site("sierra")) + keep("a") },
+      head: { "old.ts": keep("a"), "new.ts": fn("sierra", edited("sierra")) },
+      expected: { "new.ts": ["finding"] },
+      similar: { "new.ts": "old.ts" },
+    },
+    {
+      name: "moved and edited, from one of two functions of its name",
+      base: { "one.ts": fn("tango", site("tango")), "two.ts": fn("tango", site("tango")) },
+      head: { "new.ts": fn("tango", edited("tango")) },
+      expected: { "new.ts": ["finding"] },
+      similar: { "new.ts": null },
+    },
+    {
+      name: "moved and edited, into two functions of its name",
+      base: { "old.ts": fn("xray", site("xray")) },
+      head: { "one.ts": fn("xray", edited("xray")), "two.ts": fn("xray", `${note("two")}\n${edited("xray").replace("audit", "journal").replace("twice", "thrice")}`) },
+      expected: { "one.ts": ["finding"], "two.ts": ["finding"] },
+      similar: { "one.ts": null, "two.ts": null },
+    },
+    {
+      name: "an unrelated function of a common name",
+      base: { "one/route.ts": fn("GET", site("zebra")) },
+      head: { "two/route.ts": fn("GET", other) },
+      expected: { "two/route.ts": ["finding"] },
+      similar: { "two/route.ts": null },
+    },
+    {
+      name: "a function edited in its shorter file beside one of its name",
+      base: { "old.ts": fn("execute", site("quebec")) + keep("a") + keep("b") },
+      head: { "old.ts": fn("execute", edited("quebec")), "new.ts": fn("execute", edited("quebec").replace("audit", "journal").replace("twice", "thrice")) },
+      expected: { "old.ts": ["finding"], "new.ts": ["finding"] },
+      similar: { "new.ts": null },
+    },
+    {
+      name: ANONYMOUS,
+      base: { "old.ts": `export const a = (prisma, ids) => {\n};\nregister(async (prisma, ids) => {\n${site("romeo")}\n});\n` },
+      head: { "new.ts": `register(async (prisma, ids) => {\n${edited("romeo")}\n});\n` },
+      expected: { "new.ts": ["finding"] },
+      similar: { "new.ts": null },
+    },
+    {
+      name: "a new function named like one that stays",
+      base: { "old.ts": fn("victor", site("victor")) + keep("a") },
+      head: { "old.ts": fn("victor", site("victor")), "new.ts": fn("victor", edited("victor")) },
+      expected: { "new.ts": ["finding"] },
+      similar: { "new.ts": null },
+    },
+    {
+      name: "a new function named like one of a file that grows",
+      base: { "old.ts": fn("whiskey", site("whiskey")) },
+      head: { "old.ts": fn("whiskey", note("gone")) + Array.from({ length: 9 }, (_, step) => fn(`more${step}`, note("b"))).join(""), "new.ts": fn("whiskey", edited("whiskey")) },
+      expected: { "new.ts": ["finding"] },
+      similar: { "new.ts": null },
     },
     {
       name: "one of two identical sites moved",
@@ -247,7 +310,7 @@ const FAN_OUT_SCENARIOS: Scenario[] = [
     head: { "new.ts": fn("run", "const jobs = [];\nconst other = [];\nfor (const id of ids) {\n  other.push(prisma.whiskey.delete({ where: { id } }));\n  jobs.push(String(id));\n}\nawait Promise.all(jobs);") },
     expected: { "new.ts": ["clean"] },
   },
-  ...shared(fanOut, (model) => `await Promise.all(\n  ids.map(async (id) => {\n    await prisma.${model}.findUnique({ where: { id } });\n    await prisma.audit.create({ data: { id } });\n  }),\n);`, "clean"),
+  ...shared(fanOut, (model) => `await Promise.all(\n  ids.map(async (id) => {\n    await prisma.${model}.findUnique({ where: { id } });\n    await prisma.audit.create({ data: { id } });\n  }),\n);`, "clean", "await Promise.all(ids.map((id) => prisma.ledger.create({ data: { id } })));"),
   {
     name: "moved without the cap on its collection",
     base: { "old.ts": fn("run", `const some = ids.slice(0, 5);\n${fanOut("kilo").replace("ids.map", "some.map")}`) },
@@ -328,7 +391,7 @@ const PRISMA_SCENARIOS: Scenario[] = [
     head: { "new.ts": fn("xray", messageCheck("prisma.xray.findFirst({ where: { id: ids[0] } })").replace("gone", "xray")) },
     expected: { "new.ts": ["finding"] },
   },
-  ...shared(swallow, (model) => swallow(model).replace("} catch", `  await prisma.audit.create({ data: { ${model}: 1 } });\n} catch`), "uncertain"),
+  ...shared(swallow, (model) => swallow(model).replace("} catch", `  await prisma.audit.create({ data: { ${model}: 1 } });\n} catch`), "uncertain", "try {\n  await prisma.ledger.create({ data: { id: ids[0] } });\n} catch (error) {\n  return null;\n}"),
   {
     name: "an untouched handler behind an edited call",
     base: { "code.ts": fn("papa", messageCheck("prisma.papa.findFirst({ where: { id: ids[0] } })")) },
@@ -355,7 +418,41 @@ const PRISMA_SCENARIOS: Scenario[] = [
   },
 ];
 
-const FORGET_SHARED: Scenario[] = shared((model) => `void prisma.${model}.touch(ids);`, (model) => `void prisma.${model}.touch(ids, "twice");`, "finding");
+/** Only a call with one known target proves that a handler guards the ORM; a shared name does not. */
+const saves = (model: string): string => `export class ${model}Repo {\n  constructor(private prisma) {}\n  async persist(data) {\n    return this.prisma.${model}.create({ data });\n  }\n}\n`;
+const guards = (call: string): string => fn("run", `try {\n  await ${call};\n} catch (error) {\n  return null;\n}`);
+const REACH_SCENARIOS: Scenario[] = [
+  {
+    name: "a call of another package named like two ORM methods",
+    base: {},
+    head: { "repos.ts": saves("one") + saves("two"), "new.ts": guards("ids.client().invoices.persist({ a: 1 })") },
+    expected: { "new.ts": ["uncertain"] },
+  },
+  {
+    name: "a proven ORM call outside the guarded code",
+    base: {},
+    head: { "new.ts": `async function storeOne(prisma) {\n  await prisma.one.create({ data: {} });\n}\n${fn("run", "await storeOne(prisma);\ntry {\n  await ids.client().invoices.persist({ a: 1 });\n} catch (error) {\n  return null;\n}")}` },
+    expected: { "new.ts": ["uncertain"] },
+  },
+  {
+    name: "a helper that runs the ORM two calls away",
+    base: {},
+    head: { "new.ts": `async function storeDeep(prisma) {\n  await prisma.two.create({ data: {} });\n}\nasync function storeAll(prisma) {\n  await storeDeep(prisma);\n}\n${guards("storeAll(prisma)")}` },
+    expected: { "new.ts": ["finding"] },
+  },
+  {
+    name: "a port with one adapter",
+    base: {},
+    head: {
+      "port.ts": "export interface Dismisser {\n  dismissOne(id: string): Promise<void>;\n}\n",
+      "adapter.ts": 'import type { Dismisser } from "./port";\nexport const adapter = (prisma): Dismisser => ({\n  async dismissOne(id) {\n    await prisma.three.create({ data: { id } });\n  },\n});\n',
+      "new.ts": guards("ids.services().dismissOne(ids[0])"),
+    },
+    expected: { "new.ts": ["finding"] },
+  },
+];
+
+const FORGET_SHARED: Scenario[] = shared((model) => `void prisma.${model}.touch(ids);`, (model) => `void prisma.${model}.touch(ids, "twice");`, "finding", "void prisma.ledger.create(ids);");
 const PUBLISH = "void publish(ids);";
 const FORGET_SCENARIOS: Scenario[] = [
   ...FORGET_SHARED,
@@ -462,10 +559,24 @@ const LOCK = 'await prisma.$queryRaw`SELECT 1 FROM "T" WHERE id = ${ids[0]} FOR 
 /** This rule reports once per file. */
 const MERGE_SCENARIOS: Scenario[] = [
   {
-    name: "moved to a new file",
+    name: MOVED,
     base: { "old.ts": fn("run", merge("alpha")) },
     head: { "new.ts": fn("start", `if (ids.length) {\n  ${merge("alpha")}\n}`) },
     expected: { "new.ts": ["uncertain"] },
+  },
+  {
+    name: SIMILAR,
+    base: { "old.ts": fn("sierra", merge("sierra")) },
+    head: { "new.ts": fn("sierra", merge("sierra", "b: 2")) },
+    expected: { "new.ts": ["finding"] },
+    similar: { "new.ts": "old.ts" },
+  },
+  {
+    name: "moved and edited, from one of two functions of its name",
+    base: { "one.ts": fn("tango", merge("tango")), "two.ts": fn("tango", merge("tango")) },
+    head: { "new.ts": fn("tango", merge("tango", "b: 2")) },
+    expected: { "new.ts": ["finding"] },
+    similar: { "new.ts": null },
   },
   {
     name: "kept in a changed function",
@@ -538,21 +649,22 @@ const MERGE_SCENARIOS: Scenario[] = [
 const SUITES = [
   { rule: MERGE, scenarios: MERGE_SCENARIOS },
   { rule: FAN_OUT, scenarios: FAN_OUT_SCENARIOS },
-  { rule: PRISMA, scenarios: PRISMA_SCENARIOS },
+  { rule: PRISMA, scenarios: [...PRISMA_SCENARIOS, ...REACH_SCENARIOS] },
   { rule: FORGET, scenarios: FORGET_SCENARIOS },
 ] as const;
 
 const scenarioDir = (index: number): string => `apps/api/src/s${index}`;
 
 /** The worst answer a question allows, so only the rule's own comparison can clear a site. */
+function worstAnswer(name: string, options: readonly string[]) {
+  const choice = name === "cap" ? "exceeds_or_unbounded" : options[0] ?? "";
+  return { type: "choice" as const, choice, confidence: 1, probabilities: Object.fromEntries(options.map((option) => [option, option === choice ? 1 : 0])) };
+}
+
 const jev: JevProvider = {
   assertConfigured() {},
   async judge(_ctx, request: JevRequest) {
-    const answers = Object.entries(request.questions).map(([name, question]) => {
-      const options = Object.keys(question.criteria);
-      const choice = name === "cap" ? "exceeds_or_unbounded" : options[0] ?? "";
-      return [name, { type: "choice" as const, choice, confidence: 1, probabilities: Object.fromEntries(options.map((option) => [option, option === choice ? 1 : 0])) }] as const;
-    });
+    const answers = Object.entries(request.questions).map(([name, question]) => [name, worstAnswer(name, Object.keys(question.criteria))] as const);
     return { model: request.model, answers: Object.fromEntries(answers) };
   },
 };
@@ -571,7 +683,7 @@ async function bucketsByFile(rule: keyof typeof PROFILES, repo: string, base: st
   for (const item of review.records) {
     const report = isItem(item) && isPlainObject(item.value) ? item.value.report : undefined;
     if (!isPlainObject(report) || typeof report.file !== "string" || typeof report.lineStart !== "number" || typeof report.bucket !== "string") throw new Error("malformed report");
-    rows.push({ file: report.file, line: report.lineStart, bucket: report.bucket, reasonCode: report.reasonCode, baseSite: report.baseSite });
+    rows.push({ file: report.file, line: report.lineStart, bucket: report.bucket, reasonCode: report.reasonCode, baseSite: report.baseSite, baseSiteSimilar: report.baseSiteSimilar });
   }
   rows.sort((a, b) => a.line - b.line);
   return Map.groupBy(rows, (row) => row.file);
@@ -634,14 +746,59 @@ for (const { rule, scenarios: own } of SUITES) {
       });
       for (const bucket of found) expect(["finding", "uncertain"]).toContain(bucket);
     });
+    test.each(own.flatMap(({ name, similar }, index) => Object.entries(similar ?? {}).map(([file, old]) => ({ name, file, old, index }))))("similar origin: $name", ({ file, old, index }) => {
+      const found = rows.get(`${scenarioDir(index)}/${file}`);
+      expect(found?.map(({ baseSite, baseSiteSimilar }) => ({ baseSite, baseSiteSimilar }))).toEqual([
+        old === null ? { baseSite: null, baseSiteSimilar: false } : { baseSite: { file: `${scenarioDir(index)}/${old}`, line: expect.any(Number) }, baseSiteSimilar: true },
+      ]);
+    });
     test("a moved site says so and names the old place", () => {
       const moved = [...rows.values()].flat().filter(({ bucket, reasonCode }) => bucket === "uncertain" && reasonCode === "moved");
       expect(moved.length).toBeGreaterThan(0);
-      const one = rows.get(`${scenarioDir(own.findIndex(({ name }) => name === "moved to a new file"))}/new.ts`)?.[0];
+      const one = rows.get(`${scenarioDir(own.findIndex(({ name }) => name === MOVED))}/new.ts`)?.[0];
       expect(one).toMatchObject({ reasonCode: "moved", baseSite: { file: expect.stringContaining("old.ts"), line: expect.any(Number) } });
     });
   });
 }
+
+describe.skipIf(JOERN_HOME === undefined)("moved code in the report of the CLI", () => {
+  test("a moved site and an edited one name their old place beside the facts", async () => {
+    const scratch = mkdtempSync(join(tmpdir(), "codicta-moved-code-cli-"));
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(request) {
+        const body: unknown = await request.json();
+        const questions = isPlainObject(body) && isPlainObject(body.questions) ? body.questions : {};
+        const answers = Object.entries(questions).map(([name, question]) => {
+          const options = isPlainObject(question) && isPlainObject(question.criteria) ? Object.keys(question.criteria) : [];
+          return [name, worstAnswer(name, options)] as const;
+        });
+        return Response.json({ model: isPlainObject(body) ? body.model : "", answers: Object.fromEntries(answers), usage: { input_tokens: 0, output_tokens: 0 } });
+      },
+    });
+    try {
+      const picked = SUITES.flatMap(({ rule, scenarios }) => [MOVED, SIMILAR].map((name) => ({ rule, name, scenario: scenarios.find((each) => each.name === name) })));
+      const { base, head } = commitScenarios(scratch, picked.flatMap(({ scenario }) => scenario ?? []));
+      const proc = Bun.spawn([process.execPath, join(import.meta.dir, "..", "scripts", "run-repo-rules.ts"), "--repo", "example/monorepo", "--dir", scratch, "--base", base, "--head", head], {
+        env: { ...process.env, JAVA_MAX_HEAP: "2g", TYPESAFE_API_KEY: "test-fixture-only", TYPESAFE_BASE_URL: server.url.origin },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+      if (stdout === "") throw new Error(stderr);
+      const report: unknown = JSON.parse(stdout);
+      for (const [index, { rule, name }] of picked.entries()) {
+        const place = { ruleId: rule, file: `${scenarioDir(index)}/new.ts`, facts: expect.any(Object), baseSite: { file: `${scenarioDir(index)}/old.ts`, line: expect.any(Number) }, ...(rule === MERGE ? {} : { reasons: expect.any(Array) }) };
+        const expected = name === MOVED ? { uncertain: expect.arrayContaining([expect.objectContaining({ ...place, reasonCode: "moved", baseSites: 1 })]) } : { findings: expect.arrayContaining([expect.objectContaining({ ...place, baseSiteSimilar: true })]) };
+        expect(report).toMatchObject(expected);
+      }
+    } finally {
+      server.stop(true);
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  }, 180_000);
+});
 
 /** METHOD and `void` CALL records of the scenario files, read line by line. */
 function forgetRecords(dir: string, files: readonly string[]): AnalyzerRecord[] {
@@ -683,10 +840,12 @@ function forgetRecords(dir: string, files: readonly string[]): AnalyzerRecord[] 
 
 describe(`moved code without Joern: ${FORGET}`, () => {
   test("every scenario lands in its bucket", async () => {
+    // The records below are read from named functions only.
+    const scenarios = FORGET_SHARED.filter(({ name }) => name !== ANONYMOUS);
     const repo = mkdtempSync(join(tmpdir(), "codicta-moved-code-fake-"));
     try {
-      const { base, head } = commitScenarios(repo, FORGET_SHARED);
-      const files = FORGET_SHARED.flatMap((scenario, index) => [...new Set([...Object.keys(scenario.base), ...Object.keys(scenario.head)])].map((file) => `${scenarioDir(index)}/${file}`));
+      const { base, head } = commitScenarios(repo, scenarios);
+      const files = scenarios.flatMap((scenario, index) => [...new Set([...Object.keys(scenario.base), ...Object.keys(scenario.head)])].map((file) => `${scenarioDir(index)}/${file}`));
       const graphs = new Map<string, AnalyzerRecord[]>();
       const analyzer: AnalyzerProvider = {
         async build(_ctx, dir) {
@@ -704,7 +863,7 @@ describe(`moved code without Joern: ${FORGET}`, () => {
       };
       const rows = await bucketsByFile(FORGET, repo, base, head, analyzer);
       expect(Object.fromEntries([...rows].map(([file, reports]) => [file, reports.map(({ bucket }) => bucket)]))).toEqual(
-        Object.assign({}, ...FORGET_SHARED.map(expectedIn)),
+        Object.assign({}, ...scenarios.map(expectedIn)),
       );
     } finally {
       rmSync(repo, { recursive: true, force: true });

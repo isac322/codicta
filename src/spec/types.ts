@@ -176,6 +176,8 @@ export interface TraverseRecord extends AnalyzerRecord {
   path: string[];
   /** The final hop on `path` is supported only by Go VTA candidate edges. */
   candidate?: true;
+  /** `resolvedCallsOnly`: the root's own calls that lead here. */
+  viaCalls?: string[];
 }
 
 export const TRAVERSE_RELATIONS = [
@@ -217,7 +219,7 @@ export interface GroupValue<T = unknown> {
 export interface MatchValue<T = unknown> {
   head: T;
   state: "new" | "kept" | "moved";
-  /** The base site; absent when there is none or more than one candidate. */
+  /** The base site; absent when there is none or more than one candidate. For a `new` site, the one that is only similar. */
   base?: T;
   /** Number of base sites it may come from. */
   bases: number;
@@ -252,7 +254,10 @@ export type AnalyzerBuildFallback =
   | "sidecarFailed";
 
 /** How a provider produced a graph. Both modes deliver the complete graph of the revision. */
-export type AnalyzerBuildInfo = { mode: "incremental" } | { mode: "whole"; reason?: AnalyzerBuildFallback };
+export type AnalyzerBuildInfo =
+  | { mode: "incremental" }
+  /** `detail` is the error text of a `sidecarFailed` build. */
+  | { mode: "whole"; reason?: AnalyzerBuildFallback; detail?: string };
 
 /** Opaque, provider-owned graph handle; valid only within one run. */
 export interface AnalyzerGraph {
@@ -311,7 +316,7 @@ export interface TraverseRpcSpec {
  * `excludeIntrinsicOperatorStubs` and `budgetMode` are opt-in and valid only for
  * relation `callee`; omitted they mean `false` / `"allNodes"` (unchanged BFS).
  * `rpc` is likewise `callee`-only; omitted it adds no edges and no evidence.
- * `followNestedMethods` and `resolveReceiverBindings` are `callee`-only too; omitted they mean `false`.
+ * `followNestedMethods`, `resolveReceiverBindings` and `resolvedCallsOnly` are `callee`-only too; omitted they mean `false`.
  */
 export interface TraverseSpec {
   relation: TraverseRelation;
@@ -327,6 +332,13 @@ export interface TraverseSpec {
   followNestedMethods?: boolean;
   /** Opt-in: calls with no non-external CALL-edge target also reach `…:X:<callName>` when their receiver is bound to `new X(…)` (name-based candidates); only valid for relation `callee`. */
   resolveReceiverBindings?: boolean;
+  /**
+   * Opt-in: follow a call only when it has one known target, so a call that Joern links by name to
+   * several methods leads nowhere. An interface method beside its only implementation does not
+   * count. Every record names, in `viaCalls`, the root's calls it is reached from. Only valid for
+   * relation `callee`, without the options that add candidates.
+   */
+  resolvedCallsOnly?: boolean;
 }
 
 /** A neighbor that was discovered but withheld (not emitted) when a root's traversal stopped. */

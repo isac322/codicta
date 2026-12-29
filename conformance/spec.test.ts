@@ -349,6 +349,9 @@ EXTRA
     for (const [config, pattern, path] of [
       [`{ ${callee}, excludeIntrinsicOperatorStubs: "true" }`, /must be a boolean/, "excludeIntrinsicOperatorStubs"],
       [`{ ${callee}, excludeIntrinsicOperatorStubs: null }`, /must be a boolean/, "excludeIntrinsicOperatorStubs"],
+      [`{ ${callee}, resolvedCallsOnly: "true" }`, /must be a boolean/, "resolvedCallsOnly"],
+      ["{ relation: caller, maxDepth: 2, maxNodesPerRoot: 100, resolvedCallsOnly: true }", /only valid for relation callee/, "resolvedCallsOnly"],
+      [`{ ${callee}, resolvedCallsOnly: true, followNestedMethods: true }`, /excludes followNestedMethods/, "resolvedCallsOnly"],
       [`{ ${callee}, budgetMode: all }`, /must be allNodes or excludeExternalLeafStubs/, "budgetMode"],
       ["{ relation: astChild, maxDepth: 2, maxNodesPerRoot: 100, excludeIntrinsicOperatorStubs: false }", /only valid for relation callee/, "excludeIntrinsicOperatorStubs"],
       ["{ relation: caller, maxDepth: 2, maxNodesPerRoot: 100, budgetMode: allNodes }", /only valid for relation callee/, "budgetMode"],

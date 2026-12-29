@@ -166,6 +166,12 @@ export function summarizeReportItem(item: Item): Record<string, unknown> {
     lineEnd: rep.lineEnd ?? item.meta.source?.lineEnd ?? 0,
     subject: rep.subject ?? null,
     bucket: rep.bucket ?? null,
+    ...(typeof rep.reasonCode === "string" ? { reasonCode: rep.reasonCode } : {}),
+    ...(isPlainObject(rep.baseSite) ? { baseSite: rep.baseSite } : {}),
+    // The base site only resembles this one: its code was also edited.
+    ...(rep.baseSiteSimilar === true ? { baseSiteSimilar: true } : {}),
+    ...(typeof rep.baseSites === "number" && rep.baseSites > 0 ? { baseSites: rep.baseSites } : {}),
+    ...(Array.isArray(rep.reasons) ? { reasons: rep.reasons } : {}),
     facts: isPlainObject(item.value.facts) ? item.value.facts : rep,
     ...(publicReasonCode === undefined ? {} : { publicReasonCode }),
     ...(publicParams === undefined ? {} : { publicParams }),

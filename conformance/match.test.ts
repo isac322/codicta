@@ -12,6 +12,7 @@ const DIFF = {
     { path: "new.ts", oldPath: "old.ts", status: "renamed", hunks: [] },
     { path: "gone.ts", status: "deleted", hunks: [hunk(1, 90, 0, 0)] },
     { path: "added.ts", status: "added", hunks: [hunk(0, 0, 1, 90)] },
+    { path: "less.ts", status: "modified", hunks: [hunk(10, 9, 10, 5)] },
   ],
 };
 
@@ -19,10 +20,10 @@ function hunk(oldStart: number, oldLines: number, newStart: number, newLines: nu
   return { oldStart, oldLines, oldEnd: oldStart + oldLines, newStart, newLines, newEnd: newStart + newLines };
 }
 
-const site = (file: string, line: number | null, extra: { key?: unknown[]; facts?: unknown[]; method?: string } = {}) => ({ file, line, key: ["x"], facts: [], method: "run", ...extra });
+const site = (file: string, line: number | null, extra: { key?: unknown[]; facts?: unknown[]; method?: string; similar?: unknown[] } = {}) => ({ file, line, key: ["x"], facts: [], method: "run", similar: [], ...extra });
 type Site = ReturnType<typeof site>;
 
-const CONFIG = { key: { field: ["key"] }, facts: { field: ["facts"] }, file: { field: ["file"] }, line: { field: ["line"] }, method: { field: ["method"] } };
+const CONFIG = { key: { field: ["key"] }, facts: { field: ["facts"] }, file: { field: ["file"] }, line: { field: ["line"] }, method: { field: ["method"] }, similar: { field: ["similar"] } };
 const PORT = { mode: "items", type: { object: { required: { file: "string", line: "number" } } } } as const;
 
 function validate(config: Record<string, unknown>) {
@@ -93,6 +94,29 @@ describe("match", () => {
 
   test("a key with an unknown part is like nothing, not even on its own line", () => {
     expect(states([site("a.ts", 5, { key: ["x", null] })], [site("a.ts", 5, { key: ["x", null] })])).toEqual(["new"]);
+  });
+
+  test("a new site names the only similar site that left a deleted or shorter file", () => {
+    const edited = (file: string, line = 5) => site(file, line, { key: ["y"], similar: [":run", "text"] });
+    const old = (file: string, similar: unknown[] = [":run"], key = "x") => site(file, 11, { key: [key], similar });
+    const similarTo = (...base: Site[]) => match([edited("added.ts")], base);
+    for (const file of ["gone.ts", "less.ts"]) expect(similarTo(old(file))).toMatchObject([{ state: "new", bases: 0, base: { file } }]);
+    expect(similarTo(old("gone.ts", ["text"]))).toMatchObject([{ base: { file: "gone.ts" } }]);
+    // One counterpart that shares both names is still one; two are none.
+    expect(similarTo(old("gone.ts", [":run", "text"]))).toMatchObject([{ base: { file: "gone.ts" } }]);
+    for (const base of [[], [old("a.ts")], [old("old.ts")], [old("gone.ts", [":other"])], [old("gone.ts"), old("less.ts", ["text"])]]) {
+      expect(match([edited("added.ts")], base)).toEqual([{ head: edited("added.ts"), state: "new", bases: 0 }]);
+    }
+    // Edited in its own file, or gone to another site.
+    expect(match([edited("less.ts")], [old("less.ts")])).toEqual([{ head: edited("less.ts"), state: "new", bases: 0 }]);
+    expect(match([edited("added.ts"), site("added.ts", 9, { method: "other" })], [old("gone.ts")])).toMatchObject([{ state: "new", bases: 0 }, { state: "moved", bases: 1 }]);
+    expect(match([edited("added.ts"), site("added.ts", 9, { method: "other" })], [old("gone.ts")])[0]).not.toHaveProperty("base");
+    // Two sites claim it, or its function is still in its file.
+    for (const value of match([edited("added.ts"), edited("new.ts")], [old("gone.ts")])) expect(value).not.toHaveProperty("base");
+    expect(match([edited("added.ts"), site("less.ts", 5, { key: ["z"] })], [old("less.ts")])[0]).not.toHaveProperty("base");
+    // A site without a name is similar to nothing.
+    expect(match([site("added.ts", 5, { key: ["y"], similar: [null, "", ["a", null]] })], [old("gone.ts", [null, "", ["a", null]])])).toMatchObject([{ state: "new" }]);
+    expect(match([site("added.ts", 5, { key: ["y"], similar: [null, "", ["a", null]] })], [old("gone.ts", [null, "", ["a", null]])])[0]).not.toHaveProperty("base");
   });
 
   test("a site without a line is found by its method", () => {

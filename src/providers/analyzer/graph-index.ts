@@ -715,6 +715,40 @@ export class CpgIndex {
     return candidates === undefined ? targets : targets.filter((id) => !candidates.includes(id));
   }
 
+  /** The one method a CALL is known to run: its only target that is not an interface method, unless all are. */
+  private resolvedCallee(callId: string): string | undefined {
+    const targets = this.nonVtaCallees(callId) ?? [];
+    if (targets.length === 1) return targets[0];
+    const bodies = targets.filter((id) => {
+      const { fullName } = this.node(id).props;
+      return typeof fullName !== "string" || !fullName.includes("<interface>:");
+    });
+    return bodies.length === 1 ? bodies[0] : undefined;
+  }
+
+  /** Per resolved callee of a METHOD, or of a CALL, the calls that run it. */
+  private resolvedCallees(id: string): Map<string, string[]> {
+    const callees = new Map<string, string[]>();
+    for (const call of this.node(id).label === "METHOD" ? this.owned.get(id) ?? [] : [id]) {
+      const callee = this.resolvedCallee(call);
+      if (callee !== undefined) addEdge(callees, callee, call);
+    }
+    return callees;
+  }
+
+  /** Per METHOD reached from `root` over resolved calls alone, the calls of `root` that lead there. */
+  private resolvedReach(root: string, maxDepth: number, next: (id: string) => readonly string[]): Map<string, string[]> {
+    const reach = new Map<string, string[]>();
+    for (const [first, calls] of this.resolvedCallees(root)) {
+      const seen = new Set([first]);
+      for (let depth = 1, level = [first]; depth < maxDepth && level.length > 0; depth++) {
+        level = level.flatMap(next).filter((id) => !seen.has(id) && seen.add(id));
+      }
+      for (const id of seen) reach.set(id, [...(reach.get(id) ?? []), ...calls]);
+    }
+    return reach;
+  }
+
   /** CALLs that can be a constructor site; each distinct name is tested once. */
   private constructorCandidates(): string[] {
     const rust = this.language === "RUST";
@@ -2383,7 +2417,7 @@ export class CpgIndex {
     for (const [key, value] of [["maxDepth", spec.maxDepth], ["maxNodesPerRoot", spec.maxNodesPerRoot]] as const) {
       if (!Number.isSafeInteger(value) || value < 0) throw new ProviderError("config", `${key} must be a non-negative integer`);
     }
-    const { excludeIntrinsicOperatorStubs, budgetMode, followNestedMethods, resolveReceiverBindings } = spec;
+    const { excludeIntrinsicOperatorStubs, budgetMode, followNestedMethods, resolveReceiverBindings, resolvedCallsOnly } = spec;
     if (excludeIntrinsicOperatorStubs !== undefined && typeof excludeIntrinsicOperatorStubs !== "boolean") {
       throw new ProviderError("config", "excludeIntrinsicOperatorStubs must be a boolean");
     }
@@ -2399,6 +2433,15 @@ export class CpgIndex {
     if (resolveReceiverBindings !== undefined && spec.relation !== "callee") {
       throw new ProviderError("config", "resolveReceiverBindings is only valid for relation callee");
     }
+    if (resolvedCallsOnly !== undefined && typeof resolvedCallsOnly !== "boolean") {
+      throw new ProviderError("config", "resolvedCallsOnly must be a boolean");
+    }
+    if (resolvedCallsOnly !== undefined && spec.relation !== "callee") {
+      throw new ProviderError("config", "resolvedCallsOnly is only valid for relation callee");
+    }
+    if (resolvedCallsOnly === true && (followNestedMethods === true || resolveReceiverBindings === true || spec.rpc !== undefined)) {
+      throw new ProviderError("config", "resolvedCallsOnly excludes followNestedMethods, resolveReceiverBindings and rpc");
+    }
     if (budgetMode !== undefined && budgetMode !== "allNodes" && budgetMode !== "excludeExternalLeafStubs") {
       throw new ProviderError("config", "budgetMode must be allNodes or excludeExternalLeafStubs");
     }
@@ -2411,7 +2454,13 @@ export class CpgIndex {
     }
     const exclude = excludeIntrinsicOperatorStubs === true;
     const leavesFree = budgetMode === "excludeExternalLeafStubs";
-    const calleeNext = this.neighbors(spec.relation);
+    const resolved = new Map<string, readonly string[]>();
+    const resolvedNext = (id: string): readonly string[] => {
+      let callees = resolved.get(id);
+      if (callees === undefined) resolved.set(id, callees = [...this.resolvedCallees(id).keys()].sort(compareNodeIds));
+      return callees;
+    };
+    const calleeNext = resolvedCallsOnly === true ? resolvedNext : this.neighbors(spec.relation);
     // Opt-ins: an expanded METHOD also reaches the METHODs lexically nested in it (lambdas,
     // callbacks) and the name-based receiver-binding candidates of its calls.
     const extras = (id: string): string[] => [
@@ -2432,6 +2481,7 @@ export class CpgIndex {
     const coverage: TraverseRootCoverage[] = [];
     for (const root of roots) {
       const paths = new Map<string, string[]>([[root, [root]]]);
+      const reach = resolvedCallsOnly === true ? this.resolvedReach(root, spec.maxDepth, resolvedNext) : undefined;
       const skipped = new Set<string>();
       const unbudgeted = new Set<string>();
       const unexplored: TraverseUnexplored[] = [];
@@ -2507,6 +2557,7 @@ export class CpgIndex {
             records.push({
               ...this.record(to, spec.rpc), depth, path: toPath,
               ...(this.vtaHop(from, to, spec.relation) ? { candidate: true } : {}),
+              ...(reach === undefined ? {} : { viaCalls: reach.get(to) ?? [] }),
             });
           }
           if (reason !== undefined) break;

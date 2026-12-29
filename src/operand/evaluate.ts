@@ -537,6 +537,13 @@ export function headPathOf(files: unknown[], path: string): string {
   return head !== undefined && head.found && typeof head.value === "string" ? head.value : path;
 }
 
+/** Whether the change deletes a base file or leaves it with fewer lines. */
+export function shrinks(files: unknown[], path: string): boolean {
+  const target = findDiffFile(files, path);
+  if (target === undefined) return false;
+  return fileIsAddedOrDeleted(target) || readFileHunks(target, "MapLine").reduce((sum, hunk) => sum + hunk.newLines - hunk.oldLines, 0) < 0;
+}
+
 /**
  * Stable anchor for a line inside or next to a changed region. `side` "base"
  * reads the hunk's base range [oldStart, oldStart+oldLines), "head" reads

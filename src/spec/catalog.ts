@@ -79,6 +79,8 @@ export interface MatchConfig {
   method: CheckedOperand;
   /** Unordered list that differs only between different sites; ignored with a `null` in it. */
   facts?: CheckedOperand;
+  /** Names a site keeps when its code changes, such as its function with a call in it; `null`, `""` and a list with a `null` name nothing. */
+  similar?: CheckedOperand;
 }
 
 /** A load-checked operand with its source and the tree used for inference and execution. */
@@ -282,7 +284,7 @@ export function parseNodeConfig(
       return parseQuery(r, config);
     case "traverse": {
       if (
-        !r.keys(config, ["relation", "maxDepth", "maxNodesPerRoot", "excludeIntrinsicOperatorStubs", "budgetMode", "rpc", "followNestedMethods", "resolveReceiverBindings"])
+        !r.keys(config, ["relation", "maxDepth", "maxNodesPerRoot", "excludeIntrinsicOperatorStubs", "budgetMode", "rpc", "followNestedMethods", "resolveReceiverBindings", "resolvedCallsOnly"])
       ) {
         return undefined;
       }
@@ -297,6 +299,7 @@ export function parseNodeConfig(
       const exclude = r.value(config, "excludeIntrinsicOperatorStubs");
       const followNested = r.value(config, "followNestedMethods");
       const receiverBindings = r.value(config, "resolveReceiverBindings");
+      const resolvedCalls = r.value(config, "resolvedCallsOnly");
       const budgetValue = r.value(config, "budgetMode");
       const budgetMode = TRAVERSE_BUDGET_MODES.find((candidate) => candidate === budgetValue);
       if (exclude !== undefined && typeof exclude !== "boolean") {
@@ -305,6 +308,7 @@ export function parseNodeConfig(
       for (const [key, value] of [
         ["followNestedMethods", followNested],
         ["resolveReceiverBindings", receiverBindings],
+        ["resolvedCallsOnly", resolvedCalls],
       ] as const) {
         if (value !== undefined && typeof value !== "boolean") ok = r.error(`${path}.${key}`, `'${key}' must be a boolean`) ?? false;
       }
@@ -316,12 +320,16 @@ export function parseNodeConfig(
         ["budgetMode", budgetValue],
         ["followNestedMethods", followNested],
         ["resolveReceiverBindings", receiverBindings],
+        ["resolvedCallsOnly", resolvedCalls],
       ] as const) {
         if (value !== undefined && relationValue !== "callee") {
           ok = r.error(`${path}.${key}`, `'${key}' is only valid for relation callee`) ?? false;
         }
       }
       const rpc = parseRpcOption(r, config, `${path}.rpc`);
+      if (resolvedCalls === true && (followNested === true || receiverBindings === true || rpc !== undefined)) {
+        ok = r.error(`${path}.resolvedCallsOnly`, `'resolvedCallsOnly' excludes followNestedMethods, resolveReceiverBindings and rpc`) ?? false;
+      }
       if (rpc !== undefined && !rpc.ok) ok = false;
       if (rpc !== undefined && rpc.ok && relationValue !== "callee") {
         ok = r.error(`${path}.rpc`, `'rpc' is only valid for relation callee`) ?? false;
@@ -332,6 +340,7 @@ export function parseNodeConfig(
       if (budgetMode !== undefined) spec.budgetMode = budgetMode;
       if (typeof followNested === "boolean") spec.followNestedMethods = followNested;
       if (typeof receiverBindings === "boolean") spec.resolveReceiverBindings = receiverBindings;
+      if (typeof resolvedCalls === "boolean") spec.resolvedCallsOnly = resolvedCalls;
       if (rpc !== undefined && rpc.ok) spec.rpc = rpc.spec;
       return { type, config: spec };
     }
@@ -354,13 +363,14 @@ export function parseNodeConfig(
       return { type, config: { leftKey, rightKey } };
     }
     case "match": {
-      if (!r.keys(config, ["key", "file", "line", "method", "facts"])) return undefined;
+      if (!r.keys(config, ["key", "file", "line", "method", "facts", "similar"])) return undefined;
       const read = (name: string): CheckedOperand | undefined => r.operand(config, name, { singleInputs: [] });
       const [key, file, line, method] = [read("key"), read("file"), read("line"), read("method")];
-      const hasFacts = config.facts !== undefined;
-      const facts = hasFacts ? read("facts") : undefined;
-      if (key === undefined || file === undefined || line === undefined || method === undefined || (hasFacts && facts === undefined)) return undefined;
-      return { type, config: { key, file, line, method, ...(facts === undefined ? {} : { facts }) } };
+      const facts = config.facts === undefined ? undefined : read("facts");
+      const similar = config.similar === undefined ? undefined : read("similar");
+      if (key === undefined || file === undefined || line === undefined || method === undefined) return undefined;
+      if ((config.facts !== undefined && facts === undefined) || (config.similar !== undefined && similar === undefined)) return undefined;
+      return { type, config: { key, file, line, method, ...(facts === undefined ? {} : { facts }), ...(similar === undefined ? {} : { similar }) } };
     }
     case "group": {
       if (!r.keys(config, ["key"])) return undefined;
@@ -887,8 +897,8 @@ export function outputPorts(
       return [{ name: "groups", mode: "items", type: objectOf([["key", key], ["members", arrayOf(snapshotOf(item))]]) }];
     }
     case "match": {
-      const expected = { key: arrayOf(UNKNOWN), facts: arrayOf(UNKNOWN), file: STRING, method: STRING, line: anyOf([NUMBER, NULL]) };
-      for (const name of ["key", "facts", "file", "method", "line"] as const) {
+      const expected = { key: arrayOf(UNKNOWN), facts: arrayOf(UNKNOWN), similar: arrayOf(UNKNOWN), file: STRING, method: STRING, line: anyOf([NUMBER, NULL]) };
+      for (const name of ["key", "facts", "similar", "file", "method", "line"] as const) {
         const operand = typed.config[name];
         if (operand === undefined) continue;
         for (const port of ["head", "base"]) {

@@ -182,6 +182,8 @@ nodes:
       file: { field: [ file ] }
       line: { field: [ line ] }
       method: { field: [ method ] }
+      # A function of its name that makes the same call.
+      similar: { op: If, operands: [ { op: Any, operands: [ { op: Exists, operands: [ { field: [ excludedIds, 0 ] } ] }, { op: Equals, operands: [ { op: RegexReplace, operands: [ { field: [ method ] }, { literal: '^(:|<[^>]*>)*$' }, { literal: '' } ] }, { literal: '' } ] } ] }, { literal: [] }, { array: [ { array: [ { field: [ method ] }, { op: RegexReplace, operands: [ { op: Coalesce, operands: [ { field: [ call, code ] }, { literal: '' } ] }, { literal: '\([\s\S]*$' }, { literal: '' } ] } ] } ] } ] }
   - id: handled
     type: compose
     config:
@@ -193,6 +195,7 @@ nodes:
         state: { field: [ state ] }
         baseSites: { field: [ bases ] }
         baseSite: { op: If, operands: [ { op: Exists, operands: [ { field: [ base, file ] } ] }, { object: { file: { field: [ base, file ] }, line: { field: [ base, line ] } } }, { literal: null } ] }
+        baseSiteSimilar: { op: All, operands: [ { op: Equals, operands: [ { field: [ state ] }, { literal: new } ] }, { op: Exists, operands: [ { field: [ base, file ] } ] } ] }
         diffFile: { map: { over: { array: [ { input: diff } ] }, to: { op: Find, operands: [ { elem: [ files ] }, { literal: path }, { field: [ head, file ] } ] } } }
         callName: { op: Coalesce, operands: [ { field: [ head, call, callName ] }, { literal: null } ] }
         code: { op: Coalesce, operands: [ { field: [ head, call, code ] }, { literal: '' } ] }
@@ -237,6 +240,7 @@ nodes:
         state: { field: [ left, state ] }
         baseSites: { field: [ left, baseSites ] }
         baseSite: { field: [ left, baseSite ] }
+        baseSiteSimilar: { field: [ left, baseSiteSimilar ] }
         callName: { field: [ left, callName ] }
         code: { field: [ left, code ] }
         lineStart: { field: [ left, lineStart ] }
@@ -285,6 +289,7 @@ nodes:
             ruleId: { literal: fire-and-forget-error-containment }
             reasonCode: { op: If, operands: [ { op: Equals, operands: [ { op: Coalesce, operands: [ { field: [ uncontained, 0, state ] }, { literal: '' } ] }, { literal: moved } ] }, { literal: moved }, { literal: null } ] }
             baseSite: { op: Coalesce, operands: [ { field: [ uncontained, 0, baseSite ] }, { literal: null } ] }
+            baseSiteSimilar: { op: Coalesce, operands: [ { field: [ uncontained, 0, baseSiteSimilar ] }, { literal: false } ] }
             baseSites: { op: Coalesce, operands: [ { field: [ uncontained, 0, baseSites ] }, { literal: 0 } ] }
             publicReasonCode: { literal: fire-and-forget-error-containment }
             publicParams:

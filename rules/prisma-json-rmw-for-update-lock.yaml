@@ -332,6 +332,8 @@ nodes:
       file: { field: [ left, file ] }
       line: { field: [ left, line ] }
       method: { op: RegexReplace, operands: [ { op: RegexReplace, operands: [ { op: Coalesce, operands: [ { field: [ right, fields, fullName ] }, { literal: '' } ] }, { literal: '^.*::program' }, { literal: '' } ] }, { literal: '<lambda>\d+' }, { literal: '<lambda>' } ] }
+      # A function of its name that makes the same call.
+      similar: { op: If, operands: [ { op: Any, operands: [ { field: [ left, excluded ] }, { op: Equals, operands: [ { op: RegexReplace, operands: [ { op: RegexReplace, operands: [ { op: RegexReplace, operands: [ { op: Coalesce, operands: [ { field: [ right, fields, fullName ] }, { literal: '' } ] }, { literal: '^.*::program' }, { literal: '' } ] }, { literal: '<lambda>\d+' }, { literal: '<lambda>' } ] }, { literal: '^(:|<[^>]*>)*$' }, { literal: '' } ] }, { literal: '' } ] } ] }, { literal: [] }, { array: [ { array: [ { op: RegexReplace, operands: [ { op: RegexReplace, operands: [ { op: Coalesce, operands: [ { field: [ right, fields, fullName ] }, { literal: '' } ] }, { literal: '^.*::program' }, { literal: '' } ] }, { literal: '<lambda>\d+' }, { literal: '<lambda>' } ] }, { op: RegexReplace, operands: [ { op: Coalesce, operands: [ { field: [ left, code ] }, { literal: '' } ] }, { literal: '\([\s\S]*$' }, { literal: '' } ] } ] } ] } ] }
   - id: judgedSites
     type: compose
     config:
@@ -344,6 +346,7 @@ nodes:
         state: { field: [ state ] }
         baseSites: { field: [ bases ] }
         baseSite: { op: If, operands: [ { op: Exists, operands: [ { field: [ base, left, file ] } ] }, { object: { file: { field: [ base, left, file ] }, line: { field: [ base, left, line ] } } }, { literal: null } ] }
+        baseSiteSimilar: { op: All, operands: [ { op: Equals, operands: [ { field: [ state ] }, { literal: new } ] }, { op: Exists, operands: [ { field: [ base, left, file ] } ] } ] }
   - { id: judged, type: filter, config: { where: { field: [ judged ] } } }
   - { id: sitesByFile, type: group, config: { key: { field: [ file ] } } }
   - { id: withSites, type: join, config: { leftKey: { field: [ file ] }, rightKey: { field: [ key ] } } }
@@ -377,7 +380,8 @@ nodes:
             lineEnd: { literal: 0 }
             subject: { field: [ file ] }
             reasonCode: { op: If, operands: [ { op: All, operands: [ { field: [ unlockedJsonReadModifyWrite ] }, { field: [ allOld ] } ] }, { op: If, operands: [ { op: In, operands: [ { literal: moved }, { map: { over: { field: [ old ] }, to: { elem: [ state ] } } } ] }, { literal: moved }, { literal: kept } ] }, { literal: null } ] }
-            baseSite: { op: If, operands: [ { op: All, operands: [ { op: All, operands: [ { field: [ unlockedJsonReadModifyWrite ] }, { field: [ allOld ] } ] }, { op: Not, operands: [ { op: Exists, operands: [ { field: [ old, 1 ] } ] } ] } ] }, { field: [ old, 0, baseSite ] }, { literal: null } ] }
+            baseSite: { op: If, operands: [ { op: All, operands: [ { field: [ unlockedJsonReadModifyWrite ] }, { op: Not, operands: [ { op: Exists, operands: [ { field: [ old, 1 ] } ] } ] }, { op: Any, operands: [ { field: [ allOld ] }, { op: Coalesce, operands: [ { field: [ old, 0, baseSiteSimilar ] }, { literal: false } ] } ] } ] }, { field: [ old, 0, baseSite ] }, { literal: null } ] }
+            baseSiteSimilar: { op: All, operands: [ { field: [ unlockedJsonReadModifyWrite ] }, { op: Not, operands: [ { op: Exists, operands: [ { field: [ old, 1 ] } ] } ] }, { op: Coalesce, operands: [ { field: [ old, 0, baseSiteSimilar ] }, { literal: false } ] } ] }
             baseSites: { op: If, operands: [ { op: All, operands: [ { field: [ unlockedJsonReadModifyWrite ] }, { field: [ allOld ] } ] }, { field: [ old, 0, baseSites ] }, { literal: 0 } ] }
             bucket:
               op: If

@@ -111,7 +111,7 @@ await analyzer.prebuild(ctx, { repo: "/path/to/checkout", revision: "<default-br
 - Run `prebuild` after each push to the default branch, or on a schedule. It does nothing if the graph exists and may run next to reviews. A review starts from the prebuilt graph with the fewest changed files, so an older one still works; it only takes longer.
 - Repositories can share the directory. Codicta tells them apart by the real path of `repo`; if prebuilds and reviews use different checkouts, set `incremental.repository` to the same name in both. `maxSnapshots` (default 3) limits how many graphs it keeps per repository, and each takes roughly 1.3 times the size of a graph export on disk.
 - A rebuilt graph is complete, with the same nodes, edges, and ids as a whole build, so verdicts do not depend on the prebuilt commit.
-- A build that cannot guarantee this is a whole build. `AnalyzerGraph.build` holds the `mode` and, for a whole build, the `reason`: `noArtifact`, `invalidArtifact` (damaged files; run `prebuild` again), `tooManyChanges` (more than `maxChangedFiles` source and JSON files, default 400), `unsupportedChange` (a changed `.vue` or `.ejs` file, a symbolic link or its target, or any source change while the repository contains `node_modules`), `unsupportedOptions` (`root` or `includeFiles`), `unsupportedLanguage`, `unsupportedJoern`, `noRevision`, or `sidecarFailed`.
+- A build that cannot guarantee this is a whole build. `AnalyzerGraph.build` holds the `mode` and, for a whole build, the `reason`: `noArtifact`, `invalidArtifact` (damaged files; run `prebuild` again), `tooManyChanges` (more than `maxChangedFiles` source and JSON files, default 400), `unsupportedChange` (a changed `.vue` or `.ejs` file, a symbolic link or its target, or any source change while the repository contains `node_modules`), `unsupportedOptions` (`root` or `includeFiles`), `unsupportedLanguage`, `unsupportedJoern`, `noRevision`, or `sidecarFailed`, whose error text is in `detail`.
 - Only Joern 4.0.721 is supported, because the rebuild depends on the order of its passes.
 
 By default each run extracts its own snapshot of every commit it reads. To run several rules on one pull request, create one `GitSnapshots` and pass it to every run, so that each commit is extracted and each diff is computed once:
@@ -145,6 +145,8 @@ Pass absolute executable paths and dedicated cache directories outside the analy
 Go VTA can be expensive on large projects. `vtaCandidateIds` lists possible targets on CALL records and METHOD `calls` / `ownedCalls` rows. Caller and callee traversal records mark a hop supported only by VTA with `candidate: true`. If the tools cannot provide a usable target, Codicta keeps the original graph and adds no unresolved-call status for Go or Python.
 
 The disk cache stores raw Joern exports, not Go or Python call evidence. An index rebuilt from disk runs the configured resolver again. Exports produced after dependency preparation use separate cache keys from exports produced without it.
+
+Joern links a call that it cannot resolve to every method of that name. A `traverse` with `resolvedCallsOnly: true` follows a call only when it has one known target; an interface method beside its only implementation does not count. Every record it returns names, in `viaCalls`, the calls of the root that lead there. Use this walk as proof, and one without the option for what a call may reach.
 
 JavaScript and TypeScript graphs also have `MODULE_IMPORT` records, one per import statement, re-export, dynamic import, or `require` call:
 
@@ -244,6 +246,7 @@ A change that moves old code makes it look new. The `match` node tells a rule wh
     line: { field: [ line ] }        # a number, or null
     method: { field: [ method ] }    # the function, named alike in both revisions
     facts: { field: [ work ] }       # optional
+    similar: { array: [ { array: [ { field: [ method ] }, { field: [ callName ] } ] } ] }  # optional
 ```
 
 Each head site becomes one item of the `matches` port: `head`, `state`, `bases` (the number of base sites it may come from) and `base` when there is exactly one.
@@ -257,6 +260,8 @@ Each head site becomes one item of the `matches` port: `head`, `state`, `bases` 
 `key` is a list. With a `null` in it, the site is like no other. `facts` is an unordered list; when it is fully known on both sides and differs, the two sites are different. Give `match` every site of the changed files on both sides, not only the sites you judge. Otherwise a base site that never moved looks gone, and a copy of it looks moved.
 
 `moved` says that the same code existed, not that it still does the same: a limit, a lock, an import or a helper around it may have changed. The bundled rules therefore never clear such a finding. They report it as `uncertain` with `reasonCode: moved` (or `kept`, where the rule cannot compare a site of the same function), `baseSite` (file and line, for a single candidate) and `baseSites` (the number of candidates).
+
+Code that was moved and also edited stays `new`. With `similar`, an optional list of names such as the function of the site together with a call in it, `match` still gives such a site a `base`: a site with one of these names whose function left another file, if the change deletes or shortens that file. There is no `base` when the name fits several old or several new sites. `bases` stays 0. The bundled rules then keep the finding and add `baseSite` with `baseSiteSimilar: true`.
 
 `NormalizeCode(code, file)` returns a text that is equal for equal programs. For JavaScript and TypeScript files, layout, comments, quote style, redundant parentheses and trailing commas do not count, while the contents of strings, templates and regular expressions do. Code of other languages, or code that does not parse, is compared exactly. It returns `null` for code the analyzer shortened.
 

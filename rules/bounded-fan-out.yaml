@@ -1880,6 +1880,8 @@ nodes:
       file: { field: [ file ] }
       line: { field: [ line ] }
       method: { field: [ method ] }
+      # The same fan-out, or a function of its name that runs one of its calls.
+      similar: { op: Concat, operands: [ { array: [ { field: [ text ] } ] }, { map: { over: { op: If, operands: [ { op: Equals, operands: [ { op: RegexReplace, operands: [ { field: [ method ] }, { literal: '^(:|<[^>]*>)*$' }, { literal: '' } ] }, { literal: '' } ] }, { literal: [] }, { op: Enumerate, operands: [ { field: [ work ] }, { literal: '' } ] } ] }, to: { array: [ { field: [ method ] }, { elem: [ item ] } ] } } } ] }
   - { id: textJoin, type: join, onError: route, config: { leftKey: { field: [ headMark, siteKey ] }, rightKey: { field: [ head, siteKey ] } } }
 
   # --- newness from diff facts ---------------------------------------------------------
@@ -2384,6 +2386,7 @@ nodes:
             clause: { literal: A }
             reasonCode: { op: If, operands: [ { op: All, operands: [ { op: Equals, operands: [ { field: [ bucket ] }, { literal: finding } ] }, { op: Equals, operands: [ { field: [ d, origin, state ] }, { literal: moved } ] } ] }, { literal: moved }, { literal: null } ] }
             baseSite: { field: [ d, origin, site ] }
+            baseSiteSimilar: { op: All, operands: [ { op: Equals, operands: [ { field: [ d, origin, state ] }, { literal: new } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { field: [ d, origin, site ] } ] } ] } ] }
             baseSites: { field: [ d, origin, bases ] }
             reasons:
               op: Flatten

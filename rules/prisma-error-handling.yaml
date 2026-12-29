@@ -1044,10 +1044,39 @@ nodes:
       excludeIntrinsicOperatorStubs: true
       budgetMode: excludeExternalLeafStubs
     onError: route
+  # Joern links a call it cannot resolve to every method of that name. This walk follows only
+  # calls with one known target, so what it reaches is proven.
+  - id: headResolved
+    type: traverse
+    config:
+      relation: callee
+      maxDepth: 3
+      maxNodesPerRoot: 150
+      excludeIntrinsicOperatorStubs: true
+      budgetMode: excludeExternalLeafStubs
+      resolvedCallsOnly: true
+    onError: route
+  - id: headReached
+    type: union
+    config:
+      inputs:
+        - candidates
+        - resolved
+    onError: route
   - id: headCalleeFacts
     type: compose
     config:
       fields:
+        nodeId:
+          field:
+            - nodeId
+        # The calls of the root that lead here for certain; empty for a mere candidate.
+        viaCalls:
+          op: Coalesce
+          operands:
+            - field:
+                - viaCalls
+            - array: []
         root:
           field:
             - path
@@ -2892,10 +2921,39 @@ nodes:
       excludeIntrinsicOperatorStubs: true
       budgetMode: excludeExternalLeafStubs
     onError: route
+  # Joern links a call it cannot resolve to every method of that name. This walk follows only
+  # calls with one known target, so what it reaches is proven.
+  - id: baseResolved
+    type: traverse
+    config:
+      relation: callee
+      maxDepth: 3
+      maxNodesPerRoot: 150
+      excludeIntrinsicOperatorStubs: true
+      budgetMode: excludeExternalLeafStubs
+      resolvedCallsOnly: true
+    onError: route
+  - id: baseReached
+    type: union
+    config:
+      inputs:
+        - candidates
+        - resolved
+    onError: route
   - id: baseCalleeFacts
     type: compose
     config:
       fields:
+        nodeId:
+          field:
+            - nodeId
+        # The calls of the root that lead here for certain; empty for a mere candidate.
+        viaCalls:
+          op: Coalesce
+          operands:
+            - field:
+                - viaCalls
+            - array: []
         root:
           field:
             - path
@@ -4338,6 +4396,35 @@ nodes:
                             - pathHits
                     - literal: request
                     - literal: unknown
+        # Methods that run the ORM and that a call of the `try` is known to reach.
+        provenVia:
+          filter:
+            over:
+              field:
+                - calleeMembers
+            where:
+              op: All
+              operands:
+                - op: Overlaps
+                  operands:
+                    - elem:
+                        - viaCalls
+                    - field:
+                        - site
+                        - tryCallIds
+                - op: Any
+                  operands:
+                    - elem:
+                        - prismaStub
+                    - op: In
+                      operands:
+                        - literal: true
+                        - map:
+                            over:
+                              elem:
+                                - prismaCalls
+                            to:
+                              literal: true
         tryCandidateIds:
           op: Flatten
           operands:
@@ -5731,32 +5818,8 @@ nodes:
         viaCallee:
           map:
             over:
-              filter:
-                over:
-                  field:
-                    - calleeMembers
-                where:
-                  op: All
-                  operands:
-                    - op: In
-                      operands:
-                        - elem:
-                            - firstHop
-                        - field:
-                            - tryCandidateIds
-                    - op: Any
-                      operands:
-                        - elem:
-                            - prismaStub
-                        - op: In
-                          operands:
-                            - literal: true
-                            - map:
-                                over:
-                                  elem:
-                                    - prismaCalls
-                                to:
-                                  literal: true
+              field:
+                - provenVia
             to:
               object:
                 method:
@@ -5777,6 +5840,7 @@ nodes:
                 calls:
                   elem:
                     - prismaCalls
+        # Reached code that may run the ORM.
         opaqueVia:
           map:
             over:
@@ -5793,6 +5857,13 @@ nodes:
                             - firstHop
                         - field:
                             - tryCandidateIds
+                    - op: Not
+                      operands:
+                        - op: Exists
+                          operands:
+                            - elem:
+                                - viaCalls
+                                - 0
                     - op: Any
                       operands:
                         - elem:
@@ -5806,6 +5877,35 @@ nodes:
                                     - opaqueCalls
                                 to:
                                   literal: true
+                        # It runs the ORM, but only the name of a call leads to it.
+                        - op: All
+                          operands:
+                            - op: Any
+                              operands:
+                                - elem:
+                                    - prismaStub
+                                - op: In
+                                  operands:
+                                    - literal: true
+                                    - map:
+                                        over:
+                                          elem:
+                                            - prismaCalls
+                                        to:
+                                          literal: true
+                            - op: Not
+                              operands:
+                                - op: In
+                                  operands:
+                                    - elem:
+                                        - nodeId
+                                    - map:
+                                        over:
+                                          field:
+                                            - provenVia
+                                        to:
+                                          elem:
+                                            - nodeId
             to:
               object:
                 method:
@@ -11490,6 +11590,7 @@ nodes:
             fullName: { field: [ right, fields, fullName ] }
             lineStart: { field: [ right, source, lineStart ] }
             sourceCode: { op: Coalesce, operands: [ { field: [ right, fields, sourceCode ] }, { literal: '' } ] }
+            calls: { op: Coalesce, operands: [ { field: [ right, fields, ownedCalls ] }, { literal: [] } ] }
         clause: { op: Find, operands: [ { field: [ right, fields, catchClauses ] }, { literal: id }, { field: [ left, nodeId ] } ] }
   - id: baseTextClauses
     type: compose
@@ -11504,6 +11605,7 @@ nodes:
             fullName: { field: [ right, fields, fullName ] }
             lineStart: { field: [ right, source, lineStart ] }
             sourceCode: { op: Coalesce, operands: [ { field: [ right, fields, sourceCode ] }, { literal: '' } ] }
+            calls: { op: Coalesce, operands: [ { field: [ right, fields, ownedCalls ] }, { literal: [] } ] }
         clause: { op: Find, operands: [ { field: [ right, fields, catchClauses ] }, { literal: id }, { field: [ left, nodeId ] } ] }
   - { id: textClauses, type: union, onError: route, config: { inputs: [ heads, bases ] } }
   - id: textClausesKept
@@ -11521,6 +11623,7 @@ nodes:
         kind: { field: [ clause, kind ] }
         file: { field: [ owner, file ] }
         fullName: { field: [ owner, fullName ] }
+        calls: { filter: { over: { field: [ owner, calls ] }, where: { op: In, operands: [ { elem: [ id ] }, { field: [ clause, tryCallIds ] } ] } } }
         line:
           op: Coalesce
           operands:
@@ -11554,6 +11657,32 @@ nodes:
                     - { literal: '(^|\n)[+ ] \d+\| ' }
                     - { literal: ' ' }
             - { op: Coalesce, operands: [ { field: [ siteNode, fields, code ] }, { literal: '' } ] }
+        # The same without its handler.
+        guarded:
+          op: If
+          operands:
+            - op: Any
+              operands:
+                - { op: NotEquals, operands: [ { field: [ clause, kind ] }, { literal: catch } ] }
+                - { op: IsNull, operands: [ { field: [ clause, tryLineStart ] } ] }
+                - { op: IsNull, operands: [ { field: [ clause, tryLineEnd ] } ] }
+            - { literal: null }
+            - op: NormalizeCode
+              operands:
+                - op: RegexReplace
+                  operands:
+                    - op: RegexReplace
+                      operands:
+                        - op: SliceLines
+                          operands:
+                            - { op: AnnotateLines, operands: [ { field: [ owner, sourceCode ] }, { field: [ owner, lineStart ] }, { literal: [] } ] }
+                            - { field: [ clause, tryLineStart ] }
+                            - { field: [ clause, tryLineEnd ] }
+                        - { literal: '(^|\n)[+ ] \d+\| ' }
+                        - { literal: ' ' }
+                    - { literal: '\}(\s*catch\b[^\n]*)?\s*$' }
+                    - { literal: '} finally {}' }
+                - { field: [ owner, file ] }
         readsError: { literal: true }
   - id: headTextFunctions
     type: compose
@@ -11566,6 +11695,7 @@ nodes:
         file: { field: [ source, file ] }
         fullName: { field: [ fields, fullName ] }
         line: { field: [ source, lineStart ] }
+        calls: { filter: { over: { op: Coalesce, operands: [ { field: [ fields, ownedCalls ] }, { literal: [] } ] }, where: { op: Not, operands: [ { op: StartsWith, operands: [ { op: Coalesce, operands: [ { elem: [ callName ] }, { literal: '<' } ] }, { literal: '<' } ] } ] } } }
         code: { op: Coalesce, operands: [ { field: [ fields, sourceCode ] }, { literal: '' } ] }
         readsError:
           op: Any
@@ -11589,6 +11719,7 @@ nodes:
         file: { field: [ source, file ] }
         fullName: { field: [ fields, fullName ] }
         line: { field: [ source, lineStart ] }
+        calls: { filter: { over: { op: Coalesce, operands: [ { field: [ fields, ownedCalls ] }, { literal: [] } ] }, where: { op: Not, operands: [ { op: StartsWith, operands: [ { op: Coalesce, operands: [ { elem: [ callName ] }, { literal: '<' } ] }, { literal: '<' } ] } ] } } }
         code: { op: Coalesce, operands: [ { field: [ fields, sourceCode ] }, { literal: '' } ] }
         readsError:
           op: Any
@@ -11620,6 +11751,8 @@ nodes:
         method: { op: RegexReplace, operands: [ { op: RegexReplace, operands: [ { op: Coalesce, operands: [ { field: [ left, fullName ] }, { literal: '' } ] }, { literal: '^.*::program' }, { literal: '' } ] }, { literal: '<lambda>\d+' }, { literal: '<lambda>' } ] }
         kind: { field: [ left, kind ] }
         code: { op: If, operands: [ { op: Equals, operands: [ { field: [ left, code ] }, { literal: '' } ] }, { literal: null }, { op: NormalizeCode, operands: [ { field: [ left, code ] }, { field: [ left, file ] } ] } ] }
+        guarded: { op: Coalesce, operands: [ { field: [ left, guarded ] }, { literal: null } ] }
+        calls: { field: [ left, calls ] }
         # Every Prisma call the site guards; null when some of them are not known.
         work: { op: If, operands: [ { op: All, operands: [ { op: Exists, operands: [ { field: [ right, reachOps ] } ] }, { op: Not, operands: [ { field: [ right, reachIncomplete ] } ] } ] }, { field: [ right, reachOps ] }, { literal: [ null ] } ] }
         excluded:
@@ -11667,6 +11800,18 @@ nodes:
       file: { field: [ file ] }
       line: { field: [ line ] }
       method: { field: [ method ] }
+      # The same guarded code, or a function of its name that guards one of its calls.
+      similar:
+        op: If
+        operands:
+          - { field: [ excluded ] }
+          - { literal: [] }
+          - op: Concat
+            operands:
+              - { array: [ { field: [ guarded ] } ] }
+              - map:
+                  over: { op: If, operands: [ { op: Equals, operands: [ { op: RegexReplace, operands: [ { field: [ method ] }, { literal: '^(:|<[^>]*>)*$' }, { literal: '' } ] }, { literal: '' } ] }, { literal: [] }, { field: [ calls ] } ] }
+                  to: { array: [ { field: [ kind ] }, { field: [ method ] }, { op: RegexReplace, operands: [ { op: Join, operands: [ { array: [ { op: Coalesce, operands: [ { elem: [ receiver ] }, { literal: '' } ] }, { op: Coalesce, operands: [ { elem: [ callName ] }, { literal: '' } ] } ] }, { literal: . } ] }, { literal: '^[\s\S]*\.(?=[^.]+\.[^.]+$)' }, { literal: '' } ] } ] }
   - { id: clauseOrigins, type: join, onError: route, config: { leftKey: { field: [ head, site, siteId ] }, rightKey: { field: [ head, id ] } } }
   - id: bucketed
     type: compose
@@ -11819,6 +11964,7 @@ nodes:
             publicReasonCode: { literal: prisma-error-handling }
             reasonCode: { op: If, operands: [ { op: All, operands: [ { field: [ moved ] }, { op: Exists, operands: [ { field: [ findingRows, 0 ] } ] } ] }, { field: [ origin, state ] }, { literal: null } ] }
             baseSite: { field: [ origin, site ] }
+            baseSiteSimilar: { op: All, operands: [ { op: Equals, operands: [ { field: [ origin, state ] }, { literal: new } ] }, { op: Not, operands: [ { op: IsNull, operands: [ { field: [ origin, site ] } ] } ] } ] }
             baseSites: { field: [ origin, bases ] }
             bucket:
               op: If
@@ -12138,39 +12284,42 @@ nodes:
                                     - literal: "catch 의 try 본문이 Prisma 호출에 도달: "
                                     - op: Join
                                       operands:
-                                        - op: Concat
+                                        - op: Take
                                           operands:
-                                            - map:
-                                                over:
-                                                  field:
-                                                    - head
-                                                    - directPrisma
-                                                to:
-                                                  op: Join
-                                                  operands:
-                                                    - array:
-                                                        - elem:
-                                                            - receiver
-                                                        - literal: .
-                                                        - elem:
-                                                            - callName
-                                                    - literal: ""
-                                            - map:
-                                                over:
-                                                  field:
-                                                    - head
-                                                    - viaCallee
-                                                to:
-                                                  op: Join
-                                                  operands:
-                                                    - array:
-                                                        - elem:
-                                                            - method
-                                                        - literal: " (callee, depth "
-                                                        - elem:
-                                                            - depth
-                                                        - literal: )
-                                                    - literal: ""
+                                            - op: Concat
+                                              operands:
+                                                - map:
+                                                    over:
+                                                      field:
+                                                        - head
+                                                        - directPrisma
+                                                    to:
+                                                      op: Join
+                                                      operands:
+                                                        - array:
+                                                            - elem:
+                                                                - receiver
+                                                            - literal: .
+                                                            - elem:
+                                                                - callName
+                                                        - literal: ""
+                                                - map:
+                                                    over:
+                                                      field:
+                                                        - head
+                                                        - viaCallee
+                                                    to:
+                                                      op: Join
+                                                      operands:
+                                                        - array:
+                                                            - elem:
+                                                                - method
+                                                            - literal: " (callee, depth "
+                                                            - elem:
+                                                                - depth
+                                                            - literal: )
+                                                        - literal: ""
+                                            - literal: 10
                                         - literal: ", "
                                 - literal: ""
                         - object:
@@ -12373,19 +12522,22 @@ nodes:
                                     - literal: "try 본문 호출 해석 불완전 (Prisma 도달 여부 미확정): "
                                     - op: Join
                                       operands:
-                                        - op: Concat
+                                        - op: Take
                                           operands:
-                                            - field:
-                                                - head
-                                                - opaqueTry
-                                            - map:
-                                                over:
-                                                  field:
+                                            - op: Concat
+                                              operands:
+                                                - field:
                                                     - head
-                                                    - opaqueVia
-                                                to:
-                                                  elem:
-                                                    - method
+                                                    - opaqueTry
+                                                - map:
+                                                    over:
+                                                      field:
+                                                        - head
+                                                        - opaqueVia
+                                                    to:
+                                                      elem:
+                                                        - method
+                                            - literal: 10
                                         - literal: ", "
                                 - literal: ""
                         - object:
@@ -14294,6 +14446,8 @@ nodes:
         - headSites
         - headRoots
         - headCallees
+        - headResolved
+        - headReached
         - headCalleeFacts
         - headCalleeGroups
         - headCalleeInfoJoin
@@ -14314,6 +14468,8 @@ nodes:
         - baseSites
         - baseRoots
         - baseCallees
+        - baseResolved
+        - baseReached
         - baseCalleeFacts
         - baseCalleeGroups
         - baseCalleeInfoJoin
@@ -14449,7 +14605,15 @@ edges:
     to: headCallees.graph
   - from: headRoots.matched
     to: headCallees.roots
+  - from: headGraph.graph
+    to: headResolved.graph
+  - from: headRoots.matched
+    to: headResolved.roots
   - from: headCallees.nodes
+    to: headReached.candidates
+  - from: headResolved.nodes
+    to: headReached.resolved
+  - from: headReached.items
     to: headCalleeFacts.items
   - from: headCalleeFacts.states
     to: headCalleeGroups.items
@@ -14503,7 +14667,15 @@ edges:
     to: baseCallees.graph
   - from: baseRoots.matched
     to: baseCallees.roots
+  - from: baseGraph.graph
+    to: baseResolved.graph
+  - from: baseRoots.matched
+    to: baseResolved.roots
   - from: baseCallees.nodes
+    to: baseReached.candidates
+  - from: baseResolved.nodes
+    to: baseReached.resolved
+  - from: baseReached.items
     to: baseCalleeFacts.items
   - from: baseCalleeFacts.states
     to: baseCalleeGroups.items
@@ -14687,6 +14859,10 @@ edges:
     to: itemErrors.headRoots
   - from: headCallees.errors
     to: itemErrors.headCallees
+  - from: headResolved.errors
+    to: itemErrors.headResolved
+  - from: headReached.errors
+    to: itemErrors.headReached
   - from: headCalleeFacts.errors
     to: itemErrors.headCalleeFacts
   - from: headCalleeGroups.errors
@@ -14727,6 +14903,10 @@ edges:
     to: itemErrors.baseRoots
   - from: baseCallees.errors
     to: itemErrors.baseCallees
+  - from: baseResolved.errors
+    to: itemErrors.baseResolved
+  - from: baseReached.errors
+    to: itemErrors.baseReached
   - from: baseCalleeFacts.errors
     to: itemErrors.baseCalleeFacts
   - from: baseCalleeGroups.errors
@@ -14879,7 +15059,7 @@ edges:
 name: prisma-error-handling
 scope:
   checks:
-    - "a changed catch clause or rejection handler that swallows Prisma errors, or swallows a missing row (P2025) on a user-facing write"
+    - "a changed catch clause or rejection handler that swallows Prisma errors, or swallows a missing row (P2025) on a user-facing write; uncertain when only the name of a guarded call, which several functions share, leads to Prisma"
     - "a changed handler or error-reading function that decides by message text or a bare status number, tests only the outermost error for a code other than P2002 and P2025, walks the cause chain by hand although the base has the profile's helper for it, or, in a handler that also tests the error, throws a new error that uses the caught error but does not pass it as the cause"
     - "such a handler whose code left another function of the base (uncertain, reason `moved`), or stayed in its function with the same code while its `catch` line was touched, even when a function it calls changed (uncertain, reason `kept`)"
   doesNotCheck:
